@@ -541,7 +541,10 @@ pub async fn handle(
                     let mut resp = Response::builder()
                         .status(StatusCode::OK)
                         .header(CONTENT_TYPE, "application/json")
-                        .header(http::header::CACHE_CONTROL, "no-store")
+                        // no-store + private + Vary：Set-Cookie 的响应绝不能被 CDN 缓存/改写，
+                        // 否则 cookie 被剥离、验证过的 200 被缓存，用户永远过不去
+                        .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
+                        .header(http::header::VARY, "Cookie")
                         .body(Full::new(Bytes::from(payload)).map_err(|never| match never {}).boxed())
                         .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "验证响应构造失败", None));
                     if let Ok(v) = HeaderValue::from_str(&ck) {
@@ -552,6 +555,7 @@ pub async fn handle(
                 return Response::builder()
                     .status(StatusCode::FORBIDDEN)
                     .header(CONTENT_TYPE, "application/json")
+                    .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
                     .body(Full::new(Bytes::from("{\"ok\":false}")).map_err(|never| match never {}).boxed())
                     .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::FORBIDDEN, "验证未通过", None));
             }
@@ -561,7 +565,7 @@ pub async fn handle(
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/html; charset=utf-8")
-                .header(http::header::CACHE_CONTROL, "no-store")
+                .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
                 .body(Full::new(Bytes::from(html)).map_err(|never| match never {}).boxed())
                 .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "挑战页构造失败", None));
         }
