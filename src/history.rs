@@ -128,6 +128,16 @@ impl History {
 
     /// 记录一个采样点。满了先降采样再塞，保证窗口一直往前推进。
     pub fn record(&mut self, t: i64, s: Sample) {
+        // 采样节奏比当前桶还密时，把增量并进最后一个点，而不是无脑 push：
+        // 否则 points 按采样间隔（而非桶宽）被灌满，merge 频率恒定、bucket 指数
+        // 翻倍，跑几天就溢出到 u64 上限（前端会看到"降采样到 2.1e11 天"这种鬼数字）。
+        if let Some(last) = self.points.back_mut() {
+            if t.saturating_sub(last.t) < self.bucket_ms as i64 {
+                last.s.merge(&s);
+                self.fold_coarse(t, s);
+                return;
+            }
+        }
         if self.points.len() >= self.cap {
             self.merge_once();
         }
@@ -264,6 +274,23 @@ mod tests {
         h.reconfigure(5000, 32);
         assert!(!h.points.is_empty(), "配置未变却清空了历史");
         assert_eq!(h.points.len(), before, "配置未变却改变了点数");
+    }
+
+    #[test]
+    fn bucket_does_not_overflow_over_long_uptime() {
+        // 5 秒采样连跑 5.8 天：bucket 应随窗口对数增长，绝不溢出
+        let mut h = History::new(5000, 32);
+        let mut t = 0i64;
+        for _ in 0..100_000 {
+            h.record(t, s(1));
+            t += 5000;
+        }
+        assert!(h.points.len() <= 32, "点数超上限 {}", h.points.len());
+        assert!(
+            h.bucket_ms < 1_000_000_000,
+            "bucket 溢出/失控: {} ms",
+            h.bucket_ms
+        );
     }
 
     #[test]
