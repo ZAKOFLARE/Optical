@@ -837,6 +837,9 @@ pub async fn handle(
                         },
                         0,
                     );
+                    // 静态页此前绕过了统一的 Server 头注入，同一个网关吐出来的页面
+                    // 有的带 server、有的没有；在返回前补上，和转发/错误页保持一致。
+                    apply_server_header(&cfg, resp.headers_mut());
                     return resp;
                 }
                 None => {

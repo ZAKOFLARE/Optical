@@ -261,23 +261,26 @@ fn build(
 /// 某个站点命中的文件；目录会往下找 index。
 /// 返回 None 表示"没有这个文件"，交给上层决定 404 还是 SPA 回退。
 async fn resolve_file(root: &Path, rel: &Path, site: &SiteConfig) -> Option<(PathBuf, bool)> {
-    let mut full = root.join(rel);
-    if full.is_dir() {
+    let full = root.join(rel);
+    // 必须用 tokio 的 async metadata：std::path 的 is_dir()/is_file() 是同步阻塞 syscall，
+    // 直接在 async 里调用会把 tokio worker 堵住——330 并发下静态页 TTFB 从 70ms 飙到 2s，
+    // 而同一台机器上的转发（纯异步）却是绿的，差异就在这里。
+    let meta = tokio::fs::metadata(&full).await.ok()?;
+    if meta.is_dir() {
         for name in &site.index {
             let cand = full.join(name);
-            if cand.is_file() {
-                return Some((cand, false));
+            if let Ok(m) = tokio::fs::metadata(&cand).await {
+                if m.is_file() {
+                    return Some((cand, false));
+                }
             }
         }
         return None;
     }
-    if full.is_file() {
-        // 目录请求没有尾斜杠时补一个，否则相对链接会挂
+    if meta.is_file() {
         return Some((full, false));
     }
     // 大小写在这里不做兼容：Linux 上"看起来有、其实没有"比 404 更难查
-    full = full.to_path_buf();
-    let _ = &full;
     None
 }
 
