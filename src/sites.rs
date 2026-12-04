@@ -11,7 +11,25 @@ use crate::proxy::ProxyBody;
 use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED};
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// 静态文件内容缓存（按 mtime+size 失效）。
+/// 命中后零文件 IO：canonicalize×2 + read 这几个 spawn_blocking 在高并发下会把
+/// tokio 的 blocking 池（默认 512）打满——同一台机器上转发是绿的、静态页却卡 2s，
+/// 根因就在这里。只缓存 ≤1 MiB 的文件，大文件照旧流式读。
+struct CachedBody {
+    mtime: u128,
+    len: u64,
+    body: bytes::Bytes,
+}
+
+static FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBody>>> = OnceLock::new();
+
+fn file_cache() -> &'static Mutex<HashMap<PathBuf, CachedBody>> {
+    FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -206,7 +224,7 @@ fn httpdate(secs: u64) -> Option<String> {
 
 fn build(
     status: StatusCode,
-    body: Vec<u8>,
+    body: bytes::Bytes,
     mime: &str,
     etag: Option<String>,
     lm: Option<HeaderValue>,
@@ -240,13 +258,13 @@ fn build(
         }
     }
     let body = if status == StatusCode::NOT_MODIFIED {
-        Vec::new()
+        bytes::Bytes::new()
     } else {
         body
     };
     b.header(http::header::CONTENT_LENGTH, len.to_string())
         .body(
-            Full::new(bytes::Bytes::from(body))
+            Full::new(body)
                 .map_err(|never| match never {})
                 .boxed(),
         )
@@ -260,25 +278,28 @@ fn build(
 
 /// 某个站点命中的文件；目录会往下找 index。
 /// 返回 None 表示"没有这个文件"，交给上层决定 404 还是 SPA 回退。
-async fn resolve_file(root: &Path, rel: &Path, site: &SiteConfig) -> Option<(PathBuf, bool)> {
+async fn resolve_file(
+    root: &Path,
+    rel: &Path,
+    site: &SiteConfig,
+) -> Option<(PathBuf, std::fs::Metadata)> {
     let full = root.join(rel);
-    // 必须用 tokio 的 async metadata：std::path 的 is_dir()/is_file() 是同步阻塞 syscall，
-    // 直接在 async 里调用会把 tokio worker 堵住——330 并发下静态页 TTFB 从 70ms 飙到 2s，
-    // 而同一台机器上的转发（纯异步）却是绿的，差异就在这里。
+    // 只用 async metadata：std::path 的 is_dir()/is_file() 是同步阻塞 syscall，
+    // 在 async 里直接跑会把 worker 堵死；顺手把 metadata 带出去，后面不再重复 stat。
     let meta = tokio::fs::metadata(&full).await.ok()?;
     if meta.is_dir() {
         for name in &site.index {
             let cand = full.join(name);
             if let Ok(m) = tokio::fs::metadata(&cand).await {
                 if m.is_file() {
-                    return Some((cand, false));
+                    return Some((cand, m));
                 }
             }
         }
         return None;
     }
     if meta.is_file() {
-        return Some((full, false));
+        return Some((full, meta));
     }
     // 大小写在这里不做兼容：Linux 上"看起来有、其实没有"比 404 更难查
     None
@@ -310,39 +331,79 @@ pub async fn serve_site(
         // SPA 路由：没有扩展名就当它是前端路由，回首页
         for name in &site.index {
             let cand = root.join(name);
-            if cand.is_file() {
-                resolved = Some((cand, false));
-                break;
+            if let Ok(m) = tokio::fs::metadata(&cand).await {
+                if m.is_file() {
+                    resolved = Some((cand, m));
+                    break;
+                }
             }
         }
     }
 
-    let Some((file, _)) = resolved else {
+    let Some((file, meta)) = resolved else {
         return None;
     };
 
-    // 软链接穿出根目录：canonicalize 后的前缀必须还是根目录
-    let canon_root = tokio::fs::canonicalize(&root).await.ok();
-    let canon = tokio::fs::canonicalize(&file).await.ok()?;
-    if let Some(cr) = canon_root {
-        if !canon.starts_with(&cr) {
-            return None;
-        }
-    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
 
-    let meta = tokio::fs::metadata(&canon).await.ok()?;
-    let (etag, lm) = validators(&meta);
-    let mime = mime_of(&canon);
-
-    let body = if method == Method::HEAD {
-        Vec::new()
-    } else {
-        tokio::fs::read(&canon).await.ok()?
+    // 命中缓存（mtime 与大小都没变）就直接吐内存，跳过 canonicalize/read。
+    let cached = {
+        let g = file_cache().lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&file)
+            .filter(|c| c.mtime == mtime && c.len == len)
+            .map(|c| c.body.clone())
     };
+    let body = if let Some(b) = cached {
+        b
+    } else {
+        // 未命中才做安全校验（软链接不得穿出根目录）并读盘
+        let canon_root = tokio::fs::canonicalize(&root).await.ok();
+        let canon = match tokio::fs::canonicalize(&file).await {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        if let Some(cr) = canon_root {
+            if !canon.starts_with(&cr) {
+                return None;
+            }
+        }
+        if method == Method::HEAD {
+            bytes::Bytes::new()
+        } else {
+            let raw = tokio::fs::read(&canon).await.ok()?;
+            let b = bytes::Bytes::from(raw);
+            if len <= 1024 * 1024 {
+                let mut g = file_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if g.len() > 512 {
+                    g.clear();
+                }
+                g.insert(
+                    file.clone(),
+                    CachedBody {
+                        mtime,
+                        len,
+                        body: b.clone(),
+                    },
+                );
+            }
+            b
+        }
+    };
+
+    let (etag, lm) = validators(&meta);
+    let mime = mime_of(&file);
     let mut resp = build(StatusCode::OK, body, mime, Some(etag), lm, site);
     if method == Method::HEAD {
-        resp.headers_mut()
-            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_str(&meta.len().to_string()).ok()?);
+        resp.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&len.to_string()).ok()?,
+        );
     }
     Some(resp)
 }
