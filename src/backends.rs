@@ -258,7 +258,7 @@ fn now_ms() -> i64 {
 /// 后台探活：每个后端按自己的间隔跑，串行执行，简单可预测。
 pub fn spawn_health_checks<F>(registry: Arc<BackendRegistry>, snapshot: F)
 where
-    F: Fn() -> Option<Config> + Send + Sync + 'static,
+    F: Fn() -> Option<Arc<Config>> + Send + Sync + 'static,
 {
     let cfg = Arc::new(snapshot);
     tokio::spawn(async move {

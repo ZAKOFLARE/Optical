@@ -299,7 +299,7 @@ pub fn spawn_hot_reload(state: Arc<AppState>, hot: Arc<HotAcceptor>) {
                 Some(Ok(msg)) => {
                     tracing::info!(%msg, "TLS 证书已热更新");
                     state.set_tls_degraded(None);
-                    let cfg = state.snapshot().await;
+                    let cfg = state.request_config().await;
                     state.audit.push(
                         &cfg.storage,
                         crate::storage::AuditEntry {
@@ -324,7 +324,7 @@ pub fn spawn_hot_reload(state: Arc<AppState>, hot: Arc<HotAcceptor>) {
 
 /// HTTPS 监听循环：先握手再交给同一套 handle。
 pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcceptor>) -> Result<()> {
-    let cfg = state.snapshot().await;
+    let cfg = state.request_config().await;
     let clients = Clients::new(
         cfg.server.upstream_keepalive_secs,
         cfg.server.upstream_pool_idle_secs,

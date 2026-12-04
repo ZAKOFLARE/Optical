@@ -52,6 +52,12 @@ const HOP_BY_HOP: [&str; 9] = [
 
 #[derive(Clone)]
 pub struct Clients {
+    // hyper Client 自身带着连接参数；每请求复制两份会放大整个请求 future。
+    // 共享整组客户端，连接池与建连超时分组仍由所有请求共用。
+    inner: Arc<ClientPools>,
+}
+
+struct ClientPools {
     h1: HttpClient,
     h2: HttpClient,
     /// 连接池参数（所有客户端共享同一套，超时分池不影响池参数）
@@ -63,39 +69,42 @@ pub struct Clients {
     /// 为什么不能只用一个全局 5 秒：`HttpConnector` 的建连超时是构造期固定的，
     /// 没有 per-request 入口。要么改全局（影响所有请求），要么按超时值分池——
     /// 而且分池本身是对的：不同超时的连接不该混在一个池里复用。
-    variants: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, (HttpClient, HttpClient)>>>,
+    variants: std::sync::Mutex<std::collections::HashMap<u64, (HttpClient, HttpClient)>>,
 }
 
 impl Clients {
     pub fn new(keepalive_secs: u64, pool_idle_secs: u64, pool_max_idle: usize) -> Self {
         Self {
-            h1: build_client(false, 5_000, keepalive_secs, pool_idle_secs, pool_max_idle),
-            h2: build_client(true, 5_000, keepalive_secs, pool_idle_secs, pool_max_idle),
-            keepalive_secs,
-            pool_idle_secs,
-            pool_max_idle,
-            variants: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            inner: Arc::new(ClientPools {
+                h1: build_client(false, 5_000, keepalive_secs, pool_idle_secs, pool_max_idle),
+                h2: build_client(true, 5_000, keepalive_secs, pool_idle_secs, pool_max_idle),
+                keepalive_secs,
+                pool_idle_secs,
+                pool_max_idle,
+                variants: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }),
         }
     }
 
     /// 取一个建连超时为 `connect_ms` 的客户端。None / 0 用默认那一对。
     fn pick(&self, http2_only: bool, connect_ms: Option<u64>) -> HttpClient {
+        let pools = &self.inner;
         let ms = match connect_ms {
             Some(v) => v.clamp(50, 60_000),
-            None => return if http2_only { self.h2.clone() } else { self.h1.clone() },
+            None => return if http2_only { pools.h2.clone() } else { pools.h1.clone() },
         };
         if ms == 5_000 {
-            return if http2_only { self.h2.clone() } else { self.h1.clone() };
+            return if http2_only { pools.h2.clone() } else { pools.h1.clone() };
         }
-        let mut g = self.variants.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = pools.variants.lock().unwrap_or_else(|e| e.into_inner());
         // 上限 16 组：规则里乱填一堆不同的毫秒数也不能让这里长成内存泄漏
         if g.len() > 16 && !g.contains_key(&ms) {
             g.clear();
         }
         let e = g.entry(ms).or_insert_with(|| {
             (
-                build_client(false, ms, self.keepalive_secs, self.pool_idle_secs, self.pool_max_idle),
-                build_client(true, ms, self.keepalive_secs, self.pool_idle_secs, self.pool_max_idle),
+                build_client(false, ms, pools.keepalive_secs, pools.pool_idle_secs, pools.pool_max_idle),
+                build_client(true, ms, pools.keepalive_secs, pools.pool_idle_secs, pools.pool_max_idle),
             )
         });
         if http2_only { e.1.clone() } else { e.0.clone() }
@@ -138,7 +147,7 @@ pub async fn serve_with_scheme(
     listener: TcpListener,
     scheme: &'static str,
 ) -> anyhow::Result<()> {
-    let cfg = state.snapshot().await;
+    let cfg = state.request_config().await;
     let clients = Clients::new(
         cfg.server.upstream_keepalive_secs,
         cfg.server.upstream_pool_idle_secs,
@@ -190,7 +199,7 @@ pub async fn handle(
 ) -> Response<ProxyBody> {
     let started = Instant::now();
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
-    let cfg = state.snapshot().await;
+    let cfg = state.request_config().await;
 
     // 真实客户端 IP：默认就取 TCP 对端；只有对端在 trusted_proxies 里才看转发头
     let client_ip = client_ip(
@@ -526,7 +535,8 @@ pub async fn handle(
                     .map(str::to_owned)
                     .unwrap_or_else(|| "/".to_string());
                 let ok = match &tok {
-                    Some(t) => crate::turnstile::verify(ts_group, t, &ip_str).await,
+                    // TLS 验证分支按需分配，避免每条普通 HTTP 连接也预留其 future。
+                    Some(t) => Box::pin(crate::turnstile::verify(ts_group, t, &ip_str)).await,
                     None => false,
                 };
                 if ok {
@@ -779,7 +789,7 @@ pub async fn handle(
     if !cfg.sites.is_empty() && !is_ws {
         if let Some(site) = crate::sites::pick(&cfg.sites, &host_str) {
             let site_name = site.display_name().to_string();
-            match crate::sites::serve_site(site, &path, &parts.method, state.base_dir()).await {
+            match Box::pin(crate::sites::serve_site(site, &path, &parts.method, state.base_dir())).await {
                 Some(mut resp) => {
                     // 条件请求：ETag 命中直接 304，别再读一遍盘
                     let inm = parts
@@ -1083,7 +1093,8 @@ pub async fn handle(
             ua: &ua,
             ip: &ip_str,
         };
-        return websocket_tunnel(parts, on_up, state.clone(), &cfg, meta).await;
+        // WS 握手的缓冲只在升级时分配，不放进所有请求共用的 future 布局。
+        return Box::pin(websocket_tunnel(parts, on_up, state.clone(), &cfg, meta)).await;
     }
 
     let uri = match Uri::builder()

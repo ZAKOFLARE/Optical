@@ -144,7 +144,7 @@ struct ConnStat {
 }
 
 pub struct AppState {
-    config: RwLock<Config>,
+    config: RwLock<Arc<Config>>,
     pub config_path: PathBuf,
     /// 配置版本号：每次成功写盘/重载自增，用于管理面乐观锁，防止旧页面覆盖新配置
     config_rev: AtomicU64,
@@ -241,7 +241,7 @@ impl AppState {
         Self {
             conf_history: ConfigHistory::with_dir(paths.config_history.clone()),
             audit: AuditLog::with_file(paths.audit_file.clone()),
-            config: RwLock::new(config),
+            config: RwLock::new(Arc::new(config)),
             config_rev: AtomicU64::new(1),
             config_path,
             paths,
@@ -290,12 +290,17 @@ impl AppState {
     }
 
     pub async fn snapshot(&self) -> Config {
-        self.config.read().await.clone()
+        self.config.read().await.as_ref().clone()
+    }
+
+    /// 请求共享不可变配置；热重载替换 Arc，已经在途的请求继续使用同一版本。
+    pub async fn request_config(&self) -> Arc<Config> {
+        Arc::clone(&*self.config.read().await)
     }
 
     /// 非阻塞取配置：accept 热路径用，拿不到锁就用默认值。
-    pub fn try_config(&self) -> Option<Config> {
-        self.config.try_read().ok().map(|g| g.clone())
+    pub fn try_config(&self) -> Option<Arc<Config>> {
+        self.config.try_read().ok().map(|g| Arc::clone(&*g))
     }
 
     pub async fn uptime_secs(&self) -> u64 {
@@ -322,7 +327,7 @@ impl AppState {
         effective.validate_ok_in(self.base_dir())?;
         self.stats_enabled
             .store(effective.metrics.enabled, std::sync::atomic::Ordering::Relaxed);
-        *self.config.write().await = effective;
+        *self.config.write().await = Arc::new(effective);
         // 版本号必须**在这里**同步自增，不能等热重载。
         // 以前的实现只有 watcher 自增：保存后页面立刻 GET 拿到的是旧版本号，
         // 1 秒后 watcher 再 +1，用户下一次保存就被自己的热重载顶成 409——
@@ -351,7 +356,7 @@ impl AppState {
         cfg.expand_apps();
         self.stats_enabled
             .store(cfg.metrics.enabled, std::sync::atomic::Ordering::Relaxed);
-        *self.config.write().await = cfg;
+        *self.config.write().await = Arc::new(cfg);
         self.config_rev.fetch_add(1, Ordering::Relaxed);
         self.metrics.reloads.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -372,7 +377,7 @@ impl AppState {
             .record(&cfg.to_toml(), &format!("restore-{}", id[..13.min(id.len())].replace('-', "")), &storage)?;
         cfg.save(&self.config_path)?;
         self.overrides.read().await.apply(&mut cfg);
-        *self.config.write().await = cfg;
+        *self.config.write().await = Arc::new(cfg);
         self.config_rev.fetch_add(1, Ordering::Relaxed);
         self.metrics.reloads.fetch_add(1, Ordering::Relaxed);
         self.audit.push(
@@ -573,7 +578,7 @@ impl AppState {
     /// 重新拉取远程名单。单个源失败时沿用上一次成功的结果——
     /// 订阅源崩了不代表内网该全放开，白名单模式下尤其致命。
     pub async fn refresh_ip_remote(&self) -> anyhow::Result<Arc<crate::ipfilter::RemoteList>> {
-        let cfg = self.snapshot().await;
+        let cfg = self.request_config().await;
         let urls = cfg.ip_filter.remote.clone();
         if urls.is_empty() {
             let empty = Arc::new(crate::ipfilter::RemoteList::default());
@@ -861,7 +866,7 @@ pub fn spawn_maintenance(state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
             // 配置可能随时被改：每轮都重新读，改完下一轮生效，不用重启
-            let cfg = state.snapshot().await;
+            let cfg = state.request_config().await;
             let m = cfg.maintenance.clone();
             if !m.enabled || m.interval_secs == 0 {
                 // 关掉时低频空转，别退化成"每 60 秒醒一次什么都不干"
@@ -870,7 +875,7 @@ pub fn spawn_maintenance(state: Arc<AppState>) {
             }
             tokio::time::sleep(Duration::from_secs(m.interval_secs.clamp(5, 86_400))).await;
 
-            let cfg = state.snapshot().await;
+            let cfg = state.request_config().await;
             let m = cfg.maintenance.clone();
             if !m.enabled {
                 continue;
@@ -935,7 +940,7 @@ pub fn spawn_apps_supervisor(state: Arc<AppState>) {
     tokio::spawn(async move {
         // 启动时先按 autostart 拉一轮
         let (apps, base) = {
-            let cfg = state.snapshot().await;
+            let cfg = state.request_config().await;
             (cfg.apps.clone(), state.base_dir().to_path_buf())
         };
         state.apps.supervise(&apps, &base).await;
@@ -944,7 +949,7 @@ pub fn spawn_apps_supervisor(state: Arc<AppState>) {
         loop {
             ticker.tick().await;
             let (apps, base) = {
-                let cfg = state.snapshot().await;
+                let cfg = state.request_config().await;
                 (cfg.apps.clone(), state.base_dir().to_path_buf())
             };
             state.apps.tick(&apps, &base).await;
@@ -979,11 +984,15 @@ pub fn spawn_sampler(state: Arc<AppState>) {
                 continue;
             }
             if std::time::Instant::now() >= next_trim {
-                let before = crate::sys::sample().rss_bytes;
+                // sample() 在 Windows 还会枚举系统线程；日志未开启时不为日志采样。
+                let before = tracing::enabled!(tracing::Level::DEBUG)
+                    .then(|| crate::sys::sample().rss_bytes);
                 crate::sys::trim_heap();
-                let after = crate::sys::sample().rss_bytes;
-                if after < before {
-                    tracing::debug!(freed_kb = (before - after) / 1024, "堆回收：空闲页已归还");
+                if let Some(before) = before {
+                    let after = crate::sys::sample().rss_bytes;
+                    if after < before {
+                        tracing::debug!(freed_kb = (before - after) / 1024, "堆回收：空闲页已归还");
+                    }
                 }
                 next_trim = std::time::Instant::now() + state.trim_interval();
             }
@@ -1024,7 +1033,7 @@ pub fn spawn_watcher(state: Arc<AppState>) {
                         }
                         let routes = cfg.routes.len();
                         let listen = cfg.server.listen.clone();
-                        *state.config.write().await = cfg;
+                        *state.config.write().await = Arc::new(cfg);
                         state.config_rev.fetch_add(1, Ordering::Relaxed);
                         state.metrics.reloads.fetch_add(1, Ordering::Relaxed);
                         tracing::info!(routes, listen = %listen, "配置已热重载");
@@ -1054,6 +1063,30 @@ mod tests {
             PathBuf::from("/tmp/optical-test.toml"),
             Overrides::default(),
         ))
+    }
+
+    #[tokio::test]
+    async fn requests_share_config_and_keep_their_revision_across_reload() {
+        let dir = std::env::temp_dir().join(format!("optical-config-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("optical.toml");
+        let s = AppState::new(Config::default(), path.clone(), Overrides::default());
+        let before = s.request_config().await;
+        assert!(Arc::ptr_eq(&before, &s.request_config().await));
+        assert!(Arc::ptr_eq(&before, &s.try_config().unwrap()));
+
+        let mut edited = s.snapshot().await;
+        edited.server.server_header = "updated".into();
+        assert_ne!(before.server.server_header, "updated");
+        edited.save(&path).unwrap();
+        s.reload_from_disk().await.unwrap();
+
+        let after = s.request_config().await;
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.server.server_header, "updated");
+        assert_ne!(before.server.server_header, "updated");
+        assert!(Arc::ptr_eq(&after, &s.request_config().await));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
