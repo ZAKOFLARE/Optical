@@ -795,7 +795,20 @@ pub async fn handle(
     if !cfg.sites.is_empty() && !is_ws {
         if let Some(site) = crate::sites::pick(&cfg.sites, &host_str) {
             let site_name = site.display_name().to_string();
-            match Box::pin(crate::sites::serve_site(site, &path, &parts.method, state.base_dir())).await {
+            let accept_enc = parts
+                .headers
+                .get(http::header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+            match Box::pin(crate::sites::serve_site(
+                site,
+                &path,
+                &parts.method,
+                state.base_dir(),
+                accept_enc,
+                &cfg.compression,
+            ))
+            .await
+            {
                 Some(mut resp) => {
                     // 条件请求：ETag 命中直接 304，别再读一遍盘
                     let inm = parts

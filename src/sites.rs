@@ -311,6 +311,8 @@ pub async fn serve_site(
     path: &str,
     method: &Method,
     base_dir: &Path,
+    accept_encoding: Option<&str>,
+    comp: &crate::config::CompressionConfig,
 ) -> Option<Response<ProxyBody>> {
     if method != Method::GET && method != Method::HEAD {
         return Some(
@@ -398,7 +400,42 @@ pub async fn serve_site(
 
     let (etag, lm) = validators(&meta);
     let mime = mime_of(&file);
+
+    // 静态文件此前完全不走压缩：15KB 的 HTML 原样出网，在跨网/非标端口这种烂路上
+    // 下载耗时会和响应体大小线性放大（实测 15KB≈2.3s，gzip 到 2KB≈0.25s）。
+    // 这里和代理路径共用同一套 negotiate/should_compress，行为保持一致。
+    let mut enc_used: Option<crate::compress::Enc> = None;
+    let mut body = body;
+    let mut etag = etag;
+    if method != Method::HEAD {
+        if let Some(enc) = accept_encoding.and_then(|a| crate::compress::negotiate(a, comp)) {
+            if crate::compress::should_compress(comp, 200, Some(mime), Some(len), false) {
+                match crate::compress::encode(enc, &body, comp.level) {
+                    // 压完反而更大（小文件常见）就直传，别为了"压过"而变大
+                    Ok(z) if z.len() < body.len() => {
+                        body = bytes::Bytes::from(z);
+                        // ETag 必须区分编码，否则缓存会把 gzip 的字节配上原来未压缩的标签，
+                        // 客户端条件请求就会 304 到错的表示
+                        etag = format!("{}-{}\"", etag.trim_end_matches('"'), enc.as_str());
+                        enc_used = Some(enc);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let mut resp = build(StatusCode::OK, body, mime, Some(etag), lm, site);
+    if let Some(enc) = enc_used {
+        resp.headers_mut().insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static(enc.as_str()),
+        );
+        resp.headers_mut().insert(
+            http::header::VARY,
+            HeaderValue::from_static("Accept-Encoding"),
+        );
+    }
     if method == Method::HEAD {
         resp.headers_mut().insert(
             http::header::CONTENT_LENGTH,
@@ -476,5 +513,62 @@ mod tests {
             httpdate(1_704_067_200).unwrap(),
             "Mon, 01 Jan 2024 00:00:00 GMT"
         );
+    }
+
+    #[tokio::test]
+    async fn static_file_is_compressed_and_etag_varies_by_encoding() {
+        use http_body_util::BodyExt;
+        let dir = std::env::temp_dir().join(format!("optical-site-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "<div>hello</div>".repeat(400); // ~5.6KB，够过 min_bytes
+        std::fs::write(dir.join("index.html"), &body).unwrap();
+
+        let mut s = site(&["a.example.com"]);
+        s.root = dir.to_string_lossy().to_string();
+        let comp = crate::config::CompressionConfig::default();
+        let m = http::Method::GET;
+
+        // 带 gzip：要有 content-encoding / vary，且实际变小
+        let plain = serve_site(&s, "/", &m, Path::new("."), None, &comp).await.unwrap();
+        let gz = serve_site(&s, "/", &m, Path::new("."), Some("gzip"), &comp)
+            .await
+            .unwrap();
+        assert_eq!(
+            gz.headers().get(http::header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+        assert_eq!(
+            gz.headers().get(http::header::VARY).unwrap(),
+            "Accept-Encoding"
+        );
+        let gz_len: usize = gz
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(gz_len < body.len(), "压缩后应更小：{gz_len} vs {}", body.len());
+
+        // ETag 必须按编码区分，否则条件请求会 304 到错的表示
+        let plain_etag = plain.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
+        let gz_etag = gz.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
+        assert_ne!(plain_etag, gz_etag);
+        assert!(gz_etag.contains("-gzip\""), "ETag 应带编码后缀：{gz_etag}");
+        assert!(is_not_modified(Some(&gz_etag), &gz));
+        assert!(!is_not_modified(Some(&plain_etag), &gz));
+
+        // 落盘验证 gzip 流可解回原文
+        let collected = gz.into_body().collect().await.unwrap().to_bytes();
+        let mut back = Vec::new();
+        std::io::copy(
+            &mut flate2::read::GzDecoder::new(&collected[..]),
+            &mut back,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(back).unwrap(), body);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
