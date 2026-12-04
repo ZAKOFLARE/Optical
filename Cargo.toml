@@ -1,6 +1,6 @@
 [package]
 name = "optical"
-version = "0.3.50"
+version = "0.3.51"
 edition = "2021"
 rust-version = "1.75"
 description = "Optical - 跨平台网关：转发/路由 + WAF + TLS + 双操作面"
@@ -25,6 +25,8 @@ tokio = { version = "1", features = [
     "io-util",
 ] }
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
 hyper-util = { version = "0.1", features = [
     "server-auto",
     "client-legacy",

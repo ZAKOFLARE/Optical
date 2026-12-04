@@ -107,11 +107,6 @@ pub fn find_group<'a>(cfg: &'a TurnstileConfig, host: &str) -> Option<&'a Turnst
     })
 }
 
-/// 这个 host 是否需要过旋转门。
-pub fn host_protected(cfg: &TurnstileConfig, host: &str) -> bool {
-    find_group(cfg, host).is_some()
-}
-
 /// 请求是否命中这个 host 自己的绕过条件（命中就跳过旋转门）。
 pub fn bypassed(cfg: &TurnstileConfig, host: &str, f: &crate::rules::ReqFacts<'_>) -> bool {
     let Some(group) = find_group(cfg, host) else {
@@ -306,11 +301,11 @@ mod tests {
     #[test]
     fn host_match_is_exact_and_case_insensitive() {
         let c = cfg();
-        assert!(host_protected(&c, "status.zakoflare.com"));
-        assert!(host_protected(&c, "STATUS.zakoflare.com"));
+        assert!(find_group(&c, "status.zakoflare.com").is_some());
+        assert!(find_group(&c, "STATUS.zakoflare.com").is_some());
         // 不支持通配：别的 host（哪怕是子域）都不保护
-        assert!(!host_protected(&c, "a.status.zakoflare.com"));
-        assert!(!host_protected(&c, "zakoflare.com"));
+        assert!(find_group(&c, "a.status.zakoflare.com").is_none());
+        assert!(find_group(&c, "zakoflare.com").is_none());
     }
 
     #[test]

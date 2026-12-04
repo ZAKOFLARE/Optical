@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
+/// 响应体错误统一成 `Box<dyn Error>`：静态大文件要流式吐（io::Error），
+/// 转发要透传上游错误（hyper::Error），两种错误必须能共存于同一个 body 类型。
+pub type ProxyBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 pub type HttpClient = Client<HttpConnector, ProxyBody>;
 
 const HOP_BY_HOP: [&str; 9] = [
@@ -490,7 +492,11 @@ pub async fn handle(
         if content_length > inspect_limit && inspect_limit != 0 {
             state.metrics.waf_skipped.fetch_add(1, Ordering::Relaxed);
         }
-        (None, incoming.boxed())
+        (None, {
+            incoming
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                .boxed()
+        })
     };
 
     // ---- Cloudflare Turnstile（旋转门）----
@@ -1451,14 +1457,14 @@ pub struct CountingBody {
 
 impl HttpBody for CountingBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.inner).poll_frame(cx) {
+        let res = match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(d) = frame.data_ref() {
                     this.state
@@ -1468,8 +1474,11 @@ impl HttpBody for CountingBody {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            other => other,
-        }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e) as Self::Error))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        };
+        res
     }
 
     fn is_end_stream(&self) -> bool {
