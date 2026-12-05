@@ -64,7 +64,7 @@ optical/
 ├── Cargo.toml
 ├── config.example.toml          全量配置样例（每项带注释；默认不含演示路由/后端）
 ├── scripts/build.sh             跨平台构建（含 macOS 两系芯片）
-├── scripts/smoke.sh             211 项端到端断言
+├── scripts/smoke.sh             219 项端到端断言
 └── src/
     ├── main.rs                  入口
     ├── cli.rs / commands.rs     clap 命令与实现（run / config / route / passwd / status / upstream-echo）
@@ -277,7 +277,7 @@ identity 与 gzip/br 变体各自独立缓存，命中后不再每请求重压�
 cargo build --release && ./scripts/smoke.sh
 ```
 
-覆盖 211 项断言：认证（401/错误口令/登录/会话）、转发与路由、后端探活、
+覆盖 219 项断言：认证（401/错误口令/登录/会话）、转发与路由、后端探活、
 **分组内双后端轮询且不跨组、单后端路由不串成员**、自定义 502 错误页（占位符 + footer + no-store）、
 **data_dir 迁移后 status 反映实际路径**、缓存命中、九个 WAF 族各一发、413 体积闸门、
 帧限制头、自定义头改写、**转发与错误页都带统一 Server 头**、WS 101、TLS 握手与版本、

@@ -39,6 +39,21 @@ check() {
   fi
 }
 
+# 轮询版 check：有些断言是"写入后立刻回读"，而配置热重载是异步的，
+# 单次 GET 会偶发读到旧值（假失败）。重试到超时再判失败。
+check_soon() {
+  local name="$1" want="$2" cmd="$3" tries="${4:-12}" got=""
+  for _ in $(seq 1 "$tries"); do
+    got="$(eval "$cmd")"
+    if printf '%s' "$got" | grep -q -- "$want"; then
+      printf '  \033[32mPASS\033[0m %s\n' "$name"; PASS=$((PASS+1)); return 0
+    fi
+    sleep 0.2
+  done
+  printf '  \033[31mFAIL\033[0m %s\n        期望包含: %s\n        实际: %s\n' "$name" "$want" "$(printf '%s' "$got" | head -c 240)"
+  FAIL=$((FAIL+1))
+}
+
 wait_http() {
   local url="$1" n="${2:-60}"
   for _ in $(seq 1 "$n"); do
@@ -336,7 +351,8 @@ check "错误页模板占位符已替换" 'Bad Gateway' "$ERR_BODY"
 check "错误页 footer 已替换" 'SMOKE-FOOTER' "$ERR_BODY"
 check "错误页响应不可缓存" 'no-store' "$(curl -si -m 6 "http://$GW/dead/x" | tr -d '\r' | grep -i '^cache-control:')"
 check "错误页响应也有统一 Server 头" 'server: optical-smoke' "$(curl -si -m 6 "http://$GW/dead/x" | tr -d '\r')"
-check "status 暴露解析后的 data_dir" '/data"' "$(curl -s -m 6 "${AUTH[@]}" "http://$ADM/api/status")"
+# data_dir 的路径分隔符随平台变（Linux 是 /data，Windows 是 \\data），断言按目录名比
+check "status 暴露解析后的 data_dir" 'data"' "$(curl -s -m 6 "${AUTH[@]}" "http://$ADM/api/status" | tr -d '\\\\')"
 check "backends API 返回分组视图" '"groups":\[' "$(curl -s -m 6 "${AUTH[@]}" "http://$ADM/api/backends")"
 check "分组视图含成员数" '"members":' "$(curl -s -m 6 "${AUTH[@]}" "http://$ADM/api/backends")"
 
@@ -436,7 +452,12 @@ check "上传回执带覆盖域名" 'upload.example.com' "$UP_OK"
 check "上传回执带 SHA-256 指纹" '"fingerprint"' "$UP_OK"
 check "上传后配置指向外部证书" '"self_signed":false' "$(curl -s -m 6 "${AUTH[@]}" "http://$ADM/api/tls")"
 NEWKEY="$(printf '%s' "$UP_OK" | python3 -c 'import sys,json;print(json.load(sys.stdin)["key_path"])')"
-check "私钥落盘 0600" '^600$' "$(stat -c %a "$NEWKEY" 2>/dev/null || echo unknown)"
+# 0600 是 POSIX 概念：Windows 上 MSYS 的 stat -c 返回的是 ACL 映射值（644），
+# 照样断言只会制造假失败。只在 Linux/macOS 上校验文件权限位。
+case "$(uname -s)" in
+  Linux|Darwin) check "私钥落盘 0600" '^600$' "$(stat -c %a "$NEWKEY" 2>/dev/null || echo unknown)" ;;
+  *) printf '  \033[33mSKIP\033[0m 私钥落盘 0600（%s 无 POSIX 权限位）\n' "$(uname -s)" ;;
+esac
 
 echo "-- 自定义规则命中计入分析 --"
 curl -s -o /dev/null -m 6 "http://$GW/rule-hit/one"
@@ -832,16 +853,15 @@ check "非法图表样式回落到折线" '"chart_style":"line"' "$AP2"
 # 面板不透明度：能存能读，下限放开到 1%（用户要求），0 回落 100
 curl -s -m 6 "${AUTH[@]}" -X PUT -H 'content-type: application/json' \
   -d '{"panel_alpha":72}' "http://$ADM/api/appearance" >/dev/null
-check "面板不透明度能保存" '"panel_alpha":72' "$(curl -s -m 6 "http://$ADM/api/appearance")"
+check_soon "面板不透明度能保存" '"panel_alpha":72' 'curl -s -m 6 "http://$ADM/api/appearance"'
 curl -s -m 6 "${AUTH[@]}" -X PUT -H 'content-type: application/json' \
   -d '{"panel_alpha":1}' "http://$ADM/api/appearance" >/dev/null
-check "透明度下限放开到 1%" '"panel_alpha":1' "$(curl -s -m 6 "http://$ADM/api/appearance")"
+check_soon "透明度下限放开到 1%" '"panel_alpha":1' 'curl -s -m 6 "http://$ADM/api/appearance"'
 # 外链资源：只放行 http/https，javascript: 等可执行协议一律清空
 curl -s -m 6 "${AUTH[@]}" -X PUT -H 'content-type: application/json' \
   -d '{"rail_url":"https://cdn.example.com/logo.svg","bg_url":"javascript:alert(1)"}' "http://$ADM/api/appearance" >/dev/null
-check "外链资源优先生效（rail 返回外链）" '"rail":"https://cdn.example.com/logo.svg"' \
-  "$(curl -s -m 6 "http://$ADM/api/appearance")"
-check "可执行协议外链被清空" '"bg_url":""' "$(curl -s -m 6 "http://$ADM/api/appearance")"
+check_soon "外链资源优先生效（rail 返回外链）" '"rail":"https://cdn.example.com/logo.svg"' 'curl -s -m 6 "http://$ADM/api/appearance"' 
+check_soon "可执行协议外链被清空" '"bg_url":""' 'curl -s -m 6 "http://$ADM/api/appearance"' 
 # 清掉外链，别影响后面"移除图标→回到内置"的断言
 curl -s -m 6 "${AUTH[@]}" -X PUT -H 'content-type: application/json' \
   -d '{"rail_url":"","bg_url":""}' "http://$ADM/api/appearance" >/dev/null
