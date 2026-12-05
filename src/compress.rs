@@ -13,7 +13,7 @@
 
 use crate::config::CompressionConfig;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Enc {
     Gzip,
     Brotli,

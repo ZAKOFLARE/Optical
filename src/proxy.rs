@@ -823,6 +823,7 @@ pub async fn handle(
                                 *k == http::header::ETAG
                                     || *k == http::header::CACHE_CONTROL
                                     || *k == http::header::LAST_MODIFIED
+                                    || *k == http::header::VARY
                             })
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect();

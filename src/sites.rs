@@ -7,28 +7,80 @@
 //! 安全底线：路径百分号解码后再逐段校验，`..` 一律拒绝；
 //! 落地前再 canonicalize 一次确认没跑出根目录（软链接打穿也算）。
 
+use crate::compress::{encode, negotiate, should_compress, Enc};
 use crate::proxy::ProxyBody;
 use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED};
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
-/// 静态文件内容缓存（按 mtime+size 失效）。
+/// 静态文件内容缓存（按 mtime+size 失效，LRU + 字节预算淘汰）。
 /// 命中后零文件 IO：canonicalize×2 + read 这几个 spawn_blocking 在高并发下会把
 /// tokio 的 blocking 池（默认 512）打满——同一台机器上转发是绿的、静态页却卡 2s，
-/// 根因就在这里。只缓存 ≤1 MiB 的文件，大文件照旧流式读。
+/// 根因就在这里。只缓存 ≤1 MiB 的文件，大文件照旧读盘。
+///
+/// 键里带编码：同一文件可能同时有 identity 和 gzip/br 两个变体，分别缓存，
+/// 避免「命中原始字节后每个请求再压一遍」的 CPU 热点。
+const FILE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+const FILE_CACHE_MAX_ENTRIES: usize = 4096;
+const FILE_CACHE_MAX_FILE_BYTES: usize = 1024 * 1024; // 单文件 ≤1 MiB
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    path: PathBuf,
+    /// `None` = 未压缩的原始字节；`Some(enc)` = 已按该编码压好的变体
+    enc: Option<Enc>,
+}
+
 struct CachedBody {
     mtime: u128,
     len: u64,
     body: bytes::Bytes,
 }
 
-static FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBody>>> = OnceLock::new();
+#[derive(Default)]
+struct FileCacheInner {
+    map: HashMap<CacheKey, CachedBody>,
+    /// 插入顺序，用于 LRU 淘汰
+    order: VecDeque<CacheKey>,
+    bytes: usize,
+}
 
-fn file_cache() -> &'static Mutex<HashMap<PathBuf, CachedBody>> {
-    FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+static FILE_CACHE: OnceLock<RwLock<FileCacheInner>> = OnceLock::new();
+
+fn file_cache() -> &'static RwLock<FileCacheInner> {
+    FILE_CACHE.get_or_init(|| RwLock::new(FileCacheInner::default()))
+}
+
+fn cache_get(key: &CacheKey, mtime: u128, len: u64) -> Option<bytes::Bytes> {
+    let g = file_cache().read().unwrap_or_else(|e| e.into_inner());
+    g.map
+        .get(key)
+        .filter(|c| c.mtime == mtime && c.len == len)
+        .map(|c| c.body.clone())
+}
+
+fn cache_put(key: CacheKey, mtime: u128, len: u64, body: bytes::Bytes) {
+    if body.is_empty() || body.len() > FILE_CACHE_MAX_FILE_BYTES {
+        return;
+    }
+    let mut g = file_cache().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = g.map.remove(&key) {
+        g.bytes = g.bytes.saturating_sub(old.body.len());
+        g.order.retain(|k| k != &key);
+    }
+    g.bytes += body.len();
+    g.map.insert(key.clone(), CachedBody { mtime, len, body });
+    g.order.push_back(key);
+    // LRU + 字节预算：超限从最旧开始逐出，直到回到预算内
+    while (g.bytes > FILE_CACHE_MAX_BYTES || g.map.len() > FILE_CACHE_MAX_ENTRIES) && g.map.len() > 1 {
+        let Some(victim) = g.order.pop_front() else { break };
+        if let Some(e) = g.map.remove(&victim) {
+            g.bytes = g.bytes.saturating_sub(e.body.len());
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -358,52 +410,6 @@ pub async fn serve_site(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let len = meta.len();
-
-    // 命中缓存（mtime 与大小都没变）就直接吐内存，跳过 canonicalize/read。
-    let cached = {
-        let g = file_cache().lock().unwrap_or_else(|e| e.into_inner());
-        g.get(&file)
-            .filter(|c| c.mtime == mtime && c.len == len)
-            .map(|c| c.body.clone())
-    };
-    let body = if let Some(b) = cached {
-        b
-    } else {
-        // 未命中才做安全校验（软链接不得穿出根目录）并读盘
-        let canon_root = tokio::fs::canonicalize(&root).await.ok();
-        let canon = match tokio::fs::canonicalize(&file).await {
-            Ok(c) => c,
-            Err(_) => return None,
-        };
-        if let Some(cr) = canon_root {
-            if !canon.starts_with(&cr) {
-                return None;
-            }
-        }
-        if method == Method::HEAD {
-            bytes::Bytes::new()
-        } else {
-            let raw = tokio::fs::read(&canon).await.ok()?;
-            let b = bytes::Bytes::from(raw);
-            if len <= 1024 * 1024 {
-                let mut g = file_cache().lock().unwrap_or_else(|e| e.into_inner());
-                if g.len() > 512 {
-                    g.clear();
-                }
-                g.insert(
-                    file.clone(),
-                    CachedBody {
-                        mtime,
-                        len,
-                        body: b.clone(),
-                    },
-                );
-            }
-            b
-        }
-    };
-
-    let (etag, lm) = validators(&meta);
     let mime = mime_of(&file);
 
     // 静态文件此前完全不走压缩：15KB 的 HTML 原样出网，在跨网/非标端口这种烂路上
@@ -414,26 +420,67 @@ pub async fn serve_site(
     let mut effective = comp.clone();
     effective.enabled = site.compress.unwrap_or(comp.enabled);
 
-    let mut enc_used: Option<crate::compress::Enc> = None;
-    let mut body = body;
-    let mut etag = etag;
-    if method != Method::HEAD {
-        if let Some(enc) = accept_encoding.and_then(|a| crate::compress::negotiate(a, &effective)) {
-            if crate::compress::should_compress(&effective, 200, Some(mime), Some(len), false) {
-                match crate::compress::encode(enc, &body, effective.level) {
-                    // 压完反而更大（小文件常见）就直传，别为了"压过"而变大
-                    Ok(z) if z.len() < body.len() => {
-                        body = bytes::Bytes::from(z);
-                        // ETag 必须区分编码，否则缓存会把 gzip 的字节配上原来未压缩的标签，
-                        // 客户端条件请求就会 304 到错的表示
-                        etag = format!("{}-{}\"", etag.trim_end_matches('"'), enc.as_str());
-                        enc_used = Some(enc);
-                    }
-                    _ => {}
+    // 先定「该不该压」，缓存键按编码区分：identity 与 gzip/br 各自独立存，
+    // 命中后既不读盘也不重新压缩。
+    let enc_eligible: Option<Enc> = if method != Method::HEAD {
+        accept_encoding
+            .and_then(|a| negotiate(a, &effective))
+            .filter(|_| should_compress(&effective, 200, Some(mime), Some(len), false))
+    } else {
+        None
+    };
+
+    // 命中缓存（mtime 与大小都没变）就直接吐内存，跳过 canonicalize/read/compress。
+    let key = CacheKey { path: file.clone(), enc: enc_eligible };
+    let (body, enc_used): (bytes::Bytes, Option<Enc>) = if let Some(b) = cache_get(&key, mtime, len) {
+        (b, enc_eligible)
+    } else {
+        // 未命中才做安全校验（软链接不得穿出根目录）并读盘。
+        // 先试 identity 变体，避免只为补一个编码变体就重新读一遍盘。
+        let identity_key = CacheKey { path: file.clone(), enc: None };
+        let raw = if let Some(b) = cache_get(&identity_key, mtime, len) {
+            b
+        } else {
+            let canon_root = tokio::fs::canonicalize(&root).await.ok();
+            let canon = match tokio::fs::canonicalize(&file).await {
+                Ok(c) => c,
+                Err(_) => return None,
+            };
+            if let Some(cr) = canon_root {
+                if !canon.starts_with(&cr) {
+                    return None;
                 }
             }
+            if method == Method::HEAD {
+                bytes::Bytes::new()
+            } else {
+                let raw = bytes::Bytes::from(tokio::fs::read(&canon).await.ok()?);
+                cache_put(identity_key, mtime, len, raw.clone());
+                raw
+            }
+        };
+
+        match enc_eligible {
+            Some(enc) => match encode(enc, &raw, effective.level) {
+                // 压完反而更大（小文件常见）就直传，别为了"压过"而变大
+                Ok(z) if z.len() < raw.len() => {
+                    let zb = bytes::Bytes::from(z);
+                    cache_put(key, mtime, len, zb.clone());
+                    (zb, Some(enc))
+                }
+                _ => (raw, None),
+            },
+            None => (raw, None),
         }
-    }
+    };
+
+    let (base_etag, lm) = validators(&meta);
+    // ETag 必须区分编码，否则缓存会把 gzip 的字节配上原来未压缩的标签，
+    // 客户端条件请求就会 304 到错的表示。
+    let etag = match enc_used {
+        Some(enc) => format!("{}-{}\"", base_etag.trim_end_matches('"'), enc.as_str()),
+        None => base_etag,
+    };
 
     let mut resp = build(StatusCode::OK, body, mime, Some(etag), lm, site);
     if let Some(enc) = enc_used {
