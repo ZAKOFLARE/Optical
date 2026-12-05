@@ -12,7 +12,7 @@ use crate::proxy::ProxyBody;
 use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED};
 use http::{Method, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -38,17 +38,25 @@ struct CachedBody {
     mtime: u128,
     len: u64,
     body: bytes::Bytes,
+    /// 最近一次命中的序号。淘汰按它挑最小的——命中只写原子变量，
+    /// 不需要拿写锁，读并发不受影响。
+    used: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct FileCacheInner {
     map: HashMap<CacheKey, CachedBody>,
-    /// 插入顺序，用于 LRU 淘汰
-    order: VecDeque<CacheKey>,
     bytes: usize,
 }
 
 static FILE_CACHE: OnceLock<RwLock<FileCacheInner>> = OnceLock::new();
+
+/// 单调递增的命中序号，只用于 LRU 比较大小
+static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn tick() -> u64 {
+    CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 fn file_cache() -> &'static RwLock<FileCacheInner> {
     FILE_CACHE.get_or_init(|| RwLock::new(FileCacheInner::default()))
@@ -59,7 +67,10 @@ fn cache_get(key: &CacheKey, mtime: u128, len: u64) -> Option<bytes::Bytes> {
     g.map
         .get(key)
         .filter(|c| c.mtime == mtime && c.len == len)
-        .map(|c| c.body.clone())
+        .map(|c| {
+            c.used.store(tick(), std::sync::atomic::Ordering::Relaxed);
+            c.body.clone()
+        })
 }
 
 fn cache_put(key: CacheKey, mtime: u128, len: u64, body: bytes::Bytes) {
@@ -69,14 +80,29 @@ fn cache_put(key: CacheKey, mtime: u128, len: u64, body: bytes::Bytes) {
     let mut g = file_cache().write().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = g.map.remove(&key) {
         g.bytes = g.bytes.saturating_sub(old.body.len());
-        g.order.retain(|k| k != &key);
     }
     g.bytes += body.len();
-    g.map.insert(key.clone(), CachedBody { mtime, len, body });
-    g.order.push_back(key);
-    // LRU + 字节预算：超限从最旧开始逐出，直到回到预算内
-    while (g.bytes > FILE_CACHE_MAX_BYTES || g.map.len() > FILE_CACHE_MAX_ENTRIES) && g.map.len() > 1 {
-        let Some(victim) = g.order.pop_front() else { break };
+    g.map.insert(
+        key,
+        CachedBody {
+            mtime,
+            len,
+            body,
+            used: std::sync::atomic::AtomicU64::new(tick()),
+        },
+    );
+    // LRU + 字节预算：超限就挑"最久没被命中"的那个逐出，直到回到预算内。
+    // 逐出是低频动作（只有写入时可能触发），O(n) 扫描换来的是真正的 LRU——
+    // 按插入顺序淘汰（FIFO）会把热点文件在冷文件轮换时挤掉。
+    while (g.bytes > FILE_CACHE_MAX_BYTES || g.map.len() > FILE_CACHE_MAX_ENTRIES)
+        && g.map.len() > 1
+    {
+        let victim = g
+            .map
+            .iter()
+            .min_by_key(|(_, c)| c.used.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|(k, _)| k.clone());
+        let Some(victim) = victim else { break };
         if let Some(e) = g.map.remove(&victim) {
             g.bytes = g.bytes.saturating_sub(e.body.len());
         }
@@ -432,7 +458,7 @@ pub async fn serve_site(
 
     // 命中缓存（mtime 与大小都没变）就直接吐内存，跳过 canonicalize/read/compress。
     let key = CacheKey { path: file.clone(), enc: enc_eligible };
-    let (body, enc_used): (bytes::Bytes, Option<Enc>) = if let Some(b) = cache_get(&key, mtime, len) {
+    let (mut body, enc_used): (bytes::Bytes, Option<Enc>) = if let Some(b) = cache_get(&key, mtime, len) {
         (b, enc_eligible)
     } else {
         // 未命中才做安全校验（软链接不得穿出根目录）并读盘。
@@ -473,6 +499,12 @@ pub async fn serve_site(
             None => (raw, None),
         }
     };
+
+    // HEAD 只回头部。命中缓存时上面会把整块字节带出来，这里必须清空——
+    // 否则 HEAD 响应会带上实体（Content-Length 还会被下面改回文件大小，长度与实体对不上）。
+    if method == Method::HEAD {
+        body = bytes::Bytes::new();
+    }
 
     let (base_etag, lm) = validators(&meta);
     // ETag 必须区分编码，否则缓存会把 gzip 的字节配上原来未压缩的标签，
@@ -645,6 +677,66 @@ mod tests {
             r.headers().get(http::header::CONTENT_ENCODING).unwrap(),
             "gzip"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_separates_identity_and_encoded_variants() {
+        let p = PathBuf::from("C:/cache-test/variants.txt");
+        let identity = CacheKey { path: p.clone(), enc: None };
+        let gz = CacheKey { path: p.clone(), enc: Some(Enc::Gzip) };
+        cache_put(identity.clone(), 1, 3, bytes::Bytes::from_static(b"raw"));
+        cache_put(gz.clone(), 1, 3, bytes::Bytes::from_static(b"gz!"));
+
+        assert_eq!(cache_get(&identity, 1, 3).unwrap(), &b"raw"[..]);
+        assert_eq!(cache_get(&gz, 1, 3).unwrap(), &b"gz!"[..]);
+        // mtime 或大小变了就不算命中
+        assert!(cache_get(&identity, 2, 3).is_none());
+        assert!(cache_get(&identity, 1, 99).is_none());
+    }
+
+    #[test]
+    fn cache_refuses_empty_and_oversized_bodies() {
+        // 空体绝不能进缓存：HEAD 走的就是空体，写进去会让后续 GET 命中 0 字节
+        let empty = CacheKey { path: PathBuf::from("C:/cache-test/empty"), enc: None };
+        cache_put(empty.clone(), 1, 0, bytes::Bytes::new());
+        assert!(cache_get(&empty, 1, 0).is_none());
+
+        let big = CacheKey { path: PathBuf::from("C:/cache-test/big"), enc: None };
+        let oversized = bytes::Bytes::from(vec![7u8; FILE_CACHE_MAX_FILE_BYTES + 1]);
+        cache_put(big.clone(), 1, 1, oversized);
+        assert!(cache_get(&big, 1, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn head_never_carries_a_body_even_when_cached() {
+        use http_body_util::BodyExt;
+        let dir = std::env::temp_dir().join(format!("optical-head-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "x".repeat(2048);
+        std::fs::write(dir.join("a.txt"), &body).unwrap();
+
+        let mut s = site(&["a.example.com"]);
+        s.root = dir.to_string_lossy().to_string();
+        let comp = crate::config::CompressionConfig::default();
+
+        // 先 GET 一次把内容灌进缓存
+        let get = serve_site(&s, "/a.txt", &http::Method::GET, Path::new("."), None, &comp)
+            .await
+            .unwrap();
+        assert_eq!(get.into_body().collect().await.unwrap().to_bytes().len(), body.len());
+
+        // 再 HEAD：长度照旧是文件大小，但实体必须为空
+        let head = serve_site(&s, "/a.txt", &http::Method::HEAD, Path::new("."), None, &comp)
+            .await
+            .unwrap();
+        assert_eq!(
+            head.headers().get(http::header::CONTENT_LENGTH).unwrap(),
+            body.len().to_string().as_str()
+        );
+        let got = head.into_body().collect().await.unwrap().to_bytes();
+        assert!(got.is_empty(), "HEAD 命中缓存后不应带实体，实际 {} 字节", got.len());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
