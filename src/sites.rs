@@ -49,6 +49,10 @@ pub struct SiteConfig {
     pub cache_secs: u64,
     /// 带指纹的静态资源：在 cache_secs 基础上加 immutable
     pub immutable: bool,
+    /// 是否压缩这个站点的响应：`None` 跟随全局 `[compression]`，
+    /// `Some(false)` 这个站点的文本一律原样出网（例如已经预压缩过），
+    /// `Some(true)` 即使全局关着也给这个站点压。
+    pub compress: Option<bool>,
     /// 额外响应头
     pub headers: Vec<(String, String)>,
 }
@@ -64,6 +68,7 @@ impl Default for SiteConfig {
             spa: false,
             cache_secs: 0,
             immutable: false,
+            compress: None,
             headers: Vec::new(),
         }
     }
@@ -404,13 +409,18 @@ pub async fn serve_site(
     // 静态文件此前完全不走压缩：15KB 的 HTML 原样出网，在跨网/非标端口这种烂路上
     // 下载耗时会和响应体大小线性放大（实测 15KB≈2.3s，gzip 到 2KB≈0.25s）。
     // 这里和代理路径共用同一套 negotiate/should_compress，行为保持一致。
+    // 站点级 `compress` 是给个别站点的例外：预压缩好的资源别二次压，
+    // 或者全站关压缩时单独给某个站点开。
+    let mut effective = comp.clone();
+    effective.enabled = site.compress.unwrap_or(comp.enabled);
+
     let mut enc_used: Option<crate::compress::Enc> = None;
     let mut body = body;
     let mut etag = etag;
     if method != Method::HEAD {
-        if let Some(enc) = accept_encoding.and_then(|a| crate::compress::negotiate(a, comp)) {
-            if crate::compress::should_compress(comp, 200, Some(mime), Some(len), false) {
-                match crate::compress::encode(enc, &body, comp.level) {
+        if let Some(enc) = accept_encoding.and_then(|a| crate::compress::negotiate(a, &effective)) {
+            if crate::compress::should_compress(&effective, 200, Some(mime), Some(len), false) {
+                match crate::compress::encode(enc, &body, effective.level) {
                     // 压完反而更大（小文件常见）就直传，别为了"压过"而变大
                     Ok(z) if z.len() < body.len() => {
                         body = bytes::Bytes::from(z);
@@ -568,6 +578,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8(back).unwrap(), body);
+
+        // 站点级开关优先级高于全局
+        let mut off = s.clone();
+        off.compress = Some(false);
+        let r = serve_site(&off, "/", &m, Path::new("."), Some("gzip"), &comp)
+            .await
+            .unwrap();
+        assert!(r.headers().get(http::header::CONTENT_ENCODING).is_none());
+
+        let mut global_off = comp.clone();
+        global_off.enabled = false;
+        let mut forced = s.clone();
+        forced.compress = Some(true);
+        let r = serve_site(&forced, "/", &m, Path::new("."), Some("gzip"), &global_off)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.headers().get(http::header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

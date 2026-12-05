@@ -167,6 +167,7 @@ audit_max_bytes = 4194304            # 审计日志总字节上限（约 4 MiB�
 # spa = false                    # true 时无扩展名的未命中路径回退到首页
 # cache_secs = 0                 # 0 = no-cache
 # immutable = false              # true 时带指纹的资源加 immutable
+# compress = true                # 站点级压缩开关：不写=跟随 [compression]，false=这个站点原样出网
 # headers = []
 
 # ---------- 动态项目：网关替你拉起并守护进程 ----------

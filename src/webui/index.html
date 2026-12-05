@@ -119,8 +119,11 @@
   .content{flex:1;overflow-y:auto;padding:18px 20px 40px}
   .page{display:none}
   .page.active{display:block}
-  .sec-head{display:flex;align-items:baseline;justify-content:space-between;gap:16px;
+  .sec-head{display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap;row-gap:8px;
     padding-bottom:9px;margin:0 0 12px;border-bottom:1px solid var(--line)}
+  /* 提示文本必须可收缩：长中文标题 + 两个按钮在 1280 宽下会把"保存"顶出视口 */
+  .sec-head .sec-hint{flex:1 1 240px;min-width:0}
+  .sec-head > .btn{flex:0 0 auto}
   .sec-head h2{margin:0;font-size:15px;font-weight:600}
   .sec-hint{font-size:12px;color:var(--ink-3)}
   .sec-hint code{font-family:var(--mono);font-size:11.5px;color:var(--ink-2)}
@@ -349,6 +352,10 @@
     color:var(--ink-2);white-space:pre-wrap;word-break:break-all}
   .rule-card.off{opacity:.62}
   .rule-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+  /* 头部里的 root 路径曾经把整行撑爆（1280 宽下"保存站点"被挤出视口）：
+     给它一个可收缩的槽位，路径超长就省略，别再顶开容器 */
+  .rule-head .head-path{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:38%}
+  .rule-head > .btn{flex:0 0 auto}
   .rule-head .rname{flex:0 0 220px;height:28px;border:1px solid var(--line-2);background:var(--panel);
     color:var(--ink);border-radius:var(--r);padding:0 8px;font-family:inherit;font-size:12.5px;font-weight:600}
   .rule-head .grow{flex:1}
@@ -361,8 +368,15 @@
   .mrow select{flex:0 0 116px}
   .mrow .mnames{flex:0 0 110px}
   .mrow input[data-path$=".value"]{flex:1}
-  .agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(268px,1fr));gap:8px 14px;margin-bottom:8px}
+  .agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(232px,1fr));gap:8px 14px;margin-bottom:8px}
+  /* 宽屏锁 4 列：auto-fill 会按 minmax 上限多塞一列，配合 span 2 的域名块正好顶出视口 */
+  @media (min-width:1040px){ .agrid{grid-template-columns:repeat(4,minmax(0,1fr))} }
   .af{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--ink-2)}
+  /* 站点域名编辑器：独立一行，不参与网格——否则 span 2 和 input 的固有宽度
+     一起把卡片撑出视口（实测 1280 宽下"保存站点"被挤到屏幕外） */
+  .af-hosts{margin-bottom:9px}
+  .af-hosts .ts-host-row:first-child{margin-top:0}
+  .af-hosts .ts-host-row input{font-size:12.5px}
   .ts-group-row{display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r);margin-bottom:6px}
   .ts-group-row b{font-size:13px}
   .ts-group-edit{border:1px solid var(--line-2);border-radius:var(--r);padding:10px;margin-bottom:8px;background:var(--panel-2,var(--panel))}
@@ -370,8 +384,11 @@
   .ts-host-row{display:flex;gap:8px;align-items:center;margin:6px 0}
   .ts-host-row input{flex:1;min-width:0;height:28px;border:1px solid var(--line-2);background:var(--panel);color:var(--ink);border-radius:var(--r);padding:0 8px;font-family:var(--mono);font-size:12px}
   .rule-sel{height:28px;border:1px solid var(--line-2);background:var(--panel);color:var(--ink);border-radius:var(--r);padding:0 8px;font-family:inherit;font-size:12px}
-  .af input,.af select{height:28px;border:1px solid var(--line-2);background:var(--panel);
-    color:var(--ink);border-radius:var(--r);padding:0 7px;font-family:inherit;font-size:12px}
+  /* 只约束直接子元素：域名行（.ts-host-row）里的 input 靠 flex 分配宽度，
+     命中后 100% + 删除按钮会撑爆卡片 */
+  .af > input,.af > select{height:28px;border:1px solid var(--line-2);background:var(--panel);
+    color:var(--ink);border-radius:var(--r);padding:0 7px;font-family:inherit;font-size:12px;
+    width:100%;min-width:0;box-sizing:border-box}
   .af .pair{display:flex;gap:6px}
   .af .pair input{flex:1;min-width:0}
   .tbl td.copyable:hover{color:var(--blue);text-decoration:underline;text-underline-offset:2px}
@@ -1654,6 +1671,10 @@
       "st.order":"先后顺序：先过 WAF，再走规则，然后看静态站点（域名精确匹配优先，* 兜底），最后才是路由转发。站点里没这个文件就继续往下走，不会硬塞一个 404 给你。",
       "st.path":"根目录可以写相对路径（相对配置文件所在目录）。想用 ../ 跳出目录、或拿软链接指到外面，都会被直接拒绝。",
       "st.name.ph":"站点名，如 官网","st.root":"根目录","st.open":"打开站点",
+      "st.f.hosts":"域名（一个站点可绑多个）","st.f.host.ph":"再填一个域名","st.f.addhost":"+ 添加域名",
+      "st.f.root":"站点根目录","st.f.index":"默认文档","st.f.cache":"浏览器缓存（秒）",
+      "st.f.spa":"单页应用回退","st.f.immutable":"带指纹资源 immutable",
+      "st.f.compress":"响应压缩","st.f.compress.inherit":"跟随全局","st.f.compress.on":"始终压缩","st.f.compress.off":"不压缩",
       "st.empty":"还没有站点。点右上角「新增站点」，填域名和根目录即可（例如 optical.zakoflare.com → /srv/www/optical）。",
       "cmd.failed":"操作失败","cmd.timeout":"网关没有回执（8 秒），请检查连接后重试",
       "gs.title":"全局检索","gs.go":"跳过去","gs.ph":"搜规则、路由、站点、应用、后端…（输入即筛）",
@@ -2022,6 +2043,10 @@
       "st.order":"Order: WAF → rules → static site (exact host, * fallback) → route proxy. A matched host with a missing file returns 404 rather than silently proxying.",
       "st.path":"root may be relative to the config file; traversal and symlink escapes are rejected.",
       "st.name.ph":"Site name","st.root":"Root","st.open":"Open",
+      "st.f.hosts":"Hosts (one site can bind many)","st.f.host.ph":"another host","st.f.addhost":"+ Add host",
+      "st.f.root":"Site root","st.f.index":"Index files","st.f.cache":"Browser cache (s)",
+      "st.f.spa":"SPA fallback","st.f.immutable":"Fingerprinted assets (immutable)",
+      "st.f.compress":"Response compression","st.f.compress.inherit":"Follow global","st.f.compress.on":"Always compress","st.f.compress.off":"Never compress",
       "st.empty":"No sites yet. Click \"New site\", fill host and root (e.g. optical.example.com → /srv/www/optical).",
       "cmd.failed":"Operation failed","cmd.timeout":"No reply from the gateway (8s) — check the connection",
       "gs.title":"Search","gs.go":"Go","gs.ph":"Search rules, routes, sites, apps, backends…",
@@ -3341,8 +3366,8 @@
   // ---------- 静态站点 ----------
   function blankSite(){
     return {
-      name:"", enabled:true, hosts:["*"], root:"public",
-      index:["index.html"], spa:false, cache_secs:0, immutable:false, headers:[]
+      name:"", enabled:true, hosts:[""], root:"public",
+      index:["index.html"], spa:false, cache_secs:0, immutable:false, compress:null, headers:[]
     };
   }
 
@@ -3352,24 +3377,45 @@
   }
 
   function siteCard(site, i){
-    var hosts = (site.hosts || []).join(", ");
+    var hosts = site.hosts || [""];
     var index = (site.index || []).join(", ");
+    // hosts 用行编辑器而不是逗号串：一个 root 绑多个域名是常态，
+    // 逗号串既看不见条数，也容易漏逗号把两个域名粘成一个"看似保存了"的废值。
+    var hostRows = hosts.map(function(h, j){
+      return '<div class="ts-host-row">'+
+        '<input data-si="'+i+'" data-sk="host" data-hi="'+j+'" value="'+esc(h||"")+'" placeholder="'+(j===0?"example.com":t("st.f.host.ph"))+'">'+
+        (hosts.length>1
+          ? '<button class="iconbtn" data-hact="del" data-si="'+i+'" data-hi="'+j+'" title="'+esc(t("rl.remove"))+'">×</button>'
+          : '')+
+      '</div>';
+    }).join("");
+    var cmp = site.compress === true ? "1" : (site.compress === false ? "0" : "");
     return '<div class="card rule-card'+(site.enabled ? "" : " off")+'" data-card="site-'+i+'">'+
       '<div class="rule-head">'+
         '<input class="rname" data-si="'+i+'" data-sk="name" value="'+esc(site.name||"")+'" placeholder="'+esc(t("st.name.ph"))+'">'+
         '<label class="rswitch"><input type="checkbox" data-si="'+i+'" data-sk="enabled"'+(site.enabled?" checked":"")+'>'+esc(t("rl.enabled"))+'</label>'+
         '<span class="grow"></span>'+
-        '<span class="sec-hint">'+esc(t("st.root"))+': <code>'+esc(site.root||"")+'</code></span>'+
+        '<span class="sec-hint head-path">'+esc(t("st.root"))+': <code>'+esc(site.root||"")+'</code></span>'+
         '<button class="btn btn-sm" data-sact="open" data-si="'+i+'">'+esc(t("st.open"))+'</button>'+
         '<button class="btn btn-sm danger-btn" data-sact="del" data-si="'+i+'">'+esc(t("rl.remove"))+'</button>'+
       '</div>'+
-      '<div class="rule-sec"><div class="agrid">'+
-        '<label class="af"><span>hosts</span><input type="text" data-si="'+i+'" data-sk="hosts" value="'+esc(hosts)+'" placeholder="example.com, *.example.com, *"></label>'+
-        '<label class="af"><span>root</span><input type="text" data-si="'+i+'" data-sk="root" value="'+esc(site.root||"")+'" placeholder="/srv/www/site"></label>'+
-        '<label class="af"><span>index</span><input type="text" data-si="'+i+'" data-sk="index" value="'+esc(index)+'" placeholder="index.html, index.htm"></label>'+
-        '<label class="af"><span>cache_secs</span><input type="number" min="0" data-si="'+i+'" data-sk="cache_secs" value="'+Number(site.cache_secs||0)+'"></label>'+
-        '<label class="af"><span>spa</span><select data-si="'+i+'" data-sk="spa"><option value="0"'+(site.spa?"":" selected")+'>false</option><option value="1"'+(site.spa?" selected":"")+'>true</option></select></label>'+
-        '<label class="af"><span>immutable</span><select data-si="'+i+'" data-sk="immutable"><option value="0"'+(site.immutable?"":" selected")+'>false</option><option value="1"'+(site.immutable?" selected":"")+'>true</option></select></label>'+
+      '<div class="rule-sec">'+
+        '<div class="af af-hosts"><span>'+esc(t("st.f.hosts"))+'</span>'+
+          '<div class="ts-host-block" style="margin:0;padding:6px 8px">'+hostRows+
+            '<button class="btn btn-sm" data-hact="add" data-si="'+i+'">'+esc(t("st.f.addhost"))+'</button>'+
+          '</div>'+
+        '</div>'+
+        '<div class="agrid">'+
+        '<label class="af"><span>'+esc(t("st.f.root"))+'</span><input type="text" data-si="'+i+'" data-sk="root" value="'+esc(site.root||"")+'" placeholder="/srv/www/site"></label>'+
+        '<label class="af"><span>'+esc(t("st.f.index"))+'</span><input type="text" data-si="'+i+'" data-sk="index" value="'+esc(index)+'" placeholder="index.html, index.htm"></label>'+
+        '<label class="af"><span>'+esc(t("st.f.cache"))+'</span><input type="number" min="0" data-si="'+i+'" data-sk="cache_secs" value="'+Number(site.cache_secs||0)+'"></label>'+
+        '<label class="af"><span>'+esc(t("st.f.spa"))+'</span><select data-si="'+i+'" data-sk="spa"><option value="0"'+(site.spa?"":" selected")+'>false</option><option value="1"'+(site.spa?" selected":"")+'>true</option></select></label>'+
+        '<label class="af"><span>'+esc(t("st.f.immutable"))+'</span><select data-si="'+i+'" data-sk="immutable"><option value="0"'+(site.immutable?"":" selected")+'>false</option><option value="1"'+(site.immutable?" selected":"")+'>true</option></select></label>'+
+        '<label class="af"><span>'+esc(t("st.f.compress"))+'</span><select data-si="'+i+'" data-sk="compress">'+
+          '<option value=""'+(cmp===""?" selected":"")+'>'+esc(t("st.f.compress.inherit"))+'</option>'+
+          '<option value="1"'+(cmp==="1"?" selected":"")+'>'+esc(t("st.f.compress.on"))+'</option>'+
+          '<option value="0"'+(cmp==="0"?" selected":"")+'>'+esc(t("st.f.compress.off"))+'</option>'+
+        '</select></label>'+
       '</div></div>'+
     '</div>';
   }
@@ -3395,6 +3441,16 @@
       var cfg = clone();
       cfg.sites = siteDraft().map(function(x){
         var o = JSON.parse(JSON.stringify(x));
+        // hosts 兜底归一化：行编辑器里可能留空行，或有人把 "a.com, b.com" 粘进单行，
+        // 这里统一拍平、去空、去重，别让一个"看着有值"的串变成匹配不上的废域名。
+        var seen = {};
+        o.hosts = (o.hosts || [])
+          .reduce(function(acc, h){ return acc.concat(String(h || "").split(",")); }, [])
+          .map(function(h){ return h.trim(); })
+          .filter(function(h){ return h && !seen[h.toLowerCase()] && (seen[h.toLowerCase()] = 1); });
+        if (!o.hosts.length) o.hosts = ["*"];
+        // 三态：空串=跟随全局，必须落成 null 而不是 false
+        if (o.compress !== true && o.compress !== false) delete o.compress;
         if (!o.headers) o.headers = [];
         return o;
       });
@@ -3406,7 +3462,11 @@
       var site = siteDraft()[i];
       if (!site) return;
       var k = el.getAttribute("data-sk");
-      if (k === "hosts" || k === "index"){
+      if (k === "host"){
+        var hi = Number(el.getAttribute("data-hi"));
+        if (!site.hosts) site.hosts = [""];
+        site.hosts[hi] = el.value.trim();
+      } else if (k === "index"){
         site[k] = el.value.split(",").map(function(x){ return x.trim(); }).filter(Boolean);
       } else if (k === "cache_secs"){
         site[k] = Number(el.value) || 0;
@@ -3414,6 +3474,8 @@
         site[k] = el.checked;
       } else if (k === "spa" || k === "immutable"){
         site[k] = el.value === "1";
+      } else if (k === "compress"){
+        site[k] = el.value === "1" ? true : (el.value === "0" ? false : null);
       } else {
         site[k] = el.value;
       }
@@ -3431,6 +3493,24 @@
       apply(el);
     });
     box.addEventListener("click", function(ev){
+      // hosts 行编辑器：加一行 / 删一行
+      var hbtn = ev.target.closest("[data-hact]");
+      if (hbtn){
+        var hi = Number(hbtn.getAttribute("data-si"));
+        var hs = siteDraft()[hi];
+        if (!hs) return;
+        if (!hs.hosts || !hs.hosts.length) hs.hosts = [""];
+        if (hbtn.getAttribute("data-hact") === "add"){
+          hs.hosts.push("");
+        } else {
+          var idx = Number(hbtn.getAttribute("data-hi"));
+          hs.hosts.splice(idx, 1);
+          if (!hs.hosts.length) hs.hosts = [""];
+        }
+        markEditing();
+        renderSites();
+        return;
+      }
       var btn = ev.target.closest("[data-sact]");
       if (!btn) return;
       var i = Number(btn.getAttribute("data-si"));
