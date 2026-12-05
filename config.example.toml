@@ -358,7 +358,8 @@ allow_from = []
 # ---------- Cloudflare Turnstile（旋转门）：人机验证 ----------
 # 独立于规则引擎、优先级更高：命中受保护 host 且未通过验证，直接弹挑战页，
 # 根本走不到 WAF/规则/上游。通过后发 HttpOnly 签名 cookie（HMAC，无状态，重启不丢）。
-# 一对 site_key/secret_key 最多绑 10 个 host，多域名要多组。
+# 一对 site_key/secret_key 最多绑 10 个 host（Cloudflare 侧限制，Optical 不做校验），
+# 超过就得在 CF 后台开新 widget，这里对应再加一组。
 [turnstile]
 enabled = false
 cookie_ttl_secs = 86400        # 通过后 cookie 有效期（秒），默认 24 小时
