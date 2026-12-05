@@ -109,6 +109,99 @@ fn cache_put(key: CacheKey, mtime: u128, len: u64, body: bytes::Bytes) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteCompress {
+    /// 跟随全局 `[compression]`
+    Inherit,
+    /// 不压缩（例如站点里已经是 .gz / .br 预压缩资源）
+    Off,
+    Gzip,
+    Brotli,
+    /// gzip + br，按 Accept-Encoding 协商（同权重优先 br）
+    Both,
+}
+
+impl SiteCompress {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SiteCompress::Inherit => "inherit",
+            SiteCompress::Off => "off",
+            SiteCompress::Gzip => "gzip",
+            SiteCompress::Brotli => "br",
+            SiteCompress::Both => "both",
+        }
+    }
+
+    /// 套到全局配置上得到这个站点实际生效的压缩参数
+    pub fn apply(self, global: &crate::config::CompressionConfig) -> crate::config::CompressionConfig {
+        let mut c = global.clone();
+        match self {
+            SiteCompress::Inherit => {}
+            SiteCompress::Off => c.enabled = false,
+            SiteCompress::Gzip => {
+                c.enabled = true;
+                c.gzip = true;
+                c.brotli = false;
+            }
+            SiteCompress::Brotli => {
+                c.enabled = true;
+                c.gzip = false;
+                c.brotli = true;
+            }
+            SiteCompress::Both => {
+                c.enabled = true;
+                c.gzip = true;
+                c.brotli = true;
+            }
+        }
+        c
+    }
+}
+
+// 老配置里是 `compress = true/false`，新配置写 `"both"` / `"off"` 这类字符串。
+// 两种都要能读：升级不该让线上配置解析失败。
+impl<'de> serde::Deserialize<'de> for SiteCompress {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{Error, Visitor};
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = SiteCompress;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("true/false 或 \"inherit\"/\"off\"/\"gzip\"/\"br\"/\"both\"")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<SiteCompress, E> {
+                Ok(if v { SiteCompress::Both } else { SiteCompress::Off })
+            }
+            fn visit_str<E: Error>(self, v: &str) -> Result<SiteCompress, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "" | "inherit" | "global" => Ok(SiteCompress::Inherit),
+                    "off" | "none" | "false" | "no" => Ok(SiteCompress::Off),
+                    "gzip" | "gz" => Ok(SiteCompress::Gzip),
+                    "br" | "brotli" => Ok(SiteCompress::Brotli),
+                    "both" | "all" | "true" | "yes" => Ok(SiteCompress::Both),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["inherit", "off", "gzip", "br", "both"],
+                    )),
+                }
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl serde::Serialize for SiteCompress {
+    fn serialize<S>(&self, s: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        s.serialize_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SiteConfig {
@@ -125,12 +218,16 @@ pub struct SiteConfig {
     pub spa: bool,
     /// 浏览器缓存秒数；0 表示 no-cache
     pub cache_secs: u64,
+    /// 边缘（CDN / 反向代理）缓存秒数：写进 `Cache-Control: s-maxage=`
+    /// - `None`：不下发 s-maxage，由下游按自己的默认策略决定
+    /// - `Some(0)`：明确告诉共享缓存"别存"
+    /// - `Some(n)`：共享缓存可以存 n 秒，浏览器仍按 `cache_secs`
+    pub edge_cache_secs: Option<u64>,
     /// 带指纹的静态资源：在 cache_secs 基础上加 immutable
     pub immutable: bool,
-    /// 是否压缩这个站点的响应：`None` 跟随全局 `[compression]`，
-    /// `Some(false)` 这个站点的文本一律原样出网（例如已经预压缩过），
-    /// `Some(true)` 即使全局关着也给这个站点压。
-    pub compress: Option<bool>,
+    /// 这个站点的压缩策略：`None` 跟随全局 `[compression]`。
+    /// 具体编码可在 gzip / br / 两者之间选，预压缩过的站点直接 Off。
+    pub compress: Option<SiteCompress>,
     /// 额外响应头
     pub headers: Vec<(String, String)>,
 }
@@ -145,6 +242,7 @@ impl Default for SiteConfig {
             index: vec!["index.html".to_string()],
             spa: false,
             cache_secs: 0,
+            edge_cache_secs: None,
             immutable: false,
             compress: None,
             headers: Vec::new(),
@@ -324,12 +422,23 @@ fn build(
     if let Some(v) = lm {
         b = b.header(LAST_MODIFIED, v);
     }
-    let cc = if site.cache_secs == 0 {
-        "no-cache".to_string()
-    } else if site.immutable {
-        format!("public, max-age={}, immutable", site.cache_secs)
-    } else {
-        format!("public, max-age={}", site.cache_secs)
+    // Cache-Control 分两层：max-age 管浏览器，s-maxage 管中间的共享缓存（CDN/边缘）。
+    // 站点在 EdgeOne 后面时，这两个数字往往是分开调的：页面让浏览器每次回源验证，
+    // 但允许边缘扛住流量；反之也可以让浏览器长缓存、边缘短缓存。
+    let cc = match (site.cache_secs, site.edge_cache_secs) {
+        (0, None) => "no-cache".to_string(),
+        // 只配了边缘缓存：浏览器每次验证，边缘可以存
+        (0, Some(e)) => format!("public, max-age=0, s-maxage={e}"),
+        (n, None) if site.immutable => format!("public, max-age={n}, immutable"),
+        (n, None) => format!("public, max-age={n}"),
+        (n, Some(0)) => {
+            // 明确要求共享缓存不存：s-maxage=0 + no-store 语义最明确
+            format!("public, max-age={n}, s-maxage=0, no-store")
+        }
+        (n, Some(e)) if site.immutable => {
+            format!("public, max-age={n}, s-maxage={e}, immutable")
+        }
+        (n, Some(e)) => format!("public, max-age={n}, s-maxage={e}"),
     };
     b = b.header(CACHE_CONTROL, cc);
     for (k, v) in &site.headers {
@@ -441,10 +550,12 @@ pub async fn serve_site(
     // 静态文件此前完全不走压缩：15KB 的 HTML 原样出网，在跨网/非标端口这种烂路上
     // 下载耗时会和响应体大小线性放大（实测 15KB≈2.3s，gzip 到 2KB≈0.25s）。
     // 这里和代理路径共用同一套 negotiate/should_compress，行为保持一致。
-    // 站点级 `compress` 是给个别站点的例外：预压缩好的资源别二次压，
-    // 或者全站关压缩时单独给某个站点开。
-    let mut effective = comp.clone();
-    effective.enabled = site.compress.unwrap_or(comp.enabled);
+    // 站点级 `compress` 是给个别站点的例外：预压缩好的资源别二次压、
+    // 只给某些客户端发 br、或者全站关压缩时单独给某个站点开。
+    let effective = site
+        .compress
+        .unwrap_or(SiteCompress::Inherit)
+        .apply(comp);
 
     // 先定「该不该压」，缓存键按编码区分：identity 与 gzip/br 各自独立存，
     // 命中后既不读盘也不重新压缩。
@@ -660,16 +771,42 @@ mod tests {
 
         // 站点级开关优先级高于全局
         let mut off = s.clone();
-        off.compress = Some(false);
+        off.compress = Some(SiteCompress::Off);
         let r = serve_site(&off, "/", &m, Path::new("."), Some("gzip"), &comp)
             .await
             .unwrap();
         assert!(r.headers().get(http::header::CONTENT_ENCODING).is_none());
 
+        // 只给 gzip：客户端同时接受 br 也只能拿 gzip
+        let mut gz_only = s.clone();
+        gz_only.compress = Some(SiteCompress::Gzip);
+        let r = serve_site(&gz_only, "/", &m, Path::new("."), Some("gzip, br"), &comp)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.headers().get(http::header::CONTENT_ENCODING).unwrap(),
+            "gzip"
+        );
+
+        // 只给 br：客户端不认 br 时不压，认 br 时必须是 br
+        let mut br_only = s.clone();
+        br_only.compress = Some(SiteCompress::Brotli);
+        let r = serve_site(&br_only, "/", &m, Path::new("."), Some("gzip"), &comp)
+            .await
+            .unwrap();
+        assert!(r.headers().get(http::header::CONTENT_ENCODING).is_none());
+        let r = serve_site(&br_only, "/", &m, Path::new("."), Some("gzip, br"), &comp)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.headers().get(http::header::CONTENT_ENCODING).unwrap(),
+            "br"
+        );
+
         let mut global_off = comp.clone();
         global_off.enabled = false;
         let mut forced = s.clone();
-        forced.compress = Some(true);
+        forced.compress = Some(SiteCompress::Both);
         let r = serve_site(&forced, "/", &m, Path::new("."), Some("gzip"), &global_off)
             .await
             .unwrap();
@@ -739,5 +876,88 @@ mod tests {
         assert!(got.is_empty(), "HEAD 命中缓存后不应带实体，实际 {} 字节", got.len());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cc_of(site: &SiteConfig) -> String {
+        build(
+            StatusCode::OK,
+            bytes::Bytes::from_static(b"x"),
+            "text/plain",
+            None,
+            None,
+            site,
+        )
+        .headers()
+        .get(CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string()
+    }
+
+    #[test]
+    fn cache_control_splits_browser_and_edge_ttl() {
+        let mut s = site(&["a.example.com"]);
+        // 只有浏览器缓存：保持原来的语义
+        s.cache_secs = 604800;
+        assert_eq!(cc_of(&s), "public, max-age=604800");
+
+        // 两层都配：max-age 管浏览器，s-maxage 管边缘
+        s.edge_cache_secs = Some(3600);
+        assert_eq!(cc_of(&s), "public, max-age=604800, s-maxage=3600");
+
+        // 浏览器不缓存、边缘缓存：页面每次都回源验证，但边缘能扛
+        s.cache_secs = 0;
+        assert_eq!(cc_of(&s), "public, max-age=0, s-maxage=3600");
+
+        // 明确让边缘别存
+        s.cache_secs = 600;
+        s.edge_cache_secs = Some(0);
+        assert_eq!(cc_of(&s), "public, max-age=600, s-maxage=0, no-store");
+
+        // 未配置边缘缓存且浏览器不缓存：仍是 no-cache
+        s.cache_secs = 0;
+        s.edge_cache_secs = None;
+        assert_eq!(cc_of(&s), "no-cache");
+
+        // immutable 只在浏览器长缓存时有意义
+        s.cache_secs = 31536000;
+        s.edge_cache_secs = Some(86400);
+        s.immutable = true;
+        assert_eq!(
+            cc_of(&s),
+            "public, max-age=31536000, s-maxage=86400, immutable"
+        );
+    }
+
+    #[test]
+    fn old_bool_compress_still_parses() {
+        // 0.3.52~0.3.54 写的是 compress = true/false，升级后不能解析失败
+        let old_true: SiteConfig = toml::from_str("compress = true").unwrap();
+        assert_eq!(old_true.compress, Some(SiteCompress::Both));
+        let old_false: SiteConfig = toml::from_str("compress = false").unwrap();
+        assert_eq!(old_false.compress, Some(SiteCompress::Off));
+
+        // 新写法按编码选
+        let br: SiteConfig = toml::from_str("compress = \"br\"").unwrap();
+        assert_eq!(br.compress, Some(SiteCompress::Brotli));
+        let inherit: SiteConfig = toml::from_str("compress = \"inherit\"").unwrap();
+        assert_eq!(inherit.compress, Some(SiteCompress::Inherit));
+
+        let bad = toml::from_str::<SiteConfig>("compress = \"lzma\"");
+        assert!(bad.is_err(), "未知编码要报错，不能静默当成不压缩");
+    }
+
+    #[test]
+    fn compress_variants_map_onto_global_switches() {
+        let g = crate::config::CompressionConfig::default();
+        let gz = SiteCompress::Gzip.apply(&g);
+        assert!(gz.enabled && gz.gzip && !gz.brotli);
+        let br = SiteCompress::Brotli.apply(&g);
+        assert!(br.enabled && !br.gzip && br.brotli);
+        let off = SiteCompress::Off.apply(&g);
+        assert!(!off.enabled);
+        let inherit = SiteCompress::Inherit.apply(&g);
+        assert_eq!(inherit.enabled, g.enabled);
     }
 }

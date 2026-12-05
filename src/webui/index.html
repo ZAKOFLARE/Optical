@@ -1675,6 +1675,8 @@
       "st.f.root":"站点根目录","st.f.index":"默认文档","st.f.cache":"浏览器缓存（秒）",
       "st.f.spa":"单页应用回退","st.f.immutable":"带指纹资源 immutable",
       "st.f.compress":"响应压缩","st.f.compress.inherit":"跟随全局","st.f.compress.on":"始终压缩","st.f.compress.off":"不压缩",
+      "st.f.compress.both":"gzip + br（推荐）","st.f.compress.gzip":"仅 gzip","st.f.compress.br":"仅 brotli",
+      "st.f.edge_cache":"边缘缓存（秒）","st.f.edge_cache.ph":"留空 = 不下发 s-maxage",
       "st.empty":"还没有站点。点右上角「新增站点」，填域名和根目录即可（例如 optical.zakoflare.com → /srv/www/optical）。",
       "cmd.failed":"操作失败","cmd.timeout":"网关没有回执（8 秒），请检查连接后重试",
       "gs.title":"全局检索","gs.go":"跳过去","gs.ph":"搜规则、路由、站点、应用、后端…（输入即筛）",
@@ -2047,6 +2049,8 @@
       "st.f.root":"Site root","st.f.index":"Index files","st.f.cache":"Browser cache (s)",
       "st.f.spa":"SPA fallback","st.f.immutable":"Fingerprinted assets (immutable)",
       "st.f.compress":"Response compression","st.f.compress.inherit":"Follow global","st.f.compress.on":"Always compress","st.f.compress.off":"Never compress",
+      "st.f.compress.both":"gzip + br (recommended)","st.f.compress.gzip":"gzip only","st.f.compress.br":"brotli only",
+      "st.f.edge_cache":"Edge cache (s)","st.f.edge_cache.ph":"empty = no s-maxage",
       "st.empty":"No sites yet. Click \"New site\", fill host and root (e.g. optical.example.com → /srv/www/optical).",
       "cmd.failed":"Operation failed","cmd.timeout":"No reply from the gateway (8s) — check the connection",
       "gs.title":"Search","gs.go":"Go","gs.ph":"Search rules, routes, sites, apps, backends…",
@@ -3367,7 +3371,7 @@
   function blankSite(){
     return {
       name:"", enabled:true, hosts:[""], root:"public",
-      index:["index.html"], spa:false, cache_secs:0, immutable:false, compress:null, headers:[]
+      index:["index.html"], spa:false, cache_secs:0, edge_cache_secs:null, immutable:false, compress:null, headers:[]
     };
   }
 
@@ -3389,7 +3393,13 @@
           : '')+
       '</div>';
     }).join("");
-    var cmp = site.compress === true ? "1" : (site.compress === false ? "0" : "");
+    // 压缩策略：老配置是 true/false，新配置是 inherit/off/gzip/br/both
+    var cmp = site.compress;
+    if (cmp === true) cmp = "both";
+    else if (cmp === false) cmp = "off";
+    else if (typeof cmp !== "string") cmp = "inherit";
+    var edge = site.edge_cache_secs;
+    var edgeVal = (edge === 0 || edge) ? String(edge) : "";
     return '<div class="card rule-card'+(site.enabled ? "" : " off")+'" data-card="site-'+i+'">'+
       '<div class="rule-head">'+
         '<input class="rname" data-si="'+i+'" data-sk="name" value="'+esc(site.name||"")+'" placeholder="'+esc(t("st.name.ph"))+'">'+
@@ -3408,13 +3418,16 @@
         '<div class="agrid">'+
         '<label class="af"><span>'+esc(t("st.f.root"))+'</span><input type="text" data-si="'+i+'" data-sk="root" value="'+esc(site.root||"")+'" placeholder="/srv/www/site"></label>'+
         '<label class="af"><span>'+esc(t("st.f.index"))+'</span><input type="text" data-si="'+i+'" data-sk="index" value="'+esc(index)+'" placeholder="index.html, index.htm"></label>'+
-        '<label class="af"><span>'+esc(t("st.f.cache"))+'</span><input type="number" min="0" data-si="'+i+'" data-sk="cache_secs" value="'+Number(site.cache_secs||0)+'"></label>'+
+        '<label class="af"><span>'+esc(t("st.f.cache"))+'</span><input type="number" min="0" data-si="'+i+'" data-sk="cache_secs" value="'+Number(site.cache_secs||0)+'" placeholder="0 = 每次验证"></label>'+
+        '<label class="af"><span>'+esc(t("st.f.edge_cache"))+'</span><input type="number" min="0" data-si="'+i+'" data-sk="edge_cache_secs" value="'+esc(edgeVal)+'" placeholder="'+esc(t("st.f.edge_cache.ph"))+'"></label>'+
         '<label class="af"><span>'+esc(t("st.f.spa"))+'</span><select data-si="'+i+'" data-sk="spa"><option value="0"'+(site.spa?"":" selected")+'>false</option><option value="1"'+(site.spa?" selected":"")+'>true</option></select></label>'+
         '<label class="af"><span>'+esc(t("st.f.immutable"))+'</span><select data-si="'+i+'" data-sk="immutable"><option value="0"'+(site.immutable?"":" selected")+'>false</option><option value="1"'+(site.immutable?" selected":"")+'>true</option></select></label>'+
         '<label class="af"><span>'+esc(t("st.f.compress"))+'</span><select data-si="'+i+'" data-sk="compress">'+
-          '<option value=""'+(cmp===""?" selected":"")+'>'+esc(t("st.f.compress.inherit"))+'</option>'+
-          '<option value="1"'+(cmp==="1"?" selected":"")+'>'+esc(t("st.f.compress.on"))+'</option>'+
-          '<option value="0"'+(cmp==="0"?" selected":"")+'>'+esc(t("st.f.compress.off"))+'</option>'+
+          '<option value="inherit"'+(cmp==="inherit"?" selected":"")+'>'+esc(t("st.f.compress.inherit"))+'</option>'+
+          '<option value="both"'+(cmp==="both"?" selected":"")+'>'+esc(t("st.f.compress.both"))+'</option>'+
+          '<option value="gzip"'+(cmp==="gzip"?" selected":"")+'>'+esc(t("st.f.compress.gzip"))+'</option>'+
+          '<option value="br"'+(cmp==="br"?" selected":"")+'>'+esc(t("st.f.compress.br"))+'</option>'+
+          '<option value="off"'+(cmp==="off"?" selected":"")+'>'+esc(t("st.f.compress.off"))+'</option>'+
         '</select></label>'+
       '</div></div>'+
     '</div>';
@@ -3449,8 +3462,15 @@
           .map(function(h){ return h.trim(); })
           .filter(function(h){ return h && !seen[h.toLowerCase()] && (seen[h.toLowerCase()] = 1); });
         if (!o.hosts.length) o.hosts = ["*"];
-        // 三态：空串=跟随全局，必须落成 null 而不是 false
-        if (o.compress !== true && o.compress !== false) delete o.compress;
+        // 压缩：inherit = 不写这个字段（跟随全局）；其余落成编码名
+        if (!o.compress || o.compress === "inherit") delete o.compress;
+        // 边缘缓存：空串 = 不下发 s-maxage，必须落成 null 而不是 0
+        if (o.edge_cache_secs === "" || o.edge_cache_secs === null ||
+            typeof o.edge_cache_secs === "undefined" || isNaN(Number(o.edge_cache_secs))) {
+          delete o.edge_cache_secs;
+        } else {
+          o.edge_cache_secs = Math.max(0, Number(o.edge_cache_secs) || 0);
+        }
         if (!o.headers) o.headers = [];
         return o;
       });
@@ -3470,12 +3490,15 @@
         site[k] = el.value.split(",").map(function(x){ return x.trim(); }).filter(Boolean);
       } else if (k === "cache_secs"){
         site[k] = Number(el.value) || 0;
+      } else if (k === "edge_cache_secs"){
+        // 空 = 不下发 s-maxage（null），0 是"明确不让边缘存"
+        site[k] = el.value === "" ? null : Math.max(0, Number(el.value) || 0);
       } else if (k === "enabled"){
         site[k] = el.checked;
       } else if (k === "spa" || k === "immutable"){
         site[k] = el.value === "1";
       } else if (k === "compress"){
-        site[k] = el.value === "1" ? true : (el.value === "0" ? false : null);
+        site[k] = el.value;
       } else {
         site[k] = el.value;
       }

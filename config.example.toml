@@ -165,9 +165,10 @@ audit_max_bytes = 4194304            # 审计日志总字节上限（约 4 MiB�
 # root = "/srv/www/optical"     # 相对路径按配置文件所在目录解析
 # index = ["index.html"]
 # spa = false                    # true 时无扩展名的未命中路径回退到首页
-# cache_secs = 0                 # 0 = no-cache
+# cache_secs = 0                 # 浏览器缓存秒数，0 = 每次回源验证（no-cache）
+# edge_cache_secs = 3600         # 边缘/CDN 缓存秒数 → s-maxage=N；不写则不下发，0 = 明确不让边缘存
 # immutable = false              # true 时带指纹的资源加 immutable
-# compress = true                # 站点级压缩开关：不写=跟随 [compression]，false=这个站点原样出网
+# compress = "both"             # 压缩策略：inherit(跟随全局) | off | gzip | br | both
 # headers = []
 
 # ---------- 动态项目：网关替你拉起并守护进程 ----------
