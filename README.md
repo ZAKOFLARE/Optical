@@ -44,11 +44,12 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 28 | 分析页 | 流量曲线 + 排行榜独立成页（概览只留 KPI）；左侧四个指标条带 sparkline、点一下切主曲线；底部三张 mini 排行卡（首张跟随当前维度）。排行榜 Top 5/10/20/50/100/200 或**全部**（`limit=0` 真的不截断，表格内部滚动、表头 sticky）。换视角时有加载遮罩，8 秒兜底收起 | ✅ |
 | 29 | 概览增强 | 状态码分布 / 缓存命中两个环形图 + 本进程内存、CPU、线程、运行时长（Linux 读 /proc，macOS 走 ps，Windows 用 GetProcessMemoryInfo/GetProcessTimes，读不到显示「—」） | ✅ |
 | 30 | WS 承载配置 | 配置版本号变化时 WS 直接推 `rev` + 完整 `config`，别的会话改完规则/路由这边不用刷新就能看到；本页正在编辑时不覆盖，保存后自动同步 | ✅ |
-| 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、缓存策略、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
+| 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、内存文件缓存（LRU + 64 MiB 字节预算，identity/gzip/br 分变体）、gzip/brotli 压缩（站点级 inherit/off/gzip/br/both）、边缘缓存 s-maxage、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
 | 32 | 动态项目 | `[[apps]]`：Go/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避），端口映射到 host+path_prefix，CORS（预检 + 真实响应，支持 *.example.com 通配，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502 | ✅ |
 | 33 | 端口放行 | 单独一页：端口 = "包能不能进内核栈"，与 URL/域名规则分开；按监听端口自动推导，幂等写入 nft / iptables / ufw（只 ACCEPT 不 DROP），配置保存后自动重放 | ✅ |
 | 34 | SSL | 自签证书带真实 SAN（`tls.san` + 域名），可一键重签；外部 cert/key 不会被覆盖；`tls.http_redirect` 全局 301；证书页展示来源/SAN/到期时间 | ✅ |
-| 35 | 内存回收 | 统计桶回收复用 + 裁剪迟滞；按 `server.heap_trim_secs`（默认 5 秒）高频轻扫归还空闲页 | ✅ |
+| 35 | 内存回收 | 统计桶回收复用 + 裁剪迟滞；静态文件缓存 LRU + 字节预算（64 MiB / 4096 条，单文件 ≤1 MiB）；按 `server.heap_trim_secs`（默认 5 秒）高频轻扫归还空闲页 | ✅ |
+| 36 | Cloudflare Turnstile（旋转门） | 按 host 分组（site_key/secret_key），未过验证弹挑战页、过测发 HttpOnly 会话 cookie（TTL 可配）；bypass 规则放行探针/API；挑战页与验证响应 no-store + Vary 防缓存串味 | ✅ |
 
 > **关于 QUIC**：它不是"加个监听器"就完事的。HTTP/3 需要 h3 帧层 + QUIC 传输 + TLS 会话票据一整套，
 > 而且必须先把 TLS 栈跑稳。本轮把 TLS/WS/gRPC 三层落地了，QUIC 留作独立里程碑——
@@ -73,7 +74,11 @@ optical/
     ├── proxy.rs                 转发核心（WAF → 缓存 → 路由 → 头改写 → 上游 → 计量）
     ├── waf.rs                   九族规则引擎（评分制）
     ├── cache.rs                 响应缓存（TTL + 字节/条数双限额 LRU）
+    ├── sites.rs                 静态站点直出 + 文件缓存（LRU 字节预算）+ 压缩
+    ├── compress.rs              gzip/brotli 协商与编码（Accept-Encoding 解析）
     ├── backends.rs              后端池 + 分组选路 + 四种负载均衡 + 主动探活
+    ├── apps.rs                  动态项目：拉起/守护/日志/端口映射
+    ├── turnstile.rs             Cloudflare Turnstile 人机验证（挑战页 + 会话 cookie）
     ├── errors.rs                自定义错误页（文件 / 内联 / 内置三级回退）
     ├── auth.rs                  argon2id + TOTP（可配摘要）+ 会话 + 限速
     ├── storage.rs               配置快照 + 审计日志（三重配额）
@@ -89,7 +94,7 @@ optical/
 
 ```bash
 cargo build --release          # 本机目标，产物 target/release/optical
-cargo test                     # 177 个单元测试
+cargo test                     # 198 个单元测试
 ```
 
 统一入口 `scripts/build.sh`（Linux / macOS / Windows Git Bash 通用）：
@@ -235,6 +240,10 @@ chunked 或超限请求直接跳过并计入 `waf_skipped`。
 缓存键含 host/path/query/accept-encoding，避免压缩内容串味。响应头 `x-optical-cache: HIT|MISS|BYPASS`
 可现场验证。只有 ≤ `max_bytes/4` 的响应才缓存（超过就流式直传，不为了缓存牺牲转发）。
 
+**静态站点文件缓存**：`[[sites]]` 的静态文件按 mtime+size 失效，命中后零文件 IO（跳过 canonicalize/read，
+高并发下不再打满 tokio blocking 池）。淘汰是真 LRU（按命中时间）+ 64 MiB 字节预算，单文件 ≤1 MiB；
+identity 与 gzip/br 变体各自独立缓存，命中后不再每请求重压。超过上限的大文件照旧读盘直传。
+
 ---
 
 ## WebUI
@@ -246,7 +255,7 @@ chunked 或超限请求直接跳过并计入 `waf_skipped`。
 | 概览 | 采样粒度 + 8 格 KPI（请求/带宽/缓存命中率/规则命中率/时长/TLS/路由后端/上游）+ 状态码与缓存两个环形图 + 本进程资源占用 + 全局检索 |
 | 分析 | 流量曲线 + 排行榜独立成页（路由/后端/域名/状态码/IP/UA/规则 多维分组，交叉筛选，P50/P999 分位） |
 | 路由 | 行内编辑、backend / 分组下拉引用、筛选、整表保存 |
-| 站点 | `[[sites]]` 静态站点直出，ETag/304、SPA 回退、缓存策略、额外响应头 |
+| 站点 | `[[sites]]` 静态站点直出，ETag/304、SPA 回退、内存缓存、压缩策略（gzip/br/both）、边缘缓存、额外响应头 |
 | 应用 | `[[apps]]` 动态项目：启停/重启/日志尾巴、端口映射、CORS |
 | 端口 | 端口放行（nft / iptables / ufw，只 ACCEPT 不 DROP） |
 | WAF | 总开关 + 模式 + 阈值；九族规则卡片（每族独立开关与参数，悬停 `?` 说明） |

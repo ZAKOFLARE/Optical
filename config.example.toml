@@ -355,6 +355,31 @@ enabled = true
 mode = "deny"                # deny | sameorigin | allow-from
 allow_from = []
 
+# ---------- Cloudflare Turnstile（旋转门）：人机验证 ----------
+# 独立于规则引擎、优先级更高：命中受保护 host 且未通过验证，直接弹挑战页，
+# 根本走不到 WAF/规则/上游。通过后发 HttpOnly 签名 cookie（HMAC，无状态，重启不丢）。
+# 一对 site_key/secret_key 最多绑 10 个 host，多域名要多组。
+[turnstile]
+enabled = false
+cookie_ttl_secs = 86400        # 通过后 cookie 有效期（秒），默认 24 小时
+
+# [[turnstile.groups]]
+# name = "zakoflare.com"       # 组名（给人看的，与密钥/站点无关）
+# site_key = "0x4AAAA..."      # 站点密钥（公开，写进挑战页）
+# secret_key = "0x4AAAA..."    # 密钥（保密，只用于服务端 siteverify 与 cookie 签名）
+#
+#   [[turnstile.groups.hosts]]
+#   host = "optical.zakoflare.com"      # 精确匹配，不支持通配
+#   # 绕过条件：命中就跳过旋转门（健康检查、监控探针、已知 API 等）
+#   [[turnstile.groups.hosts.bypass]]
+#   note = "放行监控探针"
+#   match_mode = "any"                  # all = AND（默认），any = OR
+#   [[turnstile.groups.hosts.bypass.matches]]
+#   kind = "header"
+#   name = "user-agent"
+#   op = "contains"
+#   value = "uptime-kuma"
+
 # ---------- 头改写 ----------
 # 示例（默认不启用）：复制下面几行并去掉注释即可
 # [[header_rules]]
