@@ -1,0 +1,286 @@
+//! HTTP/3 over QUIC（UDP）。
+//!
+//! 定位：**和 TCP 上的 HTTPS 是同一台网关的另一条腿**，不是第二套服务。
+//! 请求进来后走的是同一个 `proxy::handle`，WAF / 规则 / 缓存 / 站点 / 上游转发
+//! 一行都不重写——否则两条协议迟早出现"HTTP/2 拦得住、h3 拦不住"这种鬼故事。
+//!
+//! 几个刻意的取舍：
+//! - QUIC 强制 TLS1.3，不接受 `tls.min_version = 1.2`。TCP 那条继续谈 1.2/1.3，
+//!   UDP 这条只谈 1.3，两者互不影响。
+//! - 证书和 TCP 用同一对（`TlsMaterial` 里带过来的原始材料）。签两套证书等于
+//!   让客户端在协议切换时看到"换了个站点"。
+//! - 证书热载只在 TCP 侧生效；QUIC 的端点配置在启动时就固定了，换证书要重启。
+//!   这不是偷懒：quinn 的 ServerConfig 是 Arc 共享的，热替换得重建整个 endpoint。
+//! - WebSocket 的 `Upgrade` 在 h3 里属于 extended CONNECT，这里不实现，
+//!   升级请求会被明确拒掉，而不是挂在那里等超时。
+
+use crate::proxy::{self, Clients, ProxyBody};
+use crate::state::AppState;
+use anyhow::{Context, Result};
+use bytes::{Buf, Bytes};
+use http::{Response, StatusCode};
+use http_body_util::BodyExt;
+// http_body 没有作为直接依赖：从 hyper 的再导出拿，版本天然一致
+use hyper::body::{Body as HttpBody, Frame};
+use std::sync::Arc;
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+/// 请求体通道深度：够覆盖一个 MTU 突发，又不至于把大上传全塞进内存。
+const BODY_CHANNEL: usize = 8;
+
+/// HTTP/3 的 ALPN 标识。少了这个，QUIC 握手会因为"没有共同协议"直接失败。
+const ALPN_H3: &[u8] = b"h3";
+
+/// 用同一对证书装出 QUIC 的服务端配置。
+pub fn server_config(
+    certs: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+    key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<quinn::ServerConfig> {
+    use tokio_rustls::rustls;
+
+    // 只允许 TLS1.3：QUIC 的握手消息是 TLS1.3 的，配 1.2 会被 quinn 拒绝
+    const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    let mut rcfg = rustls::ServerConfig::builder_with_protocol_versions(TLS13_ONLY)
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("QUIC 装载证书失败")?;
+    rcfg.alpn_protocols = vec![ALPN_H3.to_vec()];
+    // 0-RTT 数据在应用层是有重放风险的；静态站点无所谓，但这条链路也跑代理，
+    // 统一关掉，宁可多一个 RTT 也不给重放留口子。
+    rcfg.max_early_data_size = 0;
+
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rcfg)
+        .context("QUIC 加密配置构建失败")?;
+    let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+
+    let mut transport = quinn::TransportConfig::default();
+    // 空闲超时别用默认的几十秒：手持设备切网时连接会静默挂着，白白占内存
+    transport.max_idle_timeout(Some(
+        std::time::Duration::from_secs(30)
+            .try_into()
+            .map_err(|e| anyhow::anyhow!("idle timeout 非法: {e}"))?,
+    ));
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    // 并发流上限：单连接内 h3 的请求并发就靠它兜
+    transport.max_concurrent_bidi_streams(256u32.into());
+    server.transport = Arc::new(transport);
+
+    Ok(server)
+}
+
+/// QUIC 监听循环。UDP socket 由调用方绑好再传进来（便于统一报错文案）。
+pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::ServerConfig) -> Result<()> {
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        socket
+            .into_std()
+            .context("UDP socket 转 std 失败")?,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .context("QUIC endpoint 创建失败")?;
+
+    let cfg = state.request_config().await;
+    let clients = Clients::new(
+        cfg.server.upstream_keepalive_secs,
+        cfg.server.upstream_pool_idle_secs,
+        cfg.server.upstream_pool_max_idle,
+    );
+
+    loop {
+        let Some(incoming) = endpoint.accept().await else {
+            return Ok(());
+        };
+        let state = state.clone();
+        let clients = clients.clone();
+        tokio::spawn(async move {
+            match incoming.await {
+                Ok(conn) => {
+                    let peer = conn.remote_address();
+                    // 和 TCP 侧同一套连接闸：QUIC 更容易被单 IP 开一堆连接刷内存，
+                    // 少这道闸等于给 UDP 开个后门
+                    let (max_active, max_per_sec) = state.config_for_limits();
+                    let Some(guard) = state.try_acquire_conn(peer.ip(), max_active, max_per_sec)
+                    else {
+                        tracing::warn!(%peer, "QUIC 连接数超限");
+                        conn.close(0u32.into(), b"too many connections");
+                        return;
+                    };
+                    let _guard = guard;
+                    let conn = h3_quinn::Connection::new(conn);
+                    let mut h3 = match h3::server::Connection::<_, Bytes>::new(conn).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            tracing::debug!(%peer, error = %e, "h3 连接建立失败");
+                            return;
+                        }
+                    };
+                    loop {
+                        match h3.accept().await {
+                            Ok(Some(resolver)) => {
+                                let state = state.clone();
+                                let clients = clients.clone();
+                                tokio::spawn(async move {
+                                    // h3 0.0.9 把"读请求头"拆成了单独一步：
+                                    // 不在这里 await 就不会占用连接级的 accept 循环
+                                    match resolver.resolve_request().await {
+                                        Ok((req, stream)) => {
+                                            if let Err(e) =
+                                                handle_request(req, stream, state, clients, peer).await
+                                            {
+                                                tracing::debug!(%peer, error = %e, "h3 请求处理失败");
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!(%peer, error = %e, "h3 请求头解析失败")
+                                        }
+                                    }
+                                });
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                tracing::debug!(%peer, error = %e, "h3 accept 结束");
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "QUIC 握手失败");
+                }
+            }
+        });
+    }
+}
+
+async fn handle_request<S>(
+    req: http::Request<()>,
+    stream: h3::server::RequestStream<S, Bytes>,
+    state: Arc<AppState>,
+    clients: Clients,
+    peer: std::net::SocketAddr,
+) -> Result<()>
+where
+    S: h3::quic::BidiStream<Bytes> + Send + 'static,
+    <S as h3::quic::BidiStream<Bytes>>::RecvStream: Send + 'static,
+    <S as h3::quic::BidiStream<Bytes>>::SendStream: Send + 'static,
+{
+    let (mut send, recv) = stream.split();
+
+    // 请求体：分成收/发两半，收的一半交给后台任务推进 mpsc，
+    // 这样 proxy::handle 拿到的仍然是一个普通 Body，不需要知道 QUIC 的存在。
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(BODY_CHANNEL);
+    let mut recv = recv;
+    tokio::spawn(async move {
+        loop {
+            match recv.recv_data().await {
+                Ok(Some(mut chunk)) => {
+                    let n = chunk.remaining();
+                    let bytes = chunk.copy_to_bytes(n);
+                    if tx.send(Ok(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!("{e}"))))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let (parts, _) = req.into_parts();
+    let body = H3Body { rx };
+    let req = http::Request::from_parts(parts, body);
+
+    let resp = proxy::handle(req, state, clients, peer, "https").await;
+
+    // WebSocket 升级在 h3 走 extended CONNECT，这里没实现；明确拒绝比挂着好。
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let only = Response::builder()
+            .status(StatusCode::NOT_IMPLEMENTED)
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(text_body("HTTP/3 暂不支持 WebSocket 升级，请走 HTTP/1.1 或 HTTP/2"))
+            .unwrap();
+        return send_response(&mut send, only).await;
+    }
+
+    send_response(&mut send, resp).await
+}
+
+/// 把内部响应写回 h3 流。
+async fn send_response<S>(
+    send: &mut h3::server::RequestStream<S, Bytes>,
+    resp: Response<ProxyBody>,
+) -> Result<()>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    let (parts, mut body) = resp.into_parts();
+    let mut builder = Response::builder().status(parts.status);
+    if let Some(h) = builder.headers_mut() {
+        for (k, v) in parts.headers.iter() {
+            // h3 明确禁止这些逐跳头（RFC 9114 §4.1），带了会被对端判为协议错误
+            if matches!(
+                k.as_str(),
+                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+            ) {
+                continue;
+            }
+            h.append(k, v.clone());
+        }
+    }
+    let head = builder.body(()).context("响应头构造失败")?;
+    send.send_response(head)
+        .await
+        .context("h3 发送响应头失败")?;
+
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| anyhow::anyhow!("读取响应体失败: {e}"))?;
+        if let Ok(data) = frame.into_data() {
+            if !data.is_empty() {
+                send.send_data(data).await.context("h3 发送响应体失败")?;
+            }
+        }
+    }
+    send.finish().await.context("h3 结束流失败")?;
+    Ok(())
+}
+
+/// 把 mpsc 包成 http_body::Body
+struct H3Body {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl HttpBody for H3Body {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        match this.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(Ok(b))) => {
+                std::task::Poll::Ready(Some(Ok(Frame::data(b))))
+            }
+            std::task::Poll::Ready(Some(Err(e))) => {
+                std::task::Poll::Ready(Some(Err(Box::new(e) as Self::Error)))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// 临时响应体：几行纯文本，不值得开一条 ProxyBody 流水线
+fn text_body(s: &str) -> ProxyBody {
+    http_body_util::Full::new(Bytes::from(s.to_string()))
+        .map_err(|never| match never {})
+        .boxed()
+}

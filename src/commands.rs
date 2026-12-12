@@ -162,9 +162,36 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             &cfg.tls,
             &state.paths.tls_dir,
             state.base_dir(),
-            material,
+            material.clone(),
         ));
         crate::tls::spawn_hot_reload(state.clone(), hot.clone());
+
+        // ---- QUIC / HTTP3（UDP）----
+        // 放在 TCP 起来之后：证书材料来自同一份 TlsMaterial，
+        // 端口默认就跟 listen 同号（只是换成 UDP），
+        // 所以 `listen = 0.0.0.0:443` 自然就是 UDP:443。
+        if cfg.tls.quic {
+            let quic_addr = if cfg.tls.quic_listen.trim().is_empty() {
+                cfg.tls.listen.clone()
+            } else {
+                cfg.tls.quic_listen.clone()
+            };
+            match quic_material(&material) {
+                Ok(sc) => match tokio::net::UdpSocket::bind(&quic_addr).await {
+                    Ok(sock) => {
+                        tracing::info!(addr = %quic_addr, "QUIC 监听已启动（HTTP/3，强制 TLS1.3）");
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = crate::quic::serve(st, sock, sc).await {
+                                tracing::error!(error = %e, "QUIC 监听退出");
+                            }
+                        });
+                    }
+                    Err(e) => tracing::error!(addr = %quic_addr, error = %e, "QUIC 端口绑定失败（UDP）"),
+                },
+                Err(e) => tracing::error!(error = %e, "QUIC 配置构建失败，HTTP/3 不启动"),
+            }
+        }
 
         let st = state.clone();
         let h = hot.clone();
@@ -308,6 +335,12 @@ async fn bind(addr: &str, label: &str) -> Result<tokio::net::TcpListener> {
         .with_context(|| format!("{label}注册到事件循环失败（{addr}）"))
 }
 
+/// 从 TLS 材料里装出 QUIC 配置。单独抽出来是为了把"证书能装"和"端口能绑"
+/// 分成两条清晰的错误路径——两者失败都该在日志里说清楚，而不是笼统报一句启动失败。
+fn quic_material(m: &crate::tls::TlsMaterial) -> Result<quinn::ServerConfig> {
+    crate::quic::server_config(m.certs.clone(), m.key.as_ref().clone_key())
+}
+
 fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&crate::tls::TlsMaterial>) {
     println!();
     println!("  OPTICAL  v{}", env!("CARGO_PKG_VERSION"));
@@ -344,6 +377,14 @@ fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&cr
     }
     if !cfg.tls.listen_v6.trim().is_empty() {
         println!("  https6    https://{}", cfg.tls.listen_v6);
+    }
+    if cfg.tls.quic {
+        let addr = if cfg.tls.quic_listen.trim().is_empty() {
+            cfg.tls.listen.trim()
+        } else {
+            cfg.tls.quic_listen.trim()
+        };
+        println!("  quic      udp/{addr}  [HTTP/3, TLS1.3]");
     }
     println!("  upstream  {}", cfg.server.default_upstream);
     println!(

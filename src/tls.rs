@@ -6,6 +6,7 @@
 //! 最低版本由 `tls.min_version` 决定：`1.3` 时只装载 TLS1.3，`1.2` 时两者都开。
 
 use crate::config::TlsConfig;
+use http::header::HeaderValue;
 use crate::proxy::{self, Clients};
 use crate::state::AppState;
 use anyhow::{anyhow, Context, Result};
@@ -29,8 +30,14 @@ pub fn install_crypto_provider() {
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 }
 
+#[derive(Clone)]
 pub struct TlsMaterial {
     pub acceptor: TlsAcceptor,
+    /// 同一对材料也给 QUIC 用：TCP 与 UDP 必须签同一张证书，
+    /// 否则浏览器在 h3 升级时看到的是"换了个身份"。
+    pub certs: Vec<CertificateDer<'static>>,
+    /// 私钥不能 Clone（里面是 SEC1/PKCS8 结构），用 Arc 让 QUIC 和 TCP 共享同一份
+    pub key: std::sync::Arc<tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>>,
     /// 自签时返回证书路径，方便运维去信任它
     pub cert_path: Option<PathBuf>,
     pub self_signed: bool,
@@ -108,9 +115,13 @@ pub fn build_acceptor(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> Resul
     };
 
     let server = build_config(cfg, &cert_pem, &key_pem)?;
+    // 单独再解析一次拿原始材料：build_config 内部把 certs/key move 进了 rustls 配置
+    let (certs, key) = parse_material(&cert_pem, &key_pem)?;
 
     Ok(TlsMaterial {
         acceptor: TlsAcceptor::from(Arc::new(server)),
+        certs,
+        key: std::sync::Arc::new(key),
         cert_path,
         self_signed,
         versions: if cfg.min_version == "1.3" { "TLS 1.3" } else { "TLS 1.2+" },
@@ -120,14 +131,24 @@ pub fn build_acceptor(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> Resul
 
 /// 用一对 PEM 装出 rustls 配置。抽出来是为了"先验证再决定要不要降级"：
 /// 证书与私钥不配对这件事，只有真装一遍才知道。
-fn build_config(cfg: &TlsConfig, cert_pem: &str, key_pem: &str) -> Result<RustlsConfig> {
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_pem.as_bytes())
-            .collect::<Result<_, _>>()
-            .context("解析证书 PEM 失败")?;
+fn parse_material(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(
+    Vec<CertificateDer<'static>>,
+    tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>,
+)> {
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .context("解析证书 PEM 失败")?;
     let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
         .context("解析私钥 PEM 失败")?
         .ok_or_else(|| anyhow!("私钥文件里没有 PKCS#8/PKCS#1/SEC1 私钥"))?;
+    Ok((certs, key))
+}
+
+fn build_config(cfg: &TlsConfig, cert_pem: &str, key_pem: &str) -> Result<RustlsConfig> {
+    let (certs, key) = parse_material(cert_pem, key_pem)?;
 
     // 用 const 静态切片，避免临时数组的借用问题
     const TLS13_ONLY: &[&tokio_rustls::rustls::SupportedProtocolVersion] =
@@ -323,6 +344,26 @@ pub fn spawn_hot_reload(state: Arc<AppState>, hot: Arc<HotAcceptor>) {
 }
 
 /// HTTPS 监听循环：先握手再交给同一套 handle。
+/// Alt-Svc 的值：只有开了 QUIC 才发，端口取 QUIC 实际监听端口。
+/// `ma=86400` 是一天的缓存期——太短会让客户端反复回退，太长则端口变更后
+/// 客户端还会往老端口打，取个中间值。
+fn alt_svc_value(cfg: &TlsConfig) -> Option<HeaderValue> {
+    if !cfg.quic {
+        return None;
+    }
+    let addr = if cfg.quic_listen.trim().is_empty() {
+        cfg.listen.trim().to_string()
+    } else {
+        cfg.quic_listen.trim().to_string()
+    };
+    let port = addr.rsplit(':').next().unwrap_or("443");
+    let port = port.trim();
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400")).ok()
+}
+
 pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcceptor>) -> Result<()> {
     let cfg = state.request_config().await;
     let clients = Clients::new(
@@ -330,6 +371,8 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
         cfg.server.upstream_pool_idle_secs,
         cfg.server.upstream_pool_max_idle,
     );
+    // Alt-Svc 只跟 tls 配置有关，循环外算一次；放进循环里会让闭包每轮 move 一份 cfg
+    let alt_svc = alt_svc_value(&cfg.tls);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -349,6 +392,7 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
         let acceptor = hot.acceptor();
         let state = state.clone();
         let clients = clients.clone();
+        let alt_svc = alt_svc.clone();
 
         tokio::spawn(async move {
             let tls = match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await {
@@ -369,11 +413,21 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
 
             let io = TokioIo::new(tls);
             let builder = auto::Builder::new(TokioExecutor::new());
+            let alt_svc = alt_svc.clone();
             let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                 let state = state.clone();
                 let clients = clients.clone();
+                let alt_svc = alt_svc.clone();
                 async move {
-                    let resp = proxy::handle(req, state, clients, peer, "https").await;
+                    let mut resp = proxy::handle(req, state, clients, peer, "https").await;
+                    // Alt-Svc：告诉客户端"同一个域名还有个 UDP 版本"。
+                    // 没有这条，浏览器永远不会主动试 h3——QUIC 端口开着也没人用。
+                    if let Some(v) = alt_svc {
+                        resp.headers_mut().insert(
+                            http::header::HeaderName::from_static("alt-svc"),
+                            v,
+                        );
+                    }
                     Ok::<_, Infallible>(resp)
                 }
             });
@@ -723,6 +777,24 @@ pub fn describe(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> serde_json:
 }
 
 #[cfg(test)]
+
+    #[test]
+    fn alt_svc_only_when_quic_enabled() {
+        let mut cfg = TlsConfig::default();
+        cfg.listen = "0.0.0.0:443".into();
+        assert!(alt_svc_value(&cfg).is_none(), "没开 QUIC 就不该发 Alt-Svc");
+
+        cfg.quic = true;
+        assert_eq!(
+            alt_svc_value(&cfg).unwrap().to_str().unwrap(),
+            "h3=\":443\"; ma=86400"
+        );
+
+        // 单独指定 UDP 端口时以它为准
+        cfg.quic_listen = "0.0.0.0:8443".into();
+        assert!(alt_svc_value(&cfg).unwrap().to_str().unwrap().contains(":8443"));
+    }
+
 mod tests {
     use super::*;
 

@@ -192,13 +192,19 @@ pub async fn serve_with_scheme(
 }
 
 /// 单请求处理。
-pub async fn handle(
-    mut req: Request<Incoming>,
+/// 请求处理主链路。body 泛型化是为了让 HTTP/1.1、h2 和 HTTP/3 走同一套逻辑：
+/// hyper 给的是 `Incoming`，QUIC 给的是自定义 body，除此之外一行都不该分叉。
+pub async fn handle<B>(
+    mut req: Request<B>,
     state: Arc<AppState>,
     clients: Clients,
     peer: std::net::SocketAddr,
     scheme: &str,
-) -> Response<ProxyBody> {
+) -> Response<ProxyBody>
+where
+    B: HttpBody<Data = Bytes> + Send + Sync + Unpin + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+{
     let started = Instant::now();
     state.metrics.requests.fetch_add(1, Ordering::Relaxed);
     let cfg = state.request_config().await;
@@ -213,8 +219,10 @@ pub async fn handle(
     let ip_str = client_ip.to_string();
 
     // WS 必须在消费 request 之前把 upgrade future 取出来，hyper 只允许这一次
+    // hyper::upgrade::on 绑死在 Request<Incoming> 上；这里直接摘扩展里的 OnUpgrade，
+    // 等价但 body 泛型也能用（HTTP/3 没有 upgrade 语义，摘到的是 None）
     let ws_upgrade = if is_websocket_upgrade(req.headers()) {
-        Some(hyper::upgrade::on(&mut req))
+        req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>()
     } else {
         None
     };
@@ -494,7 +502,7 @@ pub async fn handle(
         }
         (None, {
             incoming
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
                 .boxed()
         })
     };

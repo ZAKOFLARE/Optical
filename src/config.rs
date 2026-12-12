@@ -199,6 +199,13 @@ pub struct TlsConfig {
     /// 明文 HTTP 一律 301 到 HTTPS（tls.enabled 为真时生效）
     #[serde(default)]
     pub http_redirect: bool,
+    /// 是否同时开 HTTP/3 over QUIC（UDP）。QUIC 强制 TLS1.3，和 tcp 上的
+    /// TLS1.2 不冲突：TCP 照旧，UDP 这条只谈 1.3。
+    #[serde(default)]
+    pub quic: bool,
+    /// QUIC 监听地址（UDP）。留空 = 与 `listen` 同端口换成 UDP
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub quic_listen: String,
     /// 证书不可用（路径写错、文件被删、私钥不配对）时怎么办：
     ///
     /// - `self-signed`（默认）：退回自签继续服务，把原因写在日志、审计和状态页上。
@@ -913,6 +920,8 @@ impl Default for TlsConfig {
             self_signed_days: 365,
             san: Vec::new(),
             http_redirect: false,
+            quic: false,
+            quic_listen: String::new(),
             degrade: default_tls_degrade(),
             session_cache_size: default_tls_session_cache(),
             session_tickets: default_tls_tickets(),
@@ -1349,6 +1358,20 @@ impl Config {
         if self.server.request_timeout_ms == 0 {
             errs.push("server.request_timeout_ms 必须大于 0".to_string());
         }
+        if self.tls.quic {
+            if !self.tls.enabled {
+                errs.push("tls.quic = true 但 tls.enabled = false：QUIC 只能跑在 TLS 之上".to_string());
+            }
+            if !self.tls.quic_listen.trim().is_empty()
+                && self.tls.quic_listen.parse::<std::net::SocketAddr>().is_err()
+            {
+                errs.push(format!(
+                    "tls.quic_listen 不是合法地址: {}",
+                    self.tls.quic_listen
+                ));
+            }
+        }
+
         if !self.server.server_header.trim().is_empty()
             && http::HeaderValue::from_str(self.server.server_header.trim()).is_err()
         {

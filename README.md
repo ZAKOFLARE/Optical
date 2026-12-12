@@ -25,7 +25,7 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 12 | WebUI 认证 + TOTP 2FA | argon2id 口令、RFC 6238 TOTP（**摘要可配 sha1/sha256/sha512**）、内存会话、登录限速 | ✅ |
 | 13 | 配置回溯 | 每次落盘存快照（毫秒级 ID），三重配额裁剪，一键回滚 | ✅ |
 | 14 | 头改写 | 请求/响应两阶段，set/add/remove + 路径/Host/状态码条件 | ✅ |
-| 15 | QUIC | 需要 h3 协议栈（quinn + h3 + TLS 会话票据） | ⛔ 未实现 |
+| 15 | QUIC / HTTP3 | quinn 传输 + h3 帧层（强制 TLS1.3），与 TCP 共用证书和 `proxy::handle`；HTTPS 响应带 `Alt-Svc: h3`；WebSocket 升级在 h3 上暂不支持（走 TCP） | ✅ |
 | 16 | gRPC | h2 入站走 h2 出站，保留 `te: trailers` 与流式 body | ✅ 透传 |
 | 17 | WS | http1 手工握手 + 双向字节隧道 | ✅ 透传 |
 | 18 | TLS 1.2/1.3 | rustls 终止，可强制 1.3，无证书时自动生成自签 | ✅ |
@@ -51,8 +51,10 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 35 | 内存回收 | 统计桶回收复用 + 裁剪迟滞；静态文件缓存 LRU + 字节预算（64 MiB / 4096 条，单文件 ≤1 MiB）；按 `server.heap_trim_secs`（默认 5 秒）高频轻扫归还空闲页 | ✅ |
 | 36 | Cloudflare Turnstile（旋转门） | 按 host 分组（site_key/secret_key），未过验证弹挑战页、过测发 HttpOnly 会话 cookie（TTL 可配）；bypass 规则放行探针/API；挑战页与验证响应 no-store + Vary 防缓存串味 | ✅ |
 
-> **关于 QUIC**：它不是"加个监听器"就完事的。HTTP/3 需要 h3 帧层 + QUIC 传输 + TLS 会话票据一整套，
-> 而且必须先把 TLS 栈跑稳。本轮把 TLS/WS/gRPC 三层落地了，QUIC 留作独立里程碑——
+> **关于 QUIC**：HTTP/3 已落地（`tls.quic = true`）：quinn 传输 + h3 帧层 + TLS1.3，
+> 和 TCP 上的 HTTPS 走同一个 `proxy::handle`，WAF/规则/缓存/站点一条不少；
+> 证书与 TCP 共用同一对，HTTPS 响应带 `Alt-Svc: h3=":端口"` 引导浏览器升级。
+> 证书热载仍只在 TCP 侧生效（QUIC 端点配置固定，换证书需重启）。原来的说明保留如下——
 > 与其塞一个跑不起来的 `enabled=true`，不如明说没做。
 
 ---
@@ -289,7 +291,6 @@ cargo build --release && ./scripts/smoke.sh
 
 | 项 | 原因 |
 | --- | --- |
-| QUIC / HTTP3 | 需 h3 协议栈，独立里程碑（见上） |
 | 上游 TLS | 上游只走明文 http；接 https 上游需要另一套连接器 |
 | least-conn 负载均衡 | 需要准确的在飞请求计数（挂在响应体生命周期上），近似值会误导扩缩容 |
 | 上游 5xx 替换成自定义页 | 自定义错误页目前只用于网关本地生成的错误；改上游响应要缓冲 body，与流式转发冲突 |

@@ -940,51 +940,6 @@
           </div>
         </div>
 
-        <div class="card" id="card-tls" style="margin-top:12px">
-          <div class="card-head"><h3 data-i18n="pt.tls">HTTPS 证书</h3><span class="sec-hint" id="tls-mode">—</span></div>
-          <div class="card-body">
-            <div id="tls-info" class="note">—</div>
-            <div class="fields" style="margin-top:10px">
-              <div class="field wide"><label data-i18n="pt.san">证书 SAN（逗号分隔；留空用配置里的 tls.san）</label>
-                <input type="text" id="f-tls-san" placeholder="optical.zakoflare.com"></div>
-            </div>
-            <div class="formfoot">
-              <span class="note" data-i18n="pt.tls.note">重签会覆盖 dev-cert.pem，重启进程后生效；外部托管的 cert/key 不会被覆盖。</span>
-              <span class="spacer"></span>
-              <button class="btn btn-sm" id="btn-tls-sign" data-i18n="pt.resign">重签自签证书</button>
-            </div>
-
-            <div class="tls-up">
-              <div class="tls-up-head">
-                <button class="btn btn-sm" id="btn-tls-up-toggle" data-i18n="pt.up.title">上传证书</button>
-                <span class="sec-hint" data-i18n="pt.up.scope">只负责挂上去：申请和续期交给 ACME 客户端或服务器运维面板</span>
-              </div>
-              <div id="tls-up-body" style="display:none">
-                <p class="note" data-i18n="pt.up.note">把已经签好的 fullchain.pem 与 privkey.pem 贴进来，或直接把文件拖到框里。网关不生成私钥、不向 CA 申请、也不会自动续期——它是 TLS 终止点，拿到的就该是一对现成材料。</p>
-                <div class="fields">
-                  <div class="field wide">
-                    <label data-i18n="pt.up.cert">证书链 PEM（叶子在前，中间证书跟在后面）</label>
-                    <textarea id="f-up-cert" class="pem" rows="6" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
-                    <div class="pem-foot"><span class="note" id="up-cert-meta"></span><span class="spacer"></span><button class="btn btn-sm" data-pick="cert" data-i18n="pt.up.pick">选择文件</button></div>
-                  </div>
-                  <div class="field wide">
-                    <label data-i18n="pt.up.key">私钥 PEM（不回显、不写日志；落盘权限 0600）</label>
-                    <textarea id="f-up-key" class="pem" rows="4" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
-                    <div class="pem-foot"><span class="note" id="up-key-meta"></span><span class="spacer"></span><button class="btn btn-sm" data-pick="key" data-i18n="pt.up.pick">选择文件</button></div>
-                  </div>
-                </div>
-                <div id="up-result" class="note" style="margin-top:8px"></div>
-                <div class="formfoot">
-                  <span class="note" data-i18n="pt.up.keep">换证书不必动命令行，也不必重启前先备份——旧文件会自动留三份。</span>
-                  <span class="spacer"></span>
-                  <button class="btn btn-sm" id="btn-up-clear" data-i18n="pt.up.clear">清空</button>
-                  <button class="btn btn-primary btn-sm" id="btn-up-save" data-i18n="pt.up.save">校验并保存</button>
-                </div>
-              </div>
-              <input type="file" id="up-file" accept=".pem,.crt,.cer,.key,.txt,application/x-pem-file" style="display:none">
-            </div>
-          </div>
-        </div>
       </section>
 
       <!-- ================= WAF ================= -->
@@ -1073,6 +1028,64 @@
                 <input type="number" id="f-acl-status" min="400" max="599" value="403"></div>
             </div>
             <p class="note" data-i18n="acl.order">先命中先算：allow 条目写在 deny 之前就是例外；本地条目永远排在远程订阅之前，自己写的规则不会被订阅列表盖掉。</p>
+          </div>
+        </div>
+
+        <div class="card" id="card-tls" style="margin-top:12px">
+          <div class="card-head"><h3 data-i18n="pt.tls">HTTPS 证书</h3><span class="sec-hint" id="tls-mode">—</span></div>
+          <div class="card-body">
+            <div id="tls-info" class="note">—</div>
+            <div class="fields" style="margin-top:10px">
+              <div class="field wide"><label data-i18n="pt.san">证书 SAN（逗号分隔；留空用配置里的 tls.san）</label>
+                <input type="text" id="f-tls-san" placeholder="optical.zakoflare.com"></div>
+            </div>
+            <div class="formfoot">
+              <span class="note" data-i18n="pt.tls.note">重签会覆盖 dev-cert.pem，重启进程后生效；外部托管的 cert/key 不会被覆盖。</span>
+              <span class="spacer"></span>
+              <button class="btn btn-sm" id="btn-tls-sign" data-i18n="pt.resign">重签自签证书</button>
+            </div>
+
+            <div class="fields" style="margin-top:10px">
+              <div class="field wide"><label data-i18n="pt.tls.certpath">自定义证书路径（PEM，留空则用自签）</label>
+                <input type="text" id="f-tls-certpath" placeholder="/etc/ssl/optical/fullchain.pem" class="mono"></div>
+              <div class="field wide"><label data-i18n="pt.tls.keypath">私钥路径（PEM，与证书配对）</label>
+                <input type="text" id="f-tls-keypath" placeholder="/etc/ssl/optical/privkey.pem" class="mono"></div>
+            </div>
+            <div class="formfoot">
+              <span class="note" data-i18n="pt.tls.paths.note">填路径就是"我自己管证书"：ACME 客户端往里写，网关只读；文件变了会自动热载。改路径要重启才换监听用的证书。</span>
+              <span class="spacer"></span>
+              <button class="btn btn-primary btn-sm" id="btn-tls-paths" data-i18n="pt.tls.paths.save">保存路径</button>
+            </div>
+
+            <div class="tls-up">
+              <div class="tls-up-head">
+                <button class="btn btn-sm" id="btn-tls-up-toggle" data-i18n="pt.up.title">上传证书</button>
+                <span class="sec-hint" data-i18n="pt.up.scope">只负责挂上去：申请和续期交给 ACME 客户端或服务器运维面板</span>
+              </div>
+              <div id="tls-up-body" style="display:none">
+                <p class="note" data-i18n="pt.up.note">把已经签好的 fullchain.pem 与 privkey.pem 贴进来，或直接把文件拖到框里。网关不生成私钥、不向 CA 申请、也不会自动续期——它是 TLS 终止点，拿到的就该是一对现成材料。</p>
+                <div class="fields">
+                  <div class="field wide">
+                    <label data-i18n="pt.up.cert">证书链 PEM（叶子在前，中间证书跟在后面）</label>
+                    <textarea id="f-up-cert" class="pem" rows="6" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+                    <div class="pem-foot"><span class="note" id="up-cert-meta"></span><span class="spacer"></span><button class="btn btn-sm" data-pick="cert" data-i18n="pt.up.pick">选择文件</button></div>
+                  </div>
+                  <div class="field wide">
+                    <label data-i18n="pt.up.key">私钥 PEM（不回显、不写日志；落盘权限 0600）</label>
+                    <textarea id="f-up-key" class="pem" rows="4" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+                    <div class="pem-foot"><span class="note" id="up-key-meta"></span><span class="spacer"></span><button class="btn btn-sm" data-pick="key" data-i18n="pt.up.pick">选择文件</button></div>
+                  </div>
+                </div>
+                <div id="up-result" class="note" style="margin-top:8px"></div>
+                <div class="formfoot">
+                  <span class="note" data-i18n="pt.up.keep">换证书不必动命令行，也不必重启前先备份——旧文件会自动留三份。</span>
+                  <span class="spacer"></span>
+                  <button class="btn btn-sm" id="btn-up-clear" data-i18n="pt.up.clear">清空</button>
+                  <button class="btn btn-primary btn-sm" id="btn-up-save" data-i18n="pt.up.save">校验并保存</button>
+                </div>
+              </div>
+              <input type="file" id="up-file" accept=".pem,.crt,.cer,.key,.txt,application/x-pem-file" style="display:none">
+            </div>
           </div>
         </div>
 
@@ -1849,6 +1862,8 @@
       "sc.dev.kicked":"已下线该设备","sc.dev.gone":"该会话已经不存在了",
       "sc.dev.kickedothers":"已下线 {n} 个会话","sc.dev.saved":"单点登录设置已保存","sc.dev.fail":"操作失败",
       "dev.now":"刚刚","dev.min":"{n} 分钟前","dev.hour":"{n} 小时前","dev.day":"{n} 天前",
+      "pt.tls.certpath":"自定义证书路径（PEM，留空则用自签）","pt.tls.keypath":"私钥路径（PEM，与证书配对）",
+      "pt.tls.paths.note":"填路径就是「我自己管证书」：ACME 客户端往里写，网关只读；文件变了会自动热载。改路径要重启才换监听用的证书。","pt.tls.paths.save":"保存路径","pt.tls.paths.saved":"证书路径已保存","pt.tls.paths.both":"证书和私钥路径必须成对填写（都留空 = 自签）",
       "sc.title":"管理面安全","sc.auth":"登录与口令","sc.newpass":"新口令（≥8 位）",
       "sc.newpass.note":"落盘只存 argon2 哈希，明文不落任何地方。","sc.changepass":"改口令",
       "sc.totp":"二次验证 (TOTP)","sc.gen":"生成密钥","sc.totp.note":"用 Google Authenticator / 1Password 扫码或手输 Base32。",
@@ -2225,6 +2240,8 @@
       "sc.dev.kicked":"Device signed out","sc.dev.gone":"That session no longer exists",
       "sc.dev.kickedothers":"Signed out {n} session(s)","sc.dev.saved":"Single-session setting saved","sc.dev.fail":"Action failed",
       "dev.now":"just now","dev.min":"{n} min ago","dev.hour":"{n} h ago","dev.day":"{n} d ago",
+      "pt.tls.certpath":"Custom certificate path (PEM, empty = self-signed)","pt.tls.keypath":"Private key path (PEM, must match)",
+      "pt.tls.paths.note":"Set paths = you own the certs: your ACME client writes, the gateway only reads and hot-reloads on change. Restart to switch the listening cert.","pt.tls.paths.save":"Save paths","pt.tls.paths.saved":"Certificate paths saved","pt.tls.paths.both":"Cert and key paths must be set together (both empty = self-signed)",
       "sc.title":"Admin Security","sc.auth":"Login & Password","sc.newpass":"New password (≥8)",
       "sc.newpass.note":"Only the argon2 hash is stored; plaintext never touches disk.","sc.changepass":"Change",
       "sc.totp":"Two-factor (TOTP)","sc.gen":"Generate secret","sc.totp.note":"Import the Base32 secret into any TOTP app.",
@@ -3830,6 +3847,13 @@
     if ($("f-tls-san") && document.activeElement !== $("f-tls-san")){
       $("f-tls-san").value = (tls.san || []).join(", ");
     }
+    // 证书路径：只在没聚焦时回填，否则正在输入的光标会被打断
+    if ($("f-tls-certpath") && document.activeElement !== $("f-tls-certpath")){
+      $("f-tls-certpath").value = tls.cert || "";
+    }
+    if ($("f-tls-keypath") && document.activeElement !== $("f-tls-keypath")){
+      $("f-tls-keypath").value = tls.key || "";
+    }
   }
 
   function loadFirewall(){
@@ -3875,6 +3899,25 @@
       }).finally(function(){ setBusy(btn, false); });
     });
     $("btn-fw-refresh").addEventListener("click", loadFirewall);
+    if ($("btn-tls-paths")){
+      $("btn-tls-paths").addEventListener("click", function(){
+        var cert = ($("f-tls-certpath").value || "").trim();
+        var key = ($("f-tls-keypath").value || "").trim();
+        if (!!cert !== !!key){
+          toast(t("pt.tls.paths.both"), "err");
+          return;
+        }
+        var cfg = clone();
+        cfg.tls = cfg.tls || {};
+        cfg.tls.cert = cert;
+        cfg.tls.key = key;
+        save(cfg, t("pt.tls.paths.saved"), this).then(function(){
+          // 保存后重新拉一次证书状态：路径刚改，页面上的"当前证书"得跟着变
+          loadTls().catch(function(){});
+        });
+      });
+    }
+
     $("btn-tls-sign").addEventListener("click", function(){
       var btn = this;
       var san = ($("f-tls-san").value || "").split(",").map(function(x){ return x.trim(); }).filter(Boolean);

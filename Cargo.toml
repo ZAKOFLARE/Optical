@@ -1,6 +1,6 @@
 [package]
 name = "optical"
-version = "0.3.56"
+version = "0.3.57"
 edition = "2021"
 rust-version = "1.75"
 description = "Optical - 跨平台网关：转发/路由 + WAF + TLS + 双操作面"
@@ -52,6 +52,12 @@ socket2 = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
 rustls-pemfile = "2"
+
+# QUIC / HTTP3：UDP 传输 + h3 帧层。只开 tokio 运行时和 ring 后端，
+# 不引客户端侧的平台证书校验（网关只做服务端）。
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 rcgen = "0.13"
 time = { version = "0.3", features = ["std"] }
 
