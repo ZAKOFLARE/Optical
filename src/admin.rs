@@ -84,14 +84,21 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Resul
         .route("/api/appearance/asset/{kind}", delete(api_appearance_drop))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
-    let app = public.merge(protected).fallback(not_found).with_state(state);
+    let app = public.merge(protected).fallback(not_found).with_state(state.clone());
 
     // 带连接信息启动，否则 ConnectInfo 取不到对端地址，
     // 登录记录里所有直连都会变成"未知来源"。
+    // 排空信号交给 axum 自带的 graceful shutdown：停止接入 + 在途请求跑完再返回。
+    let drain_state = state;
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        while !drain_state.is_draining() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
     .await?;
     Ok(())
 }

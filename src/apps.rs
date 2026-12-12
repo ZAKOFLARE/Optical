@@ -428,6 +428,33 @@ impl AppManager {
         Ok(true)
     }
 
+    /// 网关退出前把所有托管应用一起收掉（issue #9 之一）。
+    /// `kill_on_drop(false)` 意味着网关一走子进程就成了孤儿并继续占着自己那个端口，
+    /// 下次 `systemctl restart` 新进程 bind 同一个端口直接失败——这才是"重启后起不来"
+    /// 的真正原因。所以退出链上必须显式 reap，不能指望进程树自己收尾。
+    pub async fn shutdown_all(&self) -> usize {
+        let mut g = self.inner.lock().await;
+        let mut n = 0usize;
+        for (name, rt) in g.iter_mut() {
+            let Some(mut child) = rt.child.take() else {
+                continue;
+            };
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+            rt.pid = 0;
+            rt.want_running = false;
+            rt.stopped_by_user = true;
+            rt.logs.push_back(format!(
+                "[{}] 网关退出，已随主进程停止",
+                short_time(now_ms())
+            ));
+            trim_logs(&mut rt.logs);
+            n += 1;
+            tracing::info!(app = %name, "网关退出，已停止托管应用");
+        }
+        n
+    }
+
     pub async fn restart(self: &Arc<Self>, app: &AppConfig, base_dir: &std::path::Path) -> anyhow::Result<u32> {
         self.stop(&app.name).await.ok();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

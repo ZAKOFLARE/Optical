@@ -156,6 +156,11 @@ pub async fn serve_with_scheme(
         cfg.server.upstream_pool_max_idle,
     );
     loop {
+        // 关闭排空中就不再接新连接：在途连接继续跑完，新连接交给重启后的实例
+        if state.is_draining() {
+            tracing::info!("网关进入关闭排空，停止接入新连接");
+            return Ok(());
+        }
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {

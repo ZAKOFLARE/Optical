@@ -265,10 +265,34 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     }
 
     tokio::select! {
+        // 主网关 / 管理面监听意外退出仍是**致命**的：它们挂了服务就等于没了，
+        // 硬撑着跑只会让探针误判健康（故障策略见 /api/health）。
         r = crate::proxy::serve(state.clone(), gw_listener) => r?,
         r = crate::admin::serve(state.clone(), admin_listener) => r?,
         _ = shutdown_signal() => {
-            tracing::info!("收到退出信号，关闭监听");
+            // 退出链三步，顺序不能换：
+            // 1) 置排空标记 → 各监听 accept 循环停止接入（新连接不再进来）
+            // 2) 等在途连接跑完（最多 10s）→ 慢请求拿到 200 而不是 connection reset
+            // 3) 收掉托管子进程 → 不占端口，下次启动才能 bind 成功
+            tracing::info!("收到退出信号，开始优雅关闭");
+            state.begin_drain();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let n = state.active_conns();
+                if n == 0 {
+                    tracing::info!("在途连接已排空");
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(conns = n, "排空超时（10s），仍有连接未收尾，放弃等待");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let apps = state.apps.shutdown_all().await;
+            if apps > 0 {
+                tracing::info!(apps, "托管应用已随网关停止");
+            }
         }
     }
     let _ = std::fs::remove_file(&token_path);
@@ -439,7 +463,29 @@ fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&cr
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // SIGTERM 必须收：systemd 的 stop/restart、docker stop 发的都是它。
+    // 只监听 ctrl_c 的话，这些场景永远等到超时才 SIGKILL——等于拔电源，
+    // 在途请求全断、子进程全成孤儿。
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => tracing::info!("收到 SIGINT（ctrl_c）"),
+                    _ = sigterm.recv() => tracing::info!("收到 SIGTERM"),
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "SIGTERM 监听注册失败，退回只监听 ctrl_c");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// 配置校验/证书解析的基准目录：配置文件所在目录（没有目录时用当前目录）。

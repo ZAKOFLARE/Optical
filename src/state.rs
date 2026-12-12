@@ -158,6 +158,8 @@ pub struct AppState {
     stats: Mutex<crate::stats::StatsStore>,
     /// 统计总开关（metrics.enabled）。关掉时 record_hit 直接短路，省掉全部采集开销。
     stats_enabled: std::sync::atomic::AtomicBool,
+    /// 关闭排空标记：置位后各监听 accept 循环停止接入，在途连接继续跑完
+    draining: std::sync::atomic::AtomicBool,
     /// 采样序列版本号：每采一个点 +1，WS 据此决定要不要重算历史
     pub sample_rev: AtomicU64,
     /// 统计版本号：每记一次请求 +1，没流量时 WS 不必反复算排行榜
@@ -253,6 +255,7 @@ impl AppState {
             sample_rev: AtomicU64::new(0),
             stats_rev: AtomicU64::new(0),
             stats_enabled: std::sync::atomic::AtomicBool::new(stats_on),
+            draining: std::sync::atomic::AtomicBool::new(false),
             sys_prev: Mutex::new(None),
             apps: Arc::new(crate::apps::AppManager::default()),
             last_sample: Mutex::new(LastSample::default()),
@@ -835,6 +838,18 @@ impl AppState {
             state: self.clone(),
             ip,
         })
+    }
+
+    /// 进入关闭排空：各监听 accept 循环看到它就停止接入（不再接新连接）。
+    /// 已建立的连接不受影响，继续跑完各自的请求——systemd restart 期间
+    /// 在途请求返回 200 而不是 connection reset，全靠这一步。
+    pub fn begin_drain(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn active_conns(&self) -> usize {

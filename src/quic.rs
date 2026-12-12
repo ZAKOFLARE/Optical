@@ -94,6 +94,12 @@ pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::S
     );
 
     loop {
+        // 关闭排空中停止接入新 QUIC 连接；已建立的多路复用连接继续跑完
+        if state.is_draining() {
+            tracing::info!("QUIC 监听进入关闭排空，停止接入");
+            endpoint.close(0u32.into(), b"server shutting down");
+            return Ok(());
+        }
         let Some(incoming) = endpoint.accept().await else {
             return Ok(());
         };

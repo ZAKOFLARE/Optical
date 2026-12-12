@@ -473,6 +473,11 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
     // Alt-Svc 只跟 tls 配置有关，循环外算一次；放进循环里会让闭包每轮 move 一份 cfg
     let alt_svc = alt_svc_value(&cfg.tls);
     loop {
+        // 关闭排空中停止接入：已握手的连接继续跑完
+        if state.is_draining() {
+            tracing::info!("HTTPS 监听进入关闭排空，停止接入");
+            return Ok(());
+        }
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
