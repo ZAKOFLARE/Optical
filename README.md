@@ -67,6 +67,7 @@ optical/
 ├── config.example.toml          全量配置样例（每项带注释；默认不含演示路由/后端）
 ├── scripts/build.sh             跨平台构建（含 macOS 两系芯片）
 ├── scripts/smoke.sh             219 项端到端断言
+├── scripts/deploy-prod.sh       安全部署：等旧进程退净 + 健康校验 + 失败回滚
 └── src/
     ├── main.rs                  入口
     ├── cli.rs / commands.rs     clap 命令与实现（run / config / route / passwd / status / upstream-echo）
