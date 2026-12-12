@@ -38,13 +38,31 @@ impl Default for FirewallConfig {
     }
 }
 
+/// 放行协议。防火墙规则必须按 tcp/udp 分开写，不能只写 tcp。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+impl Proto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Proto::Tcp => "tcp",
+            Proto::Udp => "udp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub ok: bool,
     /// 实际使用的后端
     pub backend: String,
-    /// 期望放行的端口（去重排序后的最终结果）
+    /// 期望放行的 TCP 端口（去重排序后的最终结果）
     pub ports: Vec<u16>,
+    /// 期望放行的 UDP 端口（QUIC / HTTP/3 用；未开 quic 时为空）
+    pub udp_ports: Vec<u16>,
     /// 每条命令的执行结果摘要，出错时给运维看
     pub steps: Vec<String>,
     pub error: String,
@@ -90,30 +108,42 @@ pub fn port_of(listen: &str) -> Option<u16> {
     tail.parse::<u16>().ok()
 }
 
-/// 网关实际会监听的端口集合 = 网关 + HTTPS + 管理面 + 用户额外指定
-pub fn desired_ports(cfg: &Config) -> Vec<u16> {
-    let mut v: Vec<u16> = Vec::new();
-    for s in [
-        Some(cfg.server.listen.clone()),
-        Some(cfg.server.admin_listen.clone()),
-        cfg.tls.enabled.then(|| cfg.tls.listen.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(p) = port_of(&s) {
-            v.push(p);
+/// 网关实际会监听的端口集合（带协议）= 网关 + HTTPS + 管理面 + 用户额外指定（TCP），
+/// QUIC 启用时再追加 UDP —— HTTP/3 只跑 UDP，漏了它浏览器升级 h3 后直接超时回退。
+pub fn desired_ports(cfg: &Config) -> Vec<(u16, Proto)> {
+    fn add(v: &mut Vec<(u16, Proto)>, listen: &str, proto: Proto) {
+        if let Some(p) = port_of(listen) {
+            v.push((p, proto));
         }
     }
-    for s in [&cfg.server.listen_v6, &cfg.server.admin_listen_v6, &cfg.tls.listen_v6] {
-        if let Some(p) = port_of(s) {
-            v.push(p);
-        }
+
+    let mut v: Vec<(u16, Proto)> = Vec::new();
+    add(&mut v, &cfg.server.listen, Proto::Tcp);
+    add(&mut v, &cfg.server.admin_listen, Proto::Tcp);
+    if cfg.tls.enabled {
+        add(&mut v, &cfg.tls.listen, Proto::Tcp);
     }
-    v.extend(cfg.firewall.extra_ports.iter().copied().filter(|p| *p > 0));
+    add(&mut v, &cfg.server.listen_v6, Proto::Tcp);
+    add(&mut v, &cfg.server.admin_listen_v6, Proto::Tcp);
+    add(&mut v, &cfg.tls.listen_v6, Proto::Tcp);
+    // extra_ports 维持 TCP 语义不变：老配置写的就是"额外放行 TCP 端口"
+    for p in cfg.firewall.extra_ports.iter().copied().filter(|p| *p > 0) {
+        v.push((p, Proto::Tcp));
+    }
+    // QUIC / HTTP/3 只走 UDP（并且只能在 TLS 之上）
+    if cfg.tls.enabled && cfg.tls.quic {
+        add(&mut v, &cfg.tls.quic_listen, Proto::Udp);
+    }
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// 按协议拆分成两个端口列表，供各后端分别拼规则。
+fn split_ports(all: &[(u16, Proto)]) -> (Vec<u16>, Vec<u16>) {
+    let tcp = all.iter().filter(|(_, p)| *p == Proto::Tcp).map(|(p, _)| *p).collect();
+    let udp = all.iter().filter(|(_, p)| *p == Proto::Udp).map(|(p, _)| *p).collect();
+    (tcp, udp)
 }
 
 fn run(script: &str) -> (bool, String) {
@@ -135,7 +165,8 @@ fn run(script: &str) -> (bool, String) {
 
 /// 同步到系统防火墙。**阻塞**调用 —— 由调用方丢进 spawn_blocking。
 pub fn apply(cfg: &Config) -> Report {
-    let ports = desired_ports(cfg);
+    let all = desired_ports(cfg);
+    let (tcp_ports, udp_ports) = split_ports(&all);
     let mut steps = Vec::new();
     let mut backend = cfg.firewall.backend.trim().to_ascii_lowercase();
     if backend.is_empty() || backend == "auto" {
@@ -146,34 +177,35 @@ pub fn apply(cfg: &Config) -> Report {
         return Report {
             ok: false,
             backend,
-            ports,
+            ports: tcp_ports,
+            udp_ports,
             steps,
             error: "防火墙联动未启用（[firewall] enabled = false）".to_string(),
         };
     }
-    if ports.is_empty() {
+    if all.is_empty() {
         return Report {
             ok: false,
             backend,
-            ports,
+            ports: tcp_ports,
+            udp_ports,
             steps,
             error: "没有可放行的端口".to_string(),
         };
     }
 
-    let list = ports
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let join = |v: &[u16]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ");
+    let tcp_list = join(&tcp_ports);
+    let udp_list = join(&udp_ports);
 
     let (ok, err) = match backend.as_str() {
         "ufw" => {
             let mut ok = true;
             let mut err = String::new();
-            for p in &ports {
-                let (o, m) = run(&format!("ufw allow {p}/tcp"));
-                steps.push(format!("ufw allow {p}/tcp → {}", if o { "ok" } else { &m }));
+            for (p, proto) in &all {
+                let cmd = format!("ufw allow {p}/{}", proto.as_str());
+                let (o, m) = run(&cmd);
+                steps.push(format!("{cmd} → {}", if o { "ok" } else { &m }));
                 ok &= o;
                 if !o {
                     err = m;
@@ -182,14 +214,25 @@ pub fn apply(cfg: &Config) -> Report {
             (ok, err)
         }
         "nft" => {
-            // 专用表 + 专用链：不碰系统已有的规则集，卸载时 `nft delete table inet optical` 即可
-            let script = format!(
+            // 专用表 + 专用链：不碰系统已有的规则集，卸载时 `nft delete table inet optical` 即可。
+            // TCP / UDP 必须各起一条规则——`tcp dport` 匹配不到 UDP 包，
+            // 漏了 udp 这条，开 HTTP/3 后浏览器升 h3 会一直超时再回退。
+            let mut script = String::from(
                 "nft list table inet optical >/dev/null 2>&1 || nft add table inet optical\n\
-                 nft 'add chain inet optical input {{ type filter hook input priority -10 ; }}' 2>/dev/null || true\n\
-                 nft flush chain inet optical input\n\
-                 nft add rule inet optical input tcp dport {{ {list} }} accept\n\
-                 nft add rule inet optical input ct state established,related accept"
+                 nft 'add chain inet optical input { type filter hook input priority -10 ; }' 2>/dev/null || true\n\
+                 nft flush chain inet optical input\n",
             );
+            if !tcp_list.is_empty() {
+                script.push_str(&format!(
+                    "nft add rule inet optical input tcp dport {{ {tcp_list} }} accept\n"
+                ));
+            }
+            if !udp_list.is_empty() {
+                script.push_str(&format!(
+                    "nft add rule inet optical input udp dport {{ {udp_list} }} accept\n"
+                ));
+            }
+            script.push_str("nft add rule inet optical input ct state established,related accept");
             let (o, m) = run(&script);
             steps.push(format!("nft 表 inet optical 重建 → {}", if o { "ok" } else { &m }));
             (o, m)
@@ -199,9 +242,10 @@ pub fn apply(cfg: &Config) -> Report {
                 "iptables -n OPTICAL_IN >/dev/null 2>&1 || iptables -N OPTICAL_IN\n\
                  iptables -F OPTICAL_IN\n",
             );
-            for p in &ports {
+            for (p, proto) in &all {
                 script.push_str(&format!(
-                    "iptables -A OPTICAL_IN -p tcp --dport {p} -j ACCEPT\n"
+                    "iptables -A OPTICAL_IN -p {} --dport {p} -j ACCEPT\n",
+                    proto.as_str()
                 ));
             }
             // 已经挂在 INPUT 上就别重复挂，否则规则越积越多
@@ -222,7 +266,8 @@ pub fn apply(cfg: &Config) -> Report {
     Report {
         ok,
         backend,
-        ports,
+        ports: tcp_ports,
+        udp_ports,
         steps,
         error: if ok { String::new() } else { err },
     }
@@ -230,7 +275,8 @@ pub fn apply(cfg: &Config) -> Report {
 
 /// 当前的放行状态（只读，不改任何东西）
 pub fn status(cfg: &Config) -> Report {
-    let ports = desired_ports(cfg);
+    let all = desired_ports(cfg);
+    let (tcp_ports, udp_ports) = split_ports(&all);
     let mut backend = cfg.firewall.backend.trim().to_ascii_lowercase();
     if backend.is_empty() || backend == "auto" {
         backend = detect();
@@ -248,7 +294,8 @@ pub fn status(cfg: &Config) -> Report {
     Report {
         ok: true,
         backend,
-        ports,
+        ports: tcp_ports,
+        udp_ports,
         steps,
         error: String::new(),
     }
@@ -275,7 +322,43 @@ mod tests {
         c.tls.listen = "0.0.0.0:18443".into();
         c.firewall.extra_ports = vec![18080, 2222];
         let p = desired_ports(&c);
-        assert_eq!(p, vec![2222, 18080, 18443, 19100]);
+        assert_eq!(
+            p,
+            vec![
+                (2222, Proto::Tcp),
+                (18080, Proto::Tcp),
+                (18443, Proto::Tcp),
+                (19100, Proto::Tcp),
+            ]
+        );
+    }
+
+    #[test]
+    fn quic_adds_udp_port_for_same_listen() {
+        let mut c = Config::default();
+        c.server.listen = "0.0.0.0:18080".into();
+        c.tls.enabled = true;
+        c.tls.listen = "0.0.0.0:18443".into();
+        c.tls.quic = true;
+        c.tls.quic_listen = "0.0.0.0:18443".into();
+        let all = desired_ports(&c);
+        // 同一端口两种协议都要有：TLS 走 TCP，HTTP/3 走 UDP
+        assert!(all.contains(&(18443, Proto::Tcp)));
+        assert!(all.contains(&(18443, Proto::Udp)));
+        let (tcp, udp) = split_ports(&all);
+        assert!(tcp.contains(&18443));
+        assert_eq!(udp, vec![18443]);
+    }
+
+    #[test]
+    fn quic_without_tls_adds_no_udp() {
+        // QUIC 只能跑在 TLS 之上，没开 TLS 就不该冒 UDP 规则
+        let mut c = Config::default();
+        c.tls.enabled = false;
+        c.tls.quic = true;
+        c.tls.quic_listen = "0.0.0.0:18443".into();
+        let (_, udp) = split_ports(&desired_ports(&c));
+        assert!(udp.is_empty());
     }
 
     #[test]

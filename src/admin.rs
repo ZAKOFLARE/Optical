@@ -127,6 +127,33 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+/// 监听地址是否只绑在回环上。`:8080`（空主机）/ `0.0.0.0:8080` / `[::]:8080`
+/// 都算对外暴露；只有 `127.0.0.1` / `[::1]` / `localhost` 算回环。
+fn listen_is_loopback(listen: &str) -> bool {
+    let s = listen.trim();
+    let host = if let Some(rest) = s.strip_prefix('[') {
+        // [::1]:8080
+        rest.split(']').next().unwrap_or("")
+    } else {
+        // 127.0.0.1:8080 / localhost:8080 / :8080 / 无端口
+        match s.rsplit_once(':') {
+            Some((h, _)) => h,
+            None => s,
+        }
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        // ":8080" 等价于 0.0.0.0:8080
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 #[derive(Deserialize)]
 struct LoginReq {
     username: String,
@@ -181,7 +208,24 @@ async fn api_login(
     {
         Ok(token) => {
             let ttl = cfg.admin.session_ttl_secs;
-            let cookie = format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}");
+            // Secure 标志：TLS 已启用 → 必加；管理面绑在非回环地址且没开 TLS → 也加
+            // （否则会话 cookie 走明文可被嗅探），并打 warn 提示这种组合本身就不该出现。
+            // 回环 + 明文是本地调试的常规姿势，这种组合不加 Secure——浏览器不会在
+            // http://127.0.0.1 上回传 Secure cookie，硬加会把本机登录直接弄坏。
+            let admin_public = !listen_is_loopback(&cfg.server.admin_listen);
+            let secure = cfg.tls.enabled || admin_public;
+            if admin_public && !cfg.tls.enabled {
+                tracing::warn!(
+                    listen = %cfg.server.admin_listen,
+                    "管理面绑在非回环地址且未启用 TLS：会话 cookie 走明文可被嗅探。\
+                     已强制加 Secure（浏览器不会在明文 http 上回传它，登录会失败）——\
+                     请改用 TLS，或把管理面收回 127.0.0.1"
+                );
+            }
+            let cookie = format!(
+                "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}{}",
+                if secure { "; Secure" } else { "" }
+            );
             let mut resp = Json(json!({ "ok": true, "expires_in": ttl })).into_response();
             if let Ok(v) = HeaderValue::from_str(&cookie) {
                 resp.headers_mut().insert(header::SET_COOKIE, v);
@@ -575,6 +619,7 @@ async fn run_ws_command(st: &Arc<AppState>, action: &str, payload: &Value) -> (b
             match tokio::task::spawn_blocking(move || crate::firewall::apply(&cfg)).await {
                 Ok(r) => Ok(json!({
                     "ok": r.ok, "backend": r.backend, "ports": r.ports,
+                    "udp_ports": r.udp_ports,
                     "steps": r.steps, "error": r.error,
                 })),
                 Err(e) => Err(ApiError::bad(anyhow::anyhow!("执行失败: {e}"))),
@@ -1150,6 +1195,7 @@ async fn api_firewall(State(st): State<Arc<AppState>>) -> Json<Value> {
             ok: false,
             backend: "none".into(),
             ports: Vec::new(),
+            udp_ports: Vec::new(),
             steps: Vec::new(),
             error: format!("状态查询失败: {e}"),
         });
@@ -1162,6 +1208,7 @@ async fn api_firewall(State(st): State<Arc<AppState>>) -> Json<Value> {
         "auto_sync": cfg.firewall.auto_sync,
         "extra_ports": cfg.firewall.extra_ports,
         "ports": report.ports,
+        "udp_ports": report.udp_ports,
         "detail": report.steps,
         "error": report.error,
     }))
@@ -1176,6 +1223,7 @@ async fn api_firewall_apply(State(st): State<Arc<AppState>>) -> Json<Value> {
             ok: false,
             backend: "none".into(),
             ports: Vec::new(),
+            udp_ports: Vec::new(),
             steps: Vec::new(),
             error: format!("执行失败: {e}"),
         });
@@ -1183,6 +1231,7 @@ async fn api_firewall_apply(State(st): State<Arc<AppState>>) -> Json<Value> {
         "ok": report.ok,
         "backend": report.backend,
         "ports": report.ports,
+        "udp_ports": report.udp_ports,
         "steps": report.steps,
         "error": report.error,
     }))
@@ -1940,6 +1989,7 @@ async fn apply_config_text(
                 "ok": report.ok,
                 "backend": report.backend,
                 "ports": report.ports,
+                "udp_ports": report.udp_ports,
                 "error": report.error,
             });
         }

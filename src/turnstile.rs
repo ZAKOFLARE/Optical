@@ -131,7 +131,15 @@ pub fn bypassed(cfg: &TurnstileConfig, host: &str, f: &crate::rules::ReqFacts<'_
 }
 
 /// cookie 是否有效（签名 + 未过期），用所属组的 secret 校验。
-pub fn cookie_valid(cfg: &TurnstileConfig, group: &TurnstileGroup, host: &str, raw: &str, now_ms: i64) -> bool {
+/// `client_ip` 参与签名：cookie 被窃取后换机器/换网即失效。
+pub fn cookie_valid(
+    cfg: &TurnstileConfig,
+    group: &TurnstileGroup,
+    host: &str,
+    client_ip: &str,
+    raw: &str,
+    now_ms: i64,
+) -> bool {
     let (ts_s, sig) = match raw.split_once('.') {
         Some(v) => v,
         None => return false,
@@ -144,10 +152,23 @@ pub fn cookie_valid(cfg: &TurnstileConfig, group: &TurnstileGroup, host: &str, r
     if now_ms.saturating_sub(ts) > ttl_ms || now_ms < ts.saturating_sub(60_000) {
         return false;
     }
-    sig == sign(group, host, ts)
+    ct_eq(sig.as_bytes(), sign(group, host, client_ip, ts).as_bytes())
 }
 
-fn sign(group: &TurnstileGroup, host: &str, ts: i64) -> String {
+/// 常量时间比较，避免逐字节短路比较带来的计时侧信道。
+/// 长度不等直接返回 false（HMAC-SHA256 的 base64 定长，泄露长度无意义）。
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sign(group: &TurnstileGroup, host: &str, client_ip: &str, ts: i64) -> String {
     use base64::Engine as _;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -157,13 +178,16 @@ fn sign(group: &TurnstileGroup, host: &str, ts: i64) -> String {
     };
     mac.update(host.to_ascii_lowercase().as_bytes());
     mac.update(b":");
+    // 绑定客户端 IP：换网/换机器后签名不再匹配，被窃取的 cookie 无法复用。
+    mac.update(client_ip.as_bytes());
+    mac.update(b":");
     mac.update(ts.to_string().as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
 /// 生成通过后的 cookie 值（不含 Cookie 属性，调用方拼接）。
-pub fn issue_cookie(group: &TurnstileGroup, host: &str, now_ms: i64) -> String {
-    format!("{}.{}", now_ms, sign(group, host, now_ms))
+pub fn issue_cookie(group: &TurnstileGroup, host: &str, client_ip: &str, now_ms: i64) -> String {
+    format!("{}.{}", now_ms, sign(group, host, client_ip, now_ms))
 }
 
 /// 挑战页。token 验证成功后回原地址。
@@ -321,9 +345,45 @@ mod tests {
         let c = cfg();
         let g = find_group(&c, "status.zakoflare.com").unwrap();
         let now = 1_700_000_000_000i64;
-        let v = issue_cookie(g, "status.zakoflare.com", now);
-        assert!(cookie_valid(&c, g, "status.zakoflare.com", &v, now + 1000));
-        assert!(!cookie_valid(&c, g, "status.zakoflare.com", &v, now + 3600_000 + 1));
-        assert!(!cookie_valid(&c, g, "evil.com", &v, now + 1000));
+        let ip = "203.0.113.7";
+        let v = issue_cookie(g, "status.zakoflare.com", ip, now);
+        assert!(cookie_valid(&c, g, "status.zakoflare.com", ip, &v, now + 1000));
+        assert!(!cookie_valid(&c, g, "status.zakoflare.com", ip, &v, now + 3600_000 + 1));
+        assert!(!cookie_valid(&c, g, "evil.com", ip, &v, now + 1000));
+    }
+
+    #[test]
+    fn cookie_bound_to_client_ip() {
+        let c = cfg();
+        let g = find_group(&c, "status.zakoflare.com").unwrap();
+        let now = 1_700_000_000_000i64;
+        let v = issue_cookie(g, "status.zakoflare.com", "203.0.113.7", now);
+        // 同一 cookie 换 IP 必须失效——被窃取后不能跨客户端复用
+        assert!(!cookie_valid(&c, g, "status.zakoflare.com", "198.51.100.9", &v, now + 1000));
+    }
+
+    #[test]
+    fn cookie_tampered_sig_rejected() {
+        let c = cfg();
+        let g = find_group(&c, "status.zakoflare.com").unwrap();
+        let now = 1_700_000_000_000i64;
+        let ip = "203.0.113.7";
+        let v = issue_cookie(g, "status.zakoflare.com", ip, now);
+        // 改签名末字节：常量时间比较仍必须判否
+        let mut bytes = v.clone().into_bytes();
+        let last = bytes.len() - 1;
+        bytes[last] = if bytes[last] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(bytes).unwrap();
+        assert!(!cookie_valid(&c, g, "status.zakoflare.com", ip, &tampered, now + 1000));
+        // 改中间的 host 段同理
+        assert!(!cookie_valid(&c, g, "status.zakoflare.com", ip, "0.0", now + 1000));
+    }
+
+    #[test]
+    fn ct_eq_basics() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"ab"));
+        assert!(ct_eq(b"", b""));
     }
 }

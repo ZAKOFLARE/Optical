@@ -529,7 +529,7 @@ where
         if !ts_bypass {
         let raw = cookie_value(&parts.headers, crate::turnstile::COOKIE_NAME);
         let passed = crate::turnstile::cookie_valid(
-            &cfg.turnstile, ts_group, &host_str, &raw, crate::storage::now_ms(),
+            &cfg.turnstile, ts_group, &host_str, &ip_str, &raw, crate::storage::now_ms(),
         );
         if !passed {
             // 验证回调：前端拿到 token 后 POST 到这里
@@ -555,7 +555,7 @@ where
                 };
                 if ok {
                     let val = crate::turnstile::issue_cookie(
-                        ts_group, &host_str, crate::storage::now_ms(),
+                        ts_group, &host_str, &ip_str, crate::storage::now_ms(),
                     );
                     let ck = format!(
                         "{}={}; Path=/; Max-Age={}; SameSite=Lax; HttpOnly",
@@ -582,6 +582,25 @@ where
                     .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
                     .body(Full::new(Bytes::from("{\"ok\":false}")).map_err(|never| match never {}).boxed())
                     .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::FORBIDDEN, "验证未通过", None));
+            }
+            // 只有"浏览器发起的一次 HTML 导航"才该看到挑战页。CSS/JS/图片/字体
+            // 这些子资源拿到 text/html 挑战页会让整页样式和脚本全失效；而且挑战页
+            // 依赖 challenges.cloudflare.com，国内加载失败时用户会永久卡在"正在验证"。
+            // 子资源本身不含敏感数据，给 401 JSON 让页面按未授权处理即可。
+            if !is_html_navigation(&parts.method, &parts.headers) {
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
+                    .header("x-optical-turnstile", "required")
+                    .body(
+                        Full::new(Bytes::from("{\"error\":\"turnstile_required\"}"))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    )
+                    .unwrap_or_else(|_| {
+                        error_response(&state, &cfg, StatusCode::UNAUTHORIZED, "需要人机验证", None)
+                    });
             }
             // 挑战页
             let next = query.as_ref().map(|q| format!("{path}?{q}")).unwrap_or_else(|| path.clone());
@@ -982,10 +1001,15 @@ where
             enc
         ),
     };
+    // 安全：带 Authorization 的请求一律绕开共享缓存——查找和写入都绕。
+    // 缓存键里不含鉴权信息，一旦缓存了，后续任何匿名请求都能拿到这份私有内容；
+    // 反过来，已鉴权的请求也不该拿匿名内容顶包。两个方向都得断。
+    let req_authed = parts.headers.contains_key(http::header::AUTHORIZATION);
     let cache_ok = act.cache_ttl_secs != Some(0)
         && (parts.method == Method::GET || parts.method == Method::HEAD)
         && cfg.cache_allowed(route.as_ref())
-        && is_cacheable_path(&path, &cfg.cache.cacheable_exts);
+        && is_cacheable_path(&path, &cfg.cache.cacheable_exts)
+        && !req_authed;
 
     if cache_ok {
         if let Some((status, headers, body)) = state.cache.lookup(&cache_key) {
@@ -1292,7 +1316,25 @@ where
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    // 安全否决（issue #5）：下面这几类响应一旦进共享缓存，命中时会把整套响应头
+    // 原样回放给下一个用户——包括 Set-Cookie，等于把别人的会话直接发出去。
+    //   a) 响应带 Set-Cookie
+    //   b) 响应 Cache-Control 含 no-store / no-cache / private
+    //   c) 请求带 Authorization
+    // 不靠"把 Cookie 塞进缓存键"解决：标准做法就是这类响应根本不进缓存。
+    let resp_cc_lc = rparts
+        .headers
+        .get(http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let cache_veto = rparts.headers.contains_key(http::header::SET_COOKIE)
+        || resp_cc_lc.contains("no-store")
+        || resp_cc_lc.contains("no-cache")
+        || resp_cc_lc.contains("private")
+        || req_authed;
     let want_cache = cache_ok
+        && !cache_veto
         && cfg.cache.cacheable_status.contains(&status.as_u16())
         && body_len > 0
         && body_len <= cfg.cache.max_bytes / 4;
@@ -1687,6 +1729,25 @@ fn cookie_value(h: &http::HeaderMap, name: &str) -> String {
         }
     }
     String::new()
+}
+
+fn is_html_navigation(method: &Method, h: &http::HeaderMap) -> bool {
+    // 只有 GET 才算导航：POST/PUT 是接口调用，给它挑战页也过不去。
+    if method != Method::GET {
+        return false;
+    }
+    // 新浏览器一律带 Sec-Fetch-Dest，它的语义最精确（document = 地址栏导航，
+    // image/script/style/font = 子资源）。没有这个头的老浏览器退回 Accept 嗅探。
+    if let Some(dest) = h
+        .get(HeaderName::from_static("sec-fetch-dest"))
+        .and_then(|v| v.to_str().ok())
+    {
+        return dest.eq_ignore_ascii_case("document");
+    }
+    h.get(http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.contains("text/html"))
+        .unwrap_or(false)
 }
 
 fn is_websocket_upgrade(h: &http::HeaderMap) -> bool {
