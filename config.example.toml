@@ -169,6 +169,9 @@ audit_max_bytes = 4194304            # 审计日志总字节上限（约 4 MiB�
 # edge_cache_secs = 3600         # 边缘/CDN 缓存秒数 → s-maxage=N；不写则不下发，0 = 明确不让边缘存
 # immutable = false              # true 时带指纹的资源加 immutable
 # compress = "both"             # 压缩策略：inherit(跟随全局) | off | gzip | br | both
+# allow_methods = ["GET","HEAD"]  # 请求方法白名单；不写 = 只放 GET/HEAD（不是全放行）
+#                                 # 配了 GET 会隐式带 HEAD；写 POST/PUT/PROPFIND 也认
+# server_header = "nginx"        # 站点级 Server 头；不写跟随 server.server_header
 # headers = []
 
 # ---------- 动态项目：网关替你拉起并守护进程 ----------

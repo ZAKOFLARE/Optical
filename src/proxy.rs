@@ -859,7 +859,13 @@ pub async fn handle(
                     );
                     // 静态页此前绕过了统一的 Server 头注入，同一个网关吐出来的页面
                     // 有的带 server、有的没有；在返回前补上，和转发/错误页保持一致。
-                    apply_server_header(&cfg, resp.headers_mut());
+                    // 站点级 `server_header` 优先于全局，便于给个别站点打独立标识。
+                    match site.server_header_value().and_then(|v| HeaderValue::from_str(v).ok()) {
+                        Some(v) => {
+                            resp.headers_mut().insert(SERVER, v);
+                        }
+                        None => apply_server_header(&cfg, resp.headers_mut()),
+                    }
                     return resp;
                 }
                 None => {

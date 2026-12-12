@@ -228,6 +228,12 @@ pub struct SiteConfig {
     /// 这个站点的压缩策略：`None` 跟随全局 `[compression]`。
     /// 具体编码可在 gzip / br / 两者之间选，预压缩过的站点直接 Off。
     pub compress: Option<SiteCompress>,
+    /// 允许的请求方法白名单（大写，如 `["GET","HEAD","POST"]`）。
+    /// 留空 = 只允许 GET/HEAD（与历史行为一致），**不是**全放行。
+    /// 想跑 WebDAV 之类的自定义动词也写这里。
+    pub allow_methods: Vec<String>,
+    /// 站点级 Server 头覆盖；留空跟随 `server.server_header`
+    pub server_header: Option<String>,
     /// 额外响应头
     pub headers: Vec<(String, String)>,
 }
@@ -245,6 +251,8 @@ impl Default for SiteConfig {
             edge_cache_secs: None,
             immutable: false,
             compress: None,
+            allow_methods: Vec::new(),
+            server_header: None,
             headers: Vec::new(),
         }
     }
@@ -259,6 +267,46 @@ impl SiteConfig {
         }
     }
 
+    /// 这个站点允许的请求方法。空配置 = GET/HEAD（保持历史行为），
+    /// 配了 GET 就隐式带上 HEAD——不然 HEAD 检查会莫名其妙 405。
+    pub fn allowed_methods(&self) -> Vec<Method> {
+        let mut out: Vec<Method> = Vec::new();
+        for raw in &self.allow_methods {
+            let s = raw.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if let Ok(m) = Method::from_bytes(s.to_ascii_uppercase().as_bytes()) {
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+        if out.is_empty() {
+            return vec![Method::GET, Method::HEAD];
+        }
+        if out.contains(&Method::GET) && !out.contains(&Method::HEAD) {
+            out.push(Method::HEAD);
+        }
+        out
+    }
+
+    /// 405 响应里的 `Allow:` 值，顺序稳定便于测试与人工核对
+    pub fn allow_header_value(&self) -> String {
+        self.allowed_methods()
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// 站点级 Server 头：配置了就用它，否则返回 None 交给全局
+    pub fn server_header_value(&self) -> Option<&str> {
+        self.server_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn strip_port(host: &str) -> &str {
@@ -506,11 +554,11 @@ pub async fn serve_site(
     accept_encoding: Option<&str>,
     comp: &crate::config::CompressionConfig,
 ) -> Option<Response<ProxyBody>> {
-    if method != Method::GET && method != Method::HEAD {
+    if !site.allowed_methods().iter().any(|m| m == method) {
         return Some(
             Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
-                .header(http::header::ALLOW, "GET, HEAD")
+                .header(http::header::ALLOW, site.allow_header_value())
                 .body(Full::new(bytes::Bytes::new()).map_err(|n| match n {}).boxed())
                 .ok()?,
         );
@@ -959,5 +1007,74 @@ mod tests {
         assert!(!off.enabled);
         let inherit = SiteCompress::Inherit.apply(&g);
         assert_eq!(inherit.enabled, g.enabled);
+    }
+
+    #[test]
+    fn allow_methods_defaults_to_get_head() {
+        let s = site(&["a.example.com"]);
+        assert_eq!(s.allowed_methods(), vec![Method::GET, Method::HEAD]);
+        assert_eq!(s.allow_header_value(), "GET, HEAD");
+    }
+
+    #[test]
+    fn allow_methods_implies_head_and_dedupes() {
+        let mut s = site(&["a.example.com"]);
+        // 大小写、重复、空串都要能收拾干净
+        s.allow_methods = vec!["get".into(), "GET".into(), " ".into()];
+        assert_eq!(s.allowed_methods(), vec![Method::GET, Method::HEAD]);
+        assert_eq!(s.allow_header_value(), "GET, HEAD");
+
+        // 自定义动词（WebDAV 之类）也要放行
+        s.allow_methods = vec!["GET".into(), "PROPFIND".into()];
+        let m = s.allowed_methods();
+        assert!(m.contains(&Method::GET) && m.contains(&Method::HEAD));
+        assert!(m.iter().any(|x| x.as_str() == "PROPFIND"));
+    }
+
+    #[tokio::test]
+    async fn post_is_405_by_default_but_allowed_when_listed() {
+        let dir = std::env::temp_dir().join(format!("optical-methods-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hi").unwrap();
+        let comp = crate::config::CompressionConfig::default();
+
+        let mut s = site(&["a.example.com"]);
+        s.root = dir.to_string_lossy().to_string();
+
+        // 默认：只放 GET/HEAD，POST 直接 405 且 Allow 只列这两个
+        let r = serve_site(&s, "/a.txt", &http::Method::POST, Path::new("."), None, &comp)
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            r.headers().get(http::header::ALLOW).unwrap(),
+            "GET, HEAD"
+        );
+
+        // 显式放行 POST：POST 拿得到文件，GET 反而不在白名单里
+        s.allow_methods = vec!["POST".into()];
+        let r = serve_site(&s, "/a.txt", &http::Method::POST, Path::new("."), None, &comp)
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = serve_site(&s, "/a.txt", &http::Method::GET, Path::new("."), None, &comp)
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(r.headers().get(http::header::ALLOW).unwrap(), "POST");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn site_server_header_only_when_configured() {
+        let mut s = site(&["a.example.com"]);
+        assert!(s.server_header_value().is_none());
+
+        s.server_header = Some("   ".into());
+        assert!(s.server_header_value().is_none(), "空白等于没配");
+
+        s.server_header = Some(" nginx ".into());
+        assert_eq!(s.server_header_value(), Some("nginx"));
     }
 }

@@ -1582,6 +1582,28 @@ impl Config {
             if site.index.is_empty() {
                 errs.push(format!("sites[{i}] index 不能为空，至少写一个默认文档"));
             }
+            for m in &site.allow_methods {
+                let raw = m.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                // 只接受 RFC 7230 的 token；写错一个字母就等于这个站点永远 405
+                if http::Method::from_bytes(raw.to_ascii_uppercase().as_bytes()).is_err() {
+                    errs.push(format!(
+                        "sites[{i}] ({}) 的 allow_methods 里 {} 不是合法方法名",
+                        site.display_name(),
+                        raw
+                    ));
+                }
+            }
+            if let Some(sh) = site.server_header_value() {
+                if http::HeaderValue::from_str(sh).is_err() {
+                    errs.push(format!(
+                        "sites[{i}] ({}) 的 server_header 不是合法的 header 值",
+                        site.display_name()
+                    ));
+                }
+            }
         }
 
         // ---- 动态项目 ----

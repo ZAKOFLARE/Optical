@@ -374,6 +374,12 @@
   .af{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--ink-2)}
   /* 站点域名编辑器：独立一行，不参与网格——否则 span 2 和 input 的固有宽度
      一起把卡片撑出视口（实测 1280 宽下"保存站点"被挤到屏幕外） */
+  /* 请求方法勾选：七个方法一行排开，窄屏自动换行 */
+  .af-methods{grid-column:1/-1}
+  .mchk-row{display:flex;flex-wrap:wrap;gap:4px 14px;padding:5px 8px;border:1px solid var(--line);
+    border-radius:var(--r);background:var(--panel)}
+  .mchk{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-family:var(--mono);color:var(--ink-2);cursor:pointer}
+  .mchk input{width:auto;min-width:0;height:auto;margin:0;cursor:pointer}
   .af-hosts{margin-bottom:9px}
   .af-hosts .ts-host-row:first-child{margin-top:0}
   .af-hosts .ts-host-row input{font-size:12.5px}
@@ -1677,6 +1683,8 @@
       "st.f.compress":"响应压缩","st.f.compress.inherit":"跟随全局","st.f.compress.on":"始终压缩","st.f.compress.off":"不压缩",
       "st.f.compress.both":"gzip + br（推荐）","st.f.compress.gzip":"仅 gzip","st.f.compress.br":"仅 brotli",
       "st.f.edge_cache":"边缘缓存（秒）","st.f.edge_cache.ph":"留空 = 不下发 s-maxage",
+      "st.f.methods":"允许的请求方法","st.f.methods.hint":"不勾 = 只放 GET/HEAD",
+      "st.f.server":"Server 头","st.f.server.ph":"留空跟随全局",
       "st.empty":"还没有站点。点右上角「新增站点」，填域名和根目录即可（例如 optical.zakoflare.com → /srv/www/optical）。",
       "cmd.failed":"操作失败","cmd.timeout":"网关没有回执（8 秒），请检查连接后重试",
       "gs.title":"全局检索","gs.go":"跳过去","gs.ph":"搜规则、路由、站点、应用、后端…（输入即筛）",
@@ -2051,6 +2059,8 @@
       "st.f.compress":"Response compression","st.f.compress.inherit":"Follow global","st.f.compress.on":"Always compress","st.f.compress.off":"Never compress",
       "st.f.compress.both":"gzip + br (recommended)","st.f.compress.gzip":"gzip only","st.f.compress.br":"brotli only",
       "st.f.edge_cache":"Edge cache (s)","st.f.edge_cache.ph":"empty = no s-maxage",
+      "st.f.methods":"Allowed methods","st.f.methods.hint":"none checked = GET/HEAD only",
+      "st.f.server":"Server header","st.f.server.ph":"empty = follow global",
       "st.empty":"No sites yet. Click \"New site\", fill host and root (e.g. optical.example.com → /srv/www/optical).",
       "cmd.failed":"Operation failed","cmd.timeout":"No reply from the gateway (8s) — check the connection",
       "gs.title":"Search","gs.go":"Go","gs.ph":"Search rules, routes, sites, apps, backends…",
@@ -3400,6 +3410,18 @@
     else if (typeof cmp !== "string") cmp = "inherit";
     var edge = site.edge_cache_secs;
     var edgeVal = (edge === 0 || edge) ? String(edge) : "";
+    // 方法白名单：空配置 = GET/HEAD，界面上要把这两个显示成已勾选，
+    // 否则用户会以为"全禁"，然后手贱勾满七个
+    var mset = {};
+    (site.allow_methods || []).forEach(function(m){ mset[String(m).toUpperCase()] = 1; });
+    if (!(site.allow_methods || []).length){ mset.GET = 1; mset.HEAD = 1; }
+    // 后端对 GET 会隐式放行 HEAD，界面必须同步勾上，否则用户以为 HEAD 被禁了
+    if (mset.GET) mset.HEAD = 1;
+    var METHODS = ["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"];
+    var methodBoxes = METHODS.map(function(m){
+      return '<label class="mchk"><input type="checkbox" data-si="'+i+'" data-sk="method" data-mo="'+m+'"'+
+        (mset[m] ? " checked" : "")+'>'+m+'</label>';
+    }).join("");
     return '<div class="card rule-card'+(site.enabled ? "" : " off")+'" data-card="site-'+i+'">'+
       '<div class="rule-head">'+
         '<input class="rname" data-si="'+i+'" data-sk="name" value="'+esc(site.name||"")+'" placeholder="'+esc(t("st.name.ph"))+'">'+
@@ -3416,6 +3438,10 @@
           '</div>'+
         '</div>'+
         '<div class="agrid">'+
+        '<div class="af af-methods"><span>'+esc(t("st.f.methods"))+'<i class="sec-hint"> '+esc(t("st.f.methods.hint"))+'</i></span>'+
+          '<div class="mchk-row">'+methodBoxes+'</div>'+
+        '</div>'+
+        '<label class="af"><span>'+esc(t("st.f.server"))+'</span><input type="text" data-si="'+i+'" data-sk="server_header" value="'+esc(site.server_header||"")+'" placeholder="'+esc(t("st.f.server.ph"))+'"></label>'+
         '<label class="af"><span>'+esc(t("st.f.root"))+'</span><input type="text" data-si="'+i+'" data-sk="root" value="'+esc(site.root||"")+'" placeholder="/srv/www/site"></label>'+
         '<label class="af"><span>'+esc(t("st.f.index"))+'</span><input type="text" data-si="'+i+'" data-sk="index" value="'+esc(index)+'" placeholder="index.html, index.htm"></label>'+
         '<label class="af"><span>'+esc(t("st.f.cache"))+'</span><input type="number" min="0" data-si="'+i+'" data-sk="cache_secs" value="'+Number(site.cache_secs||0)+'" placeholder="0 = 每次验证"></label>'+
@@ -3464,6 +3490,15 @@
         if (!o.hosts.length) o.hosts = ["*"];
         // 压缩：inherit = 不写这个字段（跟随全局）；其余落成编码名
         if (!o.compress || o.compress === "inherit") delete o.compress;
+        // 方法白名单：大写去重；一个都没勾就写空数组（= 默认 GET/HEAD）
+        var mseen = {};
+        o.allow_methods = (o.allow_methods || [])
+          .map(function(m){ return String(m).trim().toUpperCase(); })
+          .filter(function(m){ return m && !mseen[m] && (mseen[m] = 1); });
+        if (!o.allow_methods.length) delete o.allow_methods;
+        // Server 头：空串必须落成"不写"，不能写成空 header 值
+        if (!o.server_header || !String(o.server_header).trim()) delete o.server_header;
+        else o.server_header = String(o.server_header).trim();
         // 边缘缓存：空串 = 不下发 s-maxage，必须落成 null 而不是 0
         if (o.edge_cache_secs === "" || o.edge_cache_secs === null ||
             typeof o.edge_cache_secs === "undefined" || isNaN(Number(o.edge_cache_secs))) {
@@ -3497,6 +3532,15 @@
         site[k] = el.checked;
       } else if (k === "spa" || k === "immutable"){
         site[k] = el.value === "1";
+      } else if (k === "method"){
+        var mv = (el.getAttribute("data-mo") || "").toUpperCase();
+        var cur = (site.allow_methods || []).slice();
+        var at = cur.indexOf(mv);
+        if (el.checked && at < 0) cur.push(mv);
+        if (!el.checked && at >= 0) cur.splice(at, 1);
+        site.allow_methods = cur;
+      } else if (k === "server_header"){
+        site.server_header = el.value.trim() === "" ? null : el.value.trim();
       } else if (k === "compress"){
         site[k] = el.value;
       } else {
@@ -3510,7 +3554,7 @@
       apply(el);
     });
     box.addEventListener("change", function(ev){
-      var el = ev.target.closest("select[data-sk]");
+      var el = ev.target.closest("select[data-sk], input[type=checkbox][data-sk]");
       if (!el) return;
       markEditing();
       apply(el);

@@ -44,7 +44,7 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 28 | 分析页 | 流量曲线 + 排行榜独立成页（概览只留 KPI）；左侧四个指标条带 sparkline、点一下切主曲线；底部三张 mini 排行卡（首张跟随当前维度）。排行榜 Top 5/10/20/50/100/200 或**全部**（`limit=0` 真的不截断，表格内部滚动、表头 sticky）。换视角时有加载遮罩，8 秒兜底收起 | ✅ |
 | 29 | 概览增强 | 状态码分布 / 缓存命中两个环形图 + 本进程内存、CPU、线程、运行时长（Linux 读 /proc，macOS 走 ps，Windows 用 GetProcessMemoryInfo/GetProcessTimes，读不到显示「—」） | ✅ |
 | 30 | WS 承载配置 | 配置版本号变化时 WS 直接推 `rev` + 完整 `config`，别的会话改完规则/路由这边不用刷新就能看到；本页正在编辑时不覆盖，保存后自动同步 | ✅ |
-| 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、内存文件缓存（LRU + 64 MiB 字节预算，identity/gzip/br 分变体）、gzip/brotli 压缩（站点级 inherit/off/gzip/br/both）、边缘缓存 s-maxage、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
+| 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、内存文件缓存（LRU + 64 MiB 字节预算，identity/gzip/br 分变体）、gzip/brotli 压缩（站点级 inherit/off/gzip/br/both）、边缘缓存 s-maxage、请求方法白名单（`allow_methods`，默认只放 GET/HEAD，可开 POST/PUT 或 WebDAV 动词）、站点级 Server 头、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
 | 32 | 动态项目 | `[[apps]]`：Go/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避），端口映射到 host+path_prefix，CORS（预检 + 真实响应，支持 *.example.com 通配，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502 | ✅ |
 | 33 | 端口放行 | 单独一页：端口 = "包能不能进内核栈"，与 URL/域名规则分开；按监听端口自动推导，幂等写入 nft / iptables / ufw（只 ACCEPT 不 DROP），配置保存后自动重放 | ✅ |
 | 34 | SSL | 自签证书带真实 SAN（`tls.san` + 域名），可一键重签；外部 cert/key 不会被覆盖；`tls.http_redirect` 全局 301；证书页展示来源/SAN/到期时间 | ✅ |
@@ -255,7 +255,7 @@ identity 与 gzip/br 变体各自独立缓存，命中后不再每请求重压�
 | 概览 | 采样粒度 + 8 格 KPI（请求/带宽/缓存命中率/规则命中率/时长/TLS/路由后端/上游）+ 状态码与缓存两个环形图 + 本进程资源占用 + 全局检索 |
 | 分析 | 流量曲线 + 排行榜独立成页（路由/后端/域名/状态码/IP/UA/规则 多维分组，交叉筛选，P50/P999 分位） |
 | 路由 | 行内编辑、backend / 分组下拉引用、筛选、整表保存 |
-| 站点 | `[[sites]]` 静态站点直出，ETag/304、SPA 回退、内存缓存、压缩策略（gzip/br/both）、边缘缓存、额外响应头 |
+| 站点 | `[[sites]]` 静态站点直出，ETag/304、SPA 回退、内存缓存、压缩策略（gzip/br/both）、边缘缓存、请求方法白名单、站点级 Server 头、额外响应头 |
 | 应用 | `[[apps]]` 动态项目：启停/重启/日志尾巴、端口映射、CORS |
 | 端口 | 端口放行（nft / iptables / ufw，只 ACCEPT 不 DROP） |
 | WAF | 总开关 + 模式 + 阈值；九族规则卡片（每族独立开关与参数，悬停 `?` 说明） |
