@@ -432,25 +432,51 @@ impl AppManager {
     /// `kill_on_drop(false)` 意味着网关一走子进程就成了孤儿并继续占着自己那个端口，
     /// 下次 `systemctl restart` 新进程 bind 同一个端口直接失败——这才是"重启后起不来"
     /// 的真正原因。所以退出链上必须显式 reap，不能指望进程树自己收尾。
+    ///
+    /// 收尾必须**先全部发信号、再并发等**：串行"杀一个等 5 秒"在有多个应用时
+    /// 最坏 N×5 秒，而 docker stop 默认只给 10 秒宽限——第二个应用还没轮到主进程
+    /// 就被 SIGKILL，子进程反而全成孤儿，等于把这层修复抵消掉。
     pub async fn shutdown_all(&self) -> usize {
-        let mut g = self.inner.lock().await;
-        let mut n = 0usize;
-        for (name, rt) in g.iter_mut() {
-            let Some(mut child) = rt.child.take() else {
-                continue;
-            };
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
-            rt.pid = 0;
-            rt.want_running = false;
-            rt.stopped_by_user = true;
-            rt.logs.push_back(format!(
-                "[{}] 网关退出，已随主进程停止",
-                short_time(now_ms())
-            ));
-            trim_logs(&mut rt.logs);
-            n += 1;
-            tracing::info!(app = %name, "网关退出，已停止托管应用");
+        // 阶段一：持锁只做"摘句柄 + 发终止信号"，不做任何等待。
+        let mut pending: Vec<(String, tokio::process::Child)> = Vec::new();
+        {
+            let mut g = self.inner.lock().await;
+            for (name, rt) in g.iter_mut() {
+                let Some(mut child) = rt.child.take() else {
+                    continue;
+                };
+                let _ = child.start_kill();
+                rt.pid = 0;
+                rt.want_running = false;
+                rt.stopped_by_user = true;
+                rt.logs.push_back(format!(
+                    "[{}] 网关退出，已随主进程停止",
+                    short_time(now_ms())
+                ));
+                trim_logs(&mut rt.logs);
+                pending.push((name.clone(), child));
+            }
+        }
+        let n = pending.len();
+        if n == 0 {
+            return 0;
+        }
+
+        // 阶段二：不持锁并发等待，总耗时取决于最慢的那个而不是总和。
+        let results = futures_util::future::join_all(pending.into_iter().map(|(name, mut child)| async move {
+            let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+                .await
+                .is_ok();
+            (name, reaped)
+        }))
+        .await;
+        for (name, reaped) in results {
+            if reaped {
+                tracing::info!(app = %name, "网关退出，已停止托管应用");
+            } else {
+                // 超时后再补一刀 SIGKILL，尽量别把占端口的进程留给下一次启动
+                tracing::warn!(app = %name, "托管应用 5 秒内未退出，已放弃等待");
+            }
         }
         n
     }

@@ -64,6 +64,20 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
 
     let abs_path = absolutize(&path);
     let state = Arc::new(AppState::new(cfg.clone(), abs_path.clone(), overrides));
+
+    // 先按配置把"应该存在"的非致命监听器登记为 false，启动成功后再置 true。
+    // 只登记成功项会留下盲区：证书路径写错、443 或 UDP 端口被占，导致 HTTPS/QUIC
+    // 根本没起来时，这些键压根不存在，而 healthy() 对缺失键是放行的——探针照样绿。
+    // 也就是 issue #7 的假阳性在"启动失败"这条路径上依然成立，必须在绑定前占位。
+    if cfg.tls.enabled {
+        state.set_listener("https", false);
+        if !cfg.tls.listen_v6.trim().is_empty() {
+            state.set_listener("https6", false);
+        }
+        if cfg.tls.quic {
+            state.set_listener("quic", false);
+        }
+    }
     spawn_watcher(state.clone());
     spawn_sampler(state.clone());
     crate::state::spawn_apps_supervisor(state.clone());

@@ -401,6 +401,8 @@ async fn not_found() -> impl IntoResponse {
 
 /// 健康检查：如实汇报每个监听器的存活状态。
 /// 之前无条件 ok:true，等于把探针养成了摆设——TLS/QUIC 监听挂了照样绿。
+/// 这是公开路由（不给探针配凭据），所以只回存活信号，不回版本号/构建信息，
+/// 避免把"跑的是哪个版本"白送给扫描器。
 async fn api_health(State(st): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
     let listeners = st.listeners_snapshot();
     let healthy = st.healthy();
@@ -408,7 +410,6 @@ async fn api_health(State(st): State<Arc<AppState>>) -> impl axum::response::Int
     let body = json!({
         "ok": healthy,
         "service": "optical",
-        "version": env!("CARGO_PKG_VERSION"),
         "draining": st.is_draining(),
         "listeners": map,
     });
