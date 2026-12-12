@@ -4063,6 +4063,8 @@
       var rows = [
         ["listen", d.listen + (d.listen_v6 ? " / " + d.listen_v6 : "")],
         ["min_version", d.min_version],
+        ["key_exchange", (d.key_exchange || []).join(" → ") || "—"],
+        ["quic", d.quic ? "HTTP/3 (UDP)" : "off"],
         ["cert", d.cert_path + (d.exists ? "" : " " + t("pt.tls.missing"))],
         ["SAN", (d.names || d.configured_san || []).join(", ") || "—"]
       ];

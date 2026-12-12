@@ -27,7 +27,10 @@ use tokio_rustls::TlsAcceptor;
 
 /// 初始化加密后端（rustls 0.23 要求显式安装 CryptoProvider）。
 pub fn install_crypto_provider() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    // 进程级默认 provider 用 aws-lc-rs：ring 那条已经被 rustls 标记为
+    // 「no support for post-quantum algorithms」，留着它当默认等于把 PQ 关在门外。
+    // 我们自己构造的 TLS/QUIC 配置都会显式带 provider，这里主要是兜底。
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[derive(Clone)]
@@ -129,6 +132,100 @@ pub fn build_acceptor(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> Resul
     })
 }
 
+
+/// 支持的密钥交换组。名字 → rustls/aws-lc-rs 的 static，顺序即配置里的优先级。
+///
+/// 为什么默认把 `x25519mlkem768` 放第一：浏览器已经这么排了（Chrome/Firefox 默认带
+/// 后量子混合），网关排在后面等于每次握手都让客户端"退一步再谈"。混合组的本体仍是
+/// X25519，抗量子部分只加在密钥封装上，所以老客户端谈不拢也不会受影响——
+/// 它们会顺着列表往后走到 x25519。
+pub const KX_GROUPS: &[(&str, &str)] = &[
+    // 名字（配置里写的）      标准名（报错时给人看）
+    ("x25519mlkem768", "X25519MLKEM768"),
+    ("secp256r1mlkem768", "SecP256r1MLKEM768"),
+    ("secp384r1mlkem1024", "SecP384r1MLKEM1024"),
+    ("mlkem768", "MLKEM768"),
+    ("mlkem1024", "MLKEM1024"),
+    ("x25519", "X25519"),
+    ("secp256r1", "SecP256R1"),
+    ("secp384r1", "SecP384R1"),
+];
+
+/// 校验/提示用的名字清单
+pub static KX_GROUP_NAMES: once_cell_lite::Names = once_cell_lite::Names;
+
+/// 极简的"名字数组"占位：避免为一个只读字符串列表引第三方依赖
+pub mod once_cell_lite {
+    pub struct Names;
+    impl std::ops::Deref for Names {
+        type Target = [&'static str];
+        fn deref(&self) -> &'static [&'static str] {
+            // 只取配置名那一列
+            static NAMES: [&str; 8] = [
+                "x25519mlkem768",
+                "secp256r1mlkem768",
+                "secp384r1mlkem1024",
+                "mlkem768",
+                "mlkem1024",
+                "x25519",
+                "secp256r1",
+                "secp384r1",
+            ];
+            &NAMES
+        }
+    }
+}
+
+/// 名字 → rustls 的 SupportedKxGroup。大小写、连字符、下划线都容忍。
+pub fn lookup_kx_group(name: &str) -> Option<&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup> {
+    use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group as g;
+    let key = name.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    Some(match key.as_str() {
+        "x25519mlkem768" | "x25519kyber768" => g::X25519MLKEM768,
+        "secp256r1mlkem768" | "p256mlkem768" => g::SECP256R1MLKEM768,
+        "secp384r1mlkem1024" | "p384mlkem1024" => g::SECP384R1MLKEM1024,
+        "mlkem768" => g::MLKEM768,
+        "mlkem1024" => g::MLKEM1024,
+        "x25519" => g::X25519,
+        "secp256r1" | "p256" => g::SECP256R1,
+        "secp384r1" | "p384" => g::SECP384R1,
+        _ => return None,
+    })
+}
+
+/// 这个网关实际会用的组列表：配置没写就用默认（PQ 混合优先 + 三条经典兜底）。
+pub fn kx_groups(cfg: &TlsConfig) -> Vec<&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup> {
+    if cfg.key_exchange.is_empty() {
+        return vec![
+            lookup_kx_group("x25519mlkem768").unwrap(),
+            lookup_kx_group("x25519").unwrap(),
+            lookup_kx_group("secp256r1").unwrap(),
+            lookup_kx_group("secp384r1").unwrap(),
+        ];
+    }
+    let mut out = Vec::new();
+    for n in &cfg.key_exchange {
+        if let Some(g) = lookup_kx_group(n) {
+            // 去重：配置里同一个组写两遍不算错，但没必要重复协商
+            if !out.iter().any(|x: &&'static dyn tokio_rustls::rustls::crypto::SupportedKxGroup| x.name() == g.name()) {
+                out.push(g);
+            }
+        }
+    }
+    out
+}
+
+/// 组一个只带指定密钥交换组的 provider。
+/// 其余能力（签名算法、对称套件）沿用 aws-lc-rs 的默认值——只换 KX，不动别的。
+pub fn provider_for(cfg: &TlsConfig) -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    let mut p = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let groups = kx_groups(cfg);
+    if !groups.is_empty() {
+        p.kx_groups = groups;
+    }
+    Arc::new(p)
+}
+
 /// 用一对 PEM 装出 rustls 配置。抽出来是为了"先验证再决定要不要降级"：
 /// 证书与私钥不配对这件事，只有真装一遍才知道。
 fn parse_material(
@@ -163,7 +260,9 @@ fn build_config(cfg: &TlsConfig, cert_pem: &str, key_pem: &str) -> Result<Rustls
         TLS12_AND_13
     };
 
-    let mut server = RustlsConfig::builder_with_protocol_versions(versions)
+    let mut server = RustlsConfig::builder_with_provider(provider_for(cfg))
+        .with_protocol_versions(versions)
+        .context("协议版本配置失败")?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("装载证书失败")?;
@@ -777,6 +876,47 @@ pub fn describe(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> serde_json:
 }
 
 #[cfg(test)]
+
+    #[test]
+    fn kx_group_names_are_tolerant() {
+        // 大小写、连字符、下划线、常见别名都该认
+        for n in ["X25519MLKEM768", "x25519-mlkem768", "x25519_mlkem768", "x25519mlkem768"] {
+            assert!(lookup_kx_group(n).is_some(), "应识别 {n}");
+        }
+        assert!(lookup_kx_group("secp384r1mlkem1024").is_some());
+        assert!(lookup_kx_group("p384mlkem1024").is_some());
+        assert!(lookup_kx_group("P256").is_some());
+        // 写错的名字不能被静默忽略——那样用户以为开了 PQ，其实没有
+        assert!(lookup_kx_group("x25519mlkem512").is_none());
+        assert!(lookup_kx_group("").is_none());
+    }
+
+    #[test]
+    fn kx_groups_default_prefers_pq_then_classic() {
+        let cfg = TlsConfig::default();
+        let g = kx_groups(&cfg);
+        let names: Vec<String> = g.iter().map(|x| format!("{:?}", x.name())).collect();
+        assert_eq!(names[0], "X25519MLKEM768");
+        // 经典组必须在列表里兜底，否则老客户端直接握手失败
+        assert!(names.iter().any(|n| n == "X25519"));
+        assert!(names.iter().any(|n| n == "secp256r1"));
+    }
+
+    #[test]
+    fn kx_groups_respect_config_and_dedupe() {
+        let mut cfg = TlsConfig::default();
+        cfg.key_exchange = vec![
+            "secp384r1mlkem1024".into(),
+            "SECP384R1MLKEM1024".into(), // 重复（大小写不同）
+            "x25519".into(),
+            "不存在的组".into(),          // 非法项被跳过，校验阶段会单独报错
+        ];
+        let g = kx_groups(&cfg);
+        let names: Vec<String> = g.iter().map(|x| format!("{:?}", x.name())).collect();
+        assert_eq!(names.len(), 2, "重复项要去重、非法项要跳过: {names:?}");
+        assert_eq!(names[0], "secp384r1MLKEM1024");
+        assert_eq!(names[1], "X25519");
+    }
 
     #[test]
     fn alt_svc_only_when_quic_enabled() {

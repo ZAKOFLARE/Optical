@@ -1200,6 +1200,15 @@ async fn api_tls_info(State(st): State<Arc<AppState>>) -> Json<Value> {
     if let Some(o) = v.as_object_mut() {
         o.insert("degraded".into(), json!(st.tls_degraded()));
         o.insert("degrade_mode".into(), json!(cfg.tls.degrade));
+        // 实际生效的密钥交换组（按优先级）。放这里是因为"我开了后量子吗"
+        // 光看配置文件不算数——配置写错一个字母会被校验拦住，但顺序对不对、
+        // 有没有经典组兜底，只有列出来才看得见。
+        let groups: Vec<String> = crate::tls::kx_groups(&cfg.tls)
+            .iter()
+            .map(|g| format!("{:?}", g.name()))
+            .collect();
+        o.insert("key_exchange".into(), json!(groups));
+        o.insert("quic".into(), json!(cfg.tls.quic));
     }
     Json(v)
 }

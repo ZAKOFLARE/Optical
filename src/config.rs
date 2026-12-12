@@ -191,6 +191,13 @@ pub struct TlsConfig {
     pub key: String,
     /// 最低协议版本：`1.2` 或 `1.3`
     pub min_version: String,
+    /// 密钥交换组，按优先级排列（名字见 `tls::KX_GROUPS` 表）。
+    ///
+    /// 留空 = 内置默认：`x25519mlkem768`（后量子混合）优先，随后 x25519 / secp256r1 / secp384r1。
+    /// 想纯经典就把后量子那条去掉；老客户端永远走得到后面的经典组，
+    /// 所以"开了 PQ"不会把老浏览器挡在门外。
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub key_exchange: Vec<String>,
     /// 自签证书有效期（天）
     pub self_signed_days: u32,
     /// 自签证书要签进去的额外域名/IP（SAN）。写产品域名，浏览器才能对上号
@@ -917,6 +924,7 @@ impl Default for TlsConfig {
             cert: String::new(),
             key: String::new(),
             min_version: "1.2".to_string(),
+            key_exchange: Vec::new(),
             self_signed_days: 365,
             san: Vec::new(),
             http_redirect: false,
@@ -1358,6 +1366,16 @@ impl Config {
         if self.server.request_timeout_ms == 0 {
             errs.push("server.request_timeout_ms 必须大于 0".to_string());
         }
+        for name in &self.tls.key_exchange {
+            if crate::tls::lookup_kx_group(name).is_none() {
+                errs.push(format!(
+                    "tls.key_exchange 里有不认识的组: {}（支持: {}）",
+                    name,
+                    crate::tls::KX_GROUP_NAMES.join(", ")
+                ));
+            }
+        }
+
         if self.tls.quic {
             if !self.tls.enabled {
                 errs.push("tls.quic = true 但 tls.enabled = false：QUIC 只能跑在 TLS 之上".to_string());

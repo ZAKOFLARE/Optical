@@ -36,12 +36,17 @@ const ALPN_H3: &[u8] = b"h3";
 pub fn server_config(
     certs: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
     key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>,
+    provider: Arc<tokio_rustls::rustls::crypto::CryptoProvider>,
 ) -> Result<quinn::ServerConfig> {
     use tokio_rustls::rustls;
 
     // 只允许 TLS1.3：QUIC 的握手消息是 TLS1.3 的，配 1.2 会被 quinn 拒绝
     const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut rcfg = rustls::ServerConfig::builder_with_protocol_versions(TLS13_ONLY)
+    // provider 与 TCP 侧同一份：密钥交换组必须一致，
+    // 否则同一个域名在两条腿上谈出不同的组，排查时能把人逼疯
+    let mut rcfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(TLS13_ONLY)
+        .context("QUIC 协议版本配置失败")?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("QUIC 装载证书失败")?;

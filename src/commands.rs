@@ -176,7 +176,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             } else {
                 cfg.tls.quic_listen.clone()
             };
-            match quic_material(&material) {
+            match quic_material(&material, &cfg.tls) {
                 Ok(sc) => match tokio::net::UdpSocket::bind(&quic_addr).await {
                     Ok(sock) => {
                         tracing::info!(addr = %quic_addr, "QUIC 监听已启动（HTTP/3，强制 TLS1.3）");
@@ -337,8 +337,12 @@ async fn bind(addr: &str, label: &str) -> Result<tokio::net::TcpListener> {
 
 /// 从 TLS 材料里装出 QUIC 配置。单独抽出来是为了把"证书能装"和"端口能绑"
 /// 分成两条清晰的错误路径——两者失败都该在日志里说清楚，而不是笼统报一句启动失败。
-fn quic_material(m: &crate::tls::TlsMaterial) -> Result<quinn::ServerConfig> {
-    crate::quic::server_config(m.certs.clone(), m.key.as_ref().clone_key())
+fn quic_material(m: &crate::tls::TlsMaterial, cfg_tls: &crate::config::TlsConfig) -> Result<quinn::ServerConfig> {
+    crate::quic::server_config(
+        m.certs.clone(),
+        m.key.as_ref().clone_key(),
+        crate::tls::provider_for(&cfg_tls),
+    )
 }
 
 fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&crate::tls::TlsMaterial>) {
