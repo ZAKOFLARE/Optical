@@ -578,6 +578,12 @@ fn san_names(cfg: &TlsConfig) -> Vec<String> {
         "127.0.0.1".to_string(),
         "::1".to_string(),
     ];
+    // 自动带上本机出口 IP：自签证书只写 localhost 的话，用 `https://<机器IP>:19100`
+    // 打开管理面会多报一层"域名不匹配"，而用户手里的地址往往就是那个 IP。
+    // 拿不到（离线/无路由）就算了——UDP connect 不发包，纯本地判断。
+    if let Some(ip) = egress_ip() {
+        names.push(ip);
+    }
     for n in &cfg.san {
         let n = n.trim();
         if !n.is_empty() {
@@ -587,6 +593,17 @@ fn san_names(cfg: &TlsConfig) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// 本机出口 IP（不发包，只是让内核挑一个源地址）。
+fn egress_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(ip.to_string())
 }
 
 /// 生成并落盘自签证书 + 一份 sidecar 元数据（SAN / 起止时间）。
