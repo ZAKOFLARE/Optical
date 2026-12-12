@@ -399,8 +399,25 @@ async fn not_found() -> impl IntoResponse {
 
 // ---------- 读 ----------
 
-async fn api_health() -> Json<Value> {
-    Json(json!({ "ok": true, "service": "optical" }))
+/// 健康检查：如实汇报每个监听器的存活状态。
+/// 之前无条件 ok:true，等于把探针养成了摆设——TLS/QUIC 监听挂了照样绿。
+async fn api_health(State(st): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+    let listeners = st.listeners_snapshot();
+    let healthy = st.healthy();
+    let map: std::collections::BTreeMap<&str, bool> = listeners.into_iter().collect();
+    let body = json!({
+        "ok": healthy,
+        "service": "optical",
+        "version": env!("CARGO_PKG_VERSION"),
+        "draining": st.is_draining(),
+        "listeners": map,
+    });
+    let code = if healthy {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(body))
 }
 
 async fn api_status(State(st): State<Arc<AppState>>) -> Json<Value> {

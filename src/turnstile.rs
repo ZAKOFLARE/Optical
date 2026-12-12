@@ -280,17 +280,47 @@ fn urlenc(s: &str) -> String {
     out
 }
 
+/// 复用的 siteverify 客户端。
+///
+/// 之前每次校验都新建一套 HttpsConnector + webpki 根证书库 + 连接池：
+/// 一次重扫/人潮就能把 TLS 握手做成风暴，而根证书解析是纯 CPU 白活。
+/// 客户端本身无状态（连接池内部管理），全局一份即可。
+static SITEVERIFY_CLIENT: std::sync::OnceLock<
+    hyper_util::client::legacy::Client<
+        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+        http_body_util::Full<bytes::Bytes>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// 同时在飞的校验上限。压住"扫描器拿假 token 灌进来"时的握手并发。
+static SITEVERIFY_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+fn siteverify_client() -> &'static hyper_util::client::legacy::Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    http_body_util::Full<bytes::Bytes>,
+> {
+    SITEVERIFY_CLIENT.get_or_init(|| {
+        use hyper_util::client::legacy::Client;
+        use hyper_util::rt::TokioExecutor;
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .build();
+        Client::builder(TokioExecutor::new()).build(https)
+    })
+}
+
 async fn post_form(url: &str, body: &str) -> anyhow::Result<String> {
     use http_body_util::{BodyExt, Full};
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
 
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .build();
-    let client: Client<_, Full<bytes::Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+    let sem = SITEVERIFY_SEM.get_or_init(|| tokio::sync::Semaphore::new(64));
+    // 拿不到许可就直接放弃校验（调用方按"未通过"处理），
+    // 排队几十秒再回挑战页对用户毫无意义
+    let _permit = tokio::time::timeout(Duration::from_secs(3), sem.acquire())
+        .await
+        .map_err(|_| anyhow::anyhow!("siteverify 并发已满"))?
+        .map_err(|_| anyhow::anyhow!("siteverify 信号量已关闭"))?;
 
     let req = http::Request::builder()
         .method(http::Method::POST)
@@ -298,7 +328,8 @@ async fn post_form(url: &str, body: &str) -> anyhow::Result<String> {
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Full::new(bytes::Bytes::from(body.to_string())))?;
 
-    let resp = tokio::time::timeout(Duration::from_secs(8), client.request(req))
+    // Cloudflare siteverify 的 P99 远低于 1s；8s 只会让扫描器白占槽位
+    let resp = tokio::time::timeout(Duration::from_millis(2500), siteverify_client().request(req))
         .await
         .map_err(|_| anyhow::anyhow!("siteverify 超时"))??;
     let bytes = resp.into_body().collect().await?.to_bytes();

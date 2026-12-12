@@ -180,51 +180,65 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
                 Ok(sc) => match tokio::net::UdpSocket::bind(&quic_addr).await {
                     Ok(sock) => {
                         tracing::info!(addr = %quic_addr, "QUIC 监听已启动（HTTP/3，强制 TLS1.3）");
+                        state.set_listener("quic", true);
                         let st = state.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = crate::quic::serve(st, sock, sc).await {
+                            if let Err(e) = crate::quic::serve(st.clone(), sock, sc).await {
                                 tracing::error!(error = %e, "QUIC 监听退出");
                             }
+                            // 监听没了就得让探针知道，而不是让 /api/health 继续绿着
+                            st.set_listener("quic", false);
                         });
                     }
-                    Err(e) => tracing::error!(addr = %quic_addr, error = %e, "QUIC 端口绑定失败（UDP）"),
+                    Err(e) => {
+                        state.set_listener("quic", false);
+                        tracing::error!(addr = %quic_addr, error = %e, "QUIC 端口绑定失败（UDP）")
+                    }
                 },
                 Err(e) => tracing::error!(error = %e, "QUIC 配置构建失败，HTTP/3 不启动"),
             }
         }
 
+        state.set_listener("https", true);
         let st = state.clone();
         let h = hot.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::tls::serve(st, listener, h).await {
+            if let Err(e) = crate::tls::serve(st.clone(), listener, h).await {
                 tracing::error!(error = %e, "HTTPS 监听退出");
             }
+            st.set_listener("https", false);
         });
         if let Some(l6) = listener_v6 {
+            state.set_listener("https6", true);
             let st = state.clone();
             let h = hot;
             tokio::spawn(async move {
-                if let Err(e) = crate::tls::serve(st, l6, h).await {
+                if let Err(e) = crate::tls::serve(st.clone(), l6, h).await {
                     tracing::error!(error = %e, "HTTPS IPv6 监听退出");
                 }
+                st.set_listener("https6", false);
             });
         }
     }
 
     if let Some(l6) = gw_v6 {
+        state.set_listener("gw6", true);
         let st = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::proxy::serve(st, l6).await {
+            if let Err(e) = crate::proxy::serve(st.clone(), l6).await {
                 tracing::error!(error = %e, "网关 IPv6 监听退出");
             }
+            st.set_listener("gw6", false);
         });
     }
     if let Some(l6) = admin_v6 {
+        state.set_listener("admin6", true);
         let st = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::admin::serve(st, l6).await {
+            if let Err(e) = crate::admin::serve(st.clone(), l6).await {
                 tracing::error!(error = %e, "管理面 IPv6 监听退出");
             }
+            st.set_listener("admin6", false);
         });
     }
 
@@ -263,6 +277,11 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             "extensions.filters 需要自研插件实现；当前由 WAF 引擎承担过滤，这些名称已跳过"
         );
     }
+
+    // 主网关与管理面是"命根子"：它们退出直接结束进程，所以这里登记为 true 之后
+    // 不会有机会置 false——/api/health 里它们恒为 true，除非进程已经不在了。
+    state.set_listener("gw", true);
+    state.set_listener("admin", true);
 
     tokio::select! {
         // 主网关 / 管理面监听意外退出仍是**致命**的：它们挂了服务就等于没了，

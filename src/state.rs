@@ -160,6 +160,9 @@ pub struct AppState {
     stats_enabled: std::sync::atomic::AtomicBool,
     /// 关闭排空标记：置位后各监听 accept 循环停止接入，在途连接继续跑完
     draining: std::sync::atomic::AtomicBool,
+    /// 各监听器存活状态：spawn 时登记 true，serve 返回/出错时置 false。
+    /// /api/health 靠它回答"我还完整吗"——只回一个 ok:true 等于把探针养瞎。
+    listeners: std::sync::Mutex<std::collections::HashMap<&'static str, bool>>,
     /// 采样序列版本号：每采一个点 +1，WS 据此决定要不要重算历史
     pub sample_rev: AtomicU64,
     /// 统计版本号：每记一次请求 +1，没流量时 WS 不必反复算排行榜
@@ -256,6 +259,7 @@ impl AppState {
             stats_rev: AtomicU64::new(0),
             stats_enabled: std::sync::atomic::AtomicBool::new(stats_on),
             draining: std::sync::atomic::AtomicBool::new(false),
+            listeners: std::sync::Mutex::new(std::collections::HashMap::new()),
             sys_prev: Mutex::new(None),
             apps: Arc::new(crate::apps::AppManager::default()),
             last_sample: Mutex::new(LastSample::default()),
@@ -843,6 +847,29 @@ impl AppState {
     /// 进入关闭排空：各监听 accept 循环看到它就停止接入（不再接新连接）。
     /// 已建立的连接不受影响，继续跑完各自的请求——systemd restart 期间
     /// 在途请求返回 200 而不是 connection reset，全靠这一步。
+    /// 登记/更新监听器状态。名字是固定短标识（gw / admin / https / quic …），
+    /// 故意用 &'static str：这套名字会出现在 /api/health 的 JSON 里，是给运维看的契约。
+    pub fn set_listener(&self, name: &'static str, alive: bool) {
+        let mut g = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(name, alive);
+    }
+
+    /// 当前各监听器状态快照（按名字排序，输出稳定便于比对）
+    pub fn listeners_snapshot(&self) -> Vec<(&'static str, bool)> {
+        let g = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<(&'static str, bool)> = g.iter().map(|(k, s)| (*k, *s)).collect();
+        v.sort_by_key(|(k, _)| *k);
+        v
+    }
+
+    /// 健康判定：任何一个登记过的监听器挂了都算不健康。
+    /// 主网关/管理面的意外退出本来就直接结束进程，能走到这里的多半是
+    /// TLS / QUIC / v6 这类"降级但还活着"的情况——探针必须能看见。
+    pub fn healthy(&self) -> bool {
+        let g = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        g.values().all(|alive| *alive)
+    }
+
     pub fn begin_drain(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1078,6 +1105,26 @@ mod tests {
             PathBuf::from("/tmp/optical-test.toml"),
             Overrides::default(),
         ))
+    }
+
+    #[test]
+    fn health_reflects_listener_state() {
+        let s = state();
+        // 没登记任何监听器时：全部存活（空集合的 all 为真），健康
+        assert!(s.healthy());
+
+        s.set_listener("gw", true);
+        s.set_listener("https", true);
+        assert!(s.healthy());
+
+        // 任何一条挂了都必须不健康——这正是"探针永远绿"要修的地方
+        s.set_listener("https", false);
+        assert!(!s.healthy());
+        let snap = s.listeners_snapshot();
+        assert_eq!(snap, vec![("gw", true), ("https", false)]);
+
+        s.set_listener("https", true);
+        assert!(s.healthy());
     }
 
     #[tokio::test]

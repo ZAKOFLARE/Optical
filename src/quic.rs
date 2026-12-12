@@ -74,14 +74,31 @@ pub fn server_config(
     Ok(server)
 }
 
+
+/// 把 UDP 收发缓冲顶到 4 MiB。Linux 上受 net.core.rmem_max 限制，
+/// 被截断时内核会悄悄给一个较小值——所以这里只 warn，不把它当启动失败。
+fn tune_udp_buffers(sock: &std::net::UdpSocket) {
+    const WANT: usize = 4 * 1024 * 1024;
+    use socket2::SockRef;
+    let sref = SockRef::from(sock);
+    if let Err(e) = sref.set_recv_buffer_size(WANT) {
+        tracing::warn!(error = %e, "QUIC 接收缓冲设置失败（继续用系统默认）");
+    }
+    if let Err(e) = sref.set_send_buffer_size(WANT) {
+        tracing::warn!(error = %e, "QUIC 发送缓冲设置失败（继续用系统默认）");
+    }
+}
+
 /// QUIC 监听循环。UDP socket 由调用方绑好再传进来（便于统一报错文案）。
 pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::ServerConfig) -> Result<()> {
+    // 收发缓冲调到 4 MiB：quinn 默认值在高 BDP 路径（跨境/移动网）上是瓶颈，
+    // 而且它自己会 warn 出来。失败只告警不致命——容器里 sysctl 限死了也照样能跑。
+    let std_sock = socket.into_std().context("UDP socket 转 std 失败")?;
+    tune_udp_buffers(&std_sock);
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(server_cfg),
-        socket
-            .into_std()
-            .context("UDP socket 转 std 失败")?,
+        std_sock,
         Arc::new(quinn::TokioRuntime),
     )
     .context("QUIC endpoint 创建失败")?;

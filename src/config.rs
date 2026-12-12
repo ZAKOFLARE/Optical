@@ -94,6 +94,11 @@ pub struct ServerConfig {
     pub log_level: String,
     /// 请求体参与 WAF 检查的最大字节数；超出则跳过 body 检查（记 skip 计数）
     pub max_inspect_bytes: usize,
+    /// WebSocket 隧道空闲超时（秒）：两个方向都没有字节流动超过这个时长就关闭。
+    /// 客户端拔网/NAT 超时后连接会静默挂着，只靠单 IP 并发上限兜底的话，
+    /// 手机会把连接配额慢慢耗光。0 = 不设超时（不建议）。
+    #[serde(default = "default_ws_idle")]
+    pub ws_idle_secs: u64,
     /// 多久扫一次堆、把空闲页还给系统（秒）。0 = 关闭。
     /// malloc_trim 只是遍历 arena 释放空闲页，代价很小；高频轻扫比低频大扫更平稳。
     pub heap_trim_secs: u64,
@@ -213,6 +218,10 @@ pub struct TlsConfig {
     /// QUIC 监听地址（UDP）。留空 = 与 `listen` 同端口换成 UDP
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub quic_listen: String,
+    /// Alt-Svc 的缓存期（秒）。太长会让客户端在关掉 QUIC 后还往 UDP 打很久，
+    /// 太短则每次都要重新探一遍。默认 1 天；设 0 = 不主动通告 h3。
+    #[serde(default = "default_alt_svc_ma")]
+    pub alt_svc_max_age: u64,
     /// 证书不可用（路径写错、文件被删、私钥不配对）时怎么办：
     ///
     /// - `self-signed`（默认）：退回自签继续服务，把原因写在日志、审计和状态页上。
@@ -229,6 +238,14 @@ pub struct TlsConfig {
     /// 但代价是前向保密窗口拉长——关掉更保守。
     #[serde(default = "default_tls_tickets")]
     pub session_tickets: bool,
+}
+
+fn default_ws_idle() -> u64 {
+    300
+}
+
+fn default_alt_svc_ma() -> u64 {
+    86_400
 }
 
 fn default_tls_session_cache() -> usize {
@@ -903,6 +920,7 @@ impl Default for ServerConfig {
             log_level: "info".to_string(),
             heap_trim_secs: 5,
             max_inspect_bytes: 8192,
+            ws_idle_secs: default_ws_idle(),
             lb: LbStrategy::Wrr,
             server_header: "optical".into(),
             mask_debug_headers: false,
@@ -930,6 +948,7 @@ impl Default for TlsConfig {
             http_redirect: false,
             quic: false,
             quic_listen: String::new(),
+            alt_svc_max_age: default_alt_svc_ma(),
             degrade: default_tls_degrade(),
             session_cache_size: default_tls_session_cache(),
             session_tickets: default_tls_tickets(),

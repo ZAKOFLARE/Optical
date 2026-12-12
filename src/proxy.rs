@@ -1686,6 +1686,7 @@ async fn websocket_tunnel(
                     0,
                 );
 
+                let ws_idle = cfg.server.ws_idle_secs;
                 tokio::spawn(async move {
                     let Ok(upgraded) = client_upgrade.await else { return; };
                     let mut c = TokioIo::new(upgraded);
@@ -1693,10 +1694,15 @@ async fn websocket_tunnel(
                     if !rest.is_empty() && c.write_all(&rest).await.is_err() {
                         return;
                     }
-                    // 上游是 tokio 的 TcpStream，本身就是 tokio::io；c 是 TokioIo 包好的升级流。
-                    // 两边都必须是 tokio::io 才能 copy_bidirectional。
                     let mut t = tcp;
-                    let _ = tokio::io::copy_bidirectional(&mut c, &mut t).await;
+                    // 不用 copy_bidirectional：它没有空闲概念，客户端拔网后
+                    // 这条连接会一直挂着，直到 TCP keepalive 几小时后才断。
+                    // 自己转两个方向，任何一个方向有字节就重置空闲计时。
+                    if ws_idle == 0 {
+                        let _ = tokio::io::copy_bidirectional(&mut c, &mut t).await;
+                    } else {
+                        ws_pump(&mut c, &mut t, Duration::from_secs(ws_idle)).await;
+                    }
                 });
 
                 return Response::builder()
@@ -1709,6 +1715,41 @@ async fn websocket_tunnel(
                     .unwrap_or_else(|_| {
                         error_response(&state, cfg, StatusCode::INTERNAL_SERVER_ERROR, "WS 响应构造失败", None)
                     });
+            }
+        }
+    }
+}
+
+/// WebSocket 双向泵：任意方向有字节就重置空闲计时，两个方向都静默超过 `idle`
+/// 就收工。用固定大小缓冲区逐块搬运，内存占用可预期（2 × 16 KiB / 连接）。
+async fn ws_pump<A, B>(a: &mut A, b: &mut B, idle: Duration)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut ab = vec![0u8; 16 * 1024];
+    let mut ba = vec![0u8; 16 * 1024];
+    let mut last = tokio::time::Instant::now();
+    loop {
+        let deadline = last + idle;
+        tokio::select! {
+            r = a.read(&mut ab) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if b.write_all(&ab[..n]).await.is_err() { break; }
+                    last = tokio::time::Instant::now();
+                }
+            },
+            r = b.read(&mut ba) => match r {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if a.write_all(&ba[..n]).await.is_err() { break; }
+                    last = tokio::time::Instant::now();
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
+                tracing::debug!("WS 隧道空闲超时，关闭连接");
+                break;
             }
         }
     }

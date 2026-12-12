@@ -11,6 +11,7 @@ use crate::compress::{encode, negotiate, should_compress, Enc};
 use crate::proxy::ProxyBody;
 use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED};
 use http::{Method, Response, StatusCode};
+use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -607,7 +608,18 @@ pub async fn serve_site(
 
     // 先定「该不该压」，缓存键按编码区分：identity 与 gzip/br 各自独立存，
     // 命中后既不读盘也不重新压缩。
-    let enc_eligible: Option<Enc> = if method != Method::HEAD {
+    // 已经是压缩产物（或本身不可压）的扩展名再压一遍只会更大，
+    // 而且会让 Content-Encoding 与文件真实内容对不上
+    let precompressed = matches!(
+        file.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "gz" | "br" | "zst" | "zip" | "7z" | "xz" | "bz2" | "tgz" | "rar" | "jpg" | "jpeg"
+            | "png" | "webp" | "avif" | "mp4" | "webm" | "mp3" | "woff2" | "woff"
+    );
+    let enc_eligible: Option<Enc> = if method != Method::HEAD && !precompressed {
         accept_encoding
             .and_then(|a| negotiate(a, &effective))
             .filter(|_| should_compress(&effective, 200, Some(mime), Some(len), false))
@@ -617,6 +629,45 @@ pub async fn serve_site(
 
     // 命中缓存（mtime 与大小都没变）就直接吐内存，跳过 canonicalize/read/compress。
     let key = CacheKey { path: file.clone(), enc: enc_eligible };
+    // 超过缓存上限的大文件：不读进内存，直接开文件流。
+    // 之前是 tokio::fs::read 整块进堆——一个 200MB 下载就是一个 200MB 峰值，
+    // 并发几路就能把 RSS 顶上去，而且这些页归还给系统还很慢（glibc arena）。
+    let streaming = method != Method::HEAD && len > FILE_CACHE_MAX_FILE_BYTES as u64;
+    if streaming {
+        let canon_root = tokio::fs::canonicalize(&root).await.ok();
+        let canon = tokio::fs::canonicalize(&file).await.ok()?;
+        if let Some(cr) = canon_root {
+            if !canon.starts_with(&cr) {
+                return None;
+            }
+        }
+        let fh = tokio::fs::File::open(&canon).await.ok()?;
+        let reader = tokio_util::io::ReaderStream::with_capacity(fh, 64 * 1024);
+        let stream_body = http_body_util::StreamBody::new(reader.map_ok(hyper::body::Frame::data));
+        let body: ProxyBody = BodyExt::map_err(
+            stream_body,
+            |e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) },
+        )
+        .boxed();
+        let (base_etag, lm) = validators(&meta);
+        let mut resp = build(StatusCode::OK, bytes::Bytes::new(), mime, Some(base_etag), lm, site);
+        // build 里按空 body 算的长度是 0，这里改回真实文件大小
+        resp.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&len.to_string()).ok()?,
+        );
+        *resp.body_mut() = body;
+        // 可压缩类型但这次没压：也要给 Vary，否则共享缓存会把 identity 版
+        // 发给支持 br 的客户端（P3-7）
+        if should_compress(&effective, 200, Some(mime), Some(len), false) {
+            resp.headers_mut().insert(
+                http::header::VARY,
+                HeaderValue::from_static("Accept-Encoding"),
+            );
+        }
+        return Some(resp);
+    }
+
     let (mut body, enc_used): (bytes::Bytes, Option<Enc>) = if let Some(b) = cache_get(&key, mtime, len) {
         (b, enc_eligible)
     } else {
@@ -679,6 +730,14 @@ pub async fn serve_site(
             http::header::CONTENT_ENCODING,
             HeaderValue::from_static(enc.as_str()),
         );
+        resp.headers_mut().insert(
+            http::header::VARY,
+            HeaderValue::from_static("Accept-Encoding"),
+        );
+    } else if should_compress(&effective, 200, Some(mime), Some(len), false) {
+        // 这次没压（客户端没带 Accept-Encoding，或压了反而更大），
+        // 但资源本身是可压缩类型：必须声明 Vary，否则中间缓存会把
+        // 未压缩版本当成"所有人的版本"发出去。
         resp.headers_mut().insert(
             http::header::VARY,
             HeaderValue::from_static("Accept-Encoding"),
@@ -1076,5 +1135,71 @@ mod tests {
 
         s.server_header = Some(" nginx ".into());
         assert_eq!(s.server_header_value(), Some("nginx"));
+    }
+
+    #[tokio::test]
+    async fn large_file_streams_instead_of_buffering() {
+        use http_body_util::BodyExt;
+        let dir = std::env::temp_dir().join(format!("optical-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 2 MiB：超过缓存上限（1 MiB），必须走流式分支
+        let size = 2 * 1024 * 1024 + 123;
+        std::fs::write(dir.join("big.bin"), vec![7u8; size]).unwrap();
+
+        let mut s = site(&["a.example.com"]);
+        s.root = dir.to_string_lossy().to_string();
+        let comp = crate::config::CompressionConfig::default();
+        let r = serve_site(&s, "/big.bin", &http::Method::GET, Path::new("."), None, &comp)
+            .await
+            .unwrap();
+        assert_eq!(
+            r.headers().get(http::header::CONTENT_LENGTH).unwrap(),
+            size.to_string().as_str(),
+            "流式响应必须仍声明真实长度"
+        );
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), size);
+        assert!(body.iter().all(|b| *b == 7));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compressible_but_uncompressed_still_sets_vary() {
+        let dir = std::env::temp_dir().join(format!("optical-vary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.css"), "body{color:red}".repeat(80)).unwrap();
+        let mut s = site(&["a.example.com"]);
+        s.root = dir.to_string_lossy().to_string();
+        let comp = crate::config::CompressionConfig::default();
+        // 客户端不带 Accept-Encoding：不压，但仍要 Vary
+        let r = serve_site(&s, "/a.css", &http::Method::GET, Path::new("."), None, &comp)
+            .await
+            .unwrap();
+        assert!(r.headers().get(http::header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            r.headers().get(http::header::VARY).unwrap(),
+            "Accept-Encoding",
+            "可压缩类型即使本次没压也必须声明 Vary"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn precompressed_assets_are_not_recompressed() {
+        let dir = std::env::temp_dir().join(format!("optical-pre-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.js.gz"), vec![0x1fu8, 0x8b, 8, 0, 0, 0]).unwrap();
+        let mut s = site(&["a.example.com"]);
+        s.root = dir.to_string_lossy().to_string();
+        let comp = crate::config::CompressionConfig::default();
+        let r = serve_site(&s, "/a.js.gz", &http::Method::GET, Path::new("."), Some("gzip, br"), &comp)
+            .await
+            .unwrap();
+        assert!(
+            r.headers().get(http::header::CONTENT_ENCODING).is_none(),
+            ".gz 不该再压一层"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

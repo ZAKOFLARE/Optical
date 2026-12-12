@@ -14,6 +14,8 @@ log_level = "info"
 heap_trim_secs = 5
 # 请求体参与 WAF 检查的上限（超出则跳过 body 检查，计入 waf_skipped）
 max_inspect_bytes = 8192
+# WebSocket 隧道空闲超时（秒）：两个方向都没字节就关闭。0 = 不超时（不建议）
+ws_idle_secs = 300
 # 全局负载均衡策略：wrr(加权轮询) | rr | iphash | random
 # 路由可用 lb = "..." 覆盖，分组可用 strategy = "..." 覆盖
 lb = "wrr"
@@ -69,6 +71,8 @@ http_redirect = false
 quic = false
 # QUIC 监听地址（UDP）；留空 = 跟 listen 同端口（只是换成 UDP）
 quic_listen = ""
+# Alt-Svc: h3=":port"; ma=N 的缓存期（秒）。0 = 不主动通告 h3
+alt_svc_max_age = 86400
 # 证书不可用时怎么办：
 #   self-signed（默认）= 退回自签继续服务，原因写进日志/审计/证书卡片
 #   strict            = 干脆不开 HTTPS 监听

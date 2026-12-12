@@ -217,7 +217,31 @@ pub fn kx_groups(cfg: &TlsConfig) -> Vec<&'static dyn tokio_rustls::rustls::cryp
 
 /// 组一个只带指定密钥交换组的 provider。
 /// 其余能力（签名算法、对称套件）沿用 aws-lc-rs 的默认值——只换 KX，不动别的。
+
+/// 纯 MLKEM（没有 X25519/ECDHE 分量）在配置里是允许的，但必须吵一声：
+/// 它是实验性组合，老客户端谈不拢就直接握手失败，而且抗侧信道性质与
+/// 混合组不同。用户多半是"看到 PQ 就填"，并不知道自己关掉了兼容性。
+fn warn_if_pure_pq(cfg: &TlsConfig) {
+    let groups = kx_groups(cfg);
+    let has_pure = groups
+        .iter()
+        .any(|g| matches!(format!("{:?}", g.name()).as_str(), "MLKEM768" | "MLKEM1024"));
+    let has_classic = groups.iter().any(|g| {
+        matches!(
+            format!("{:?}", g.name()).as_str(),
+            "X25519" | "secp256r1" | "secp384r1" | "X25519MLKEM768" | "secp256r1MLKEM768" | "secp384r1MLKEM1024"
+        )
+    });
+    if has_pure && !has_classic {
+        tracing::warn!(
+            "tls.key_exchange 只配了纯后量子组（MLKEM768/1024），没有任何经典或混合组兜底：\
+             不支持这些组的客户端会直接握手失败。生产环境建议保留 x25519mlkem768 + x25519。"
+        );
+    }
+}
+
 pub fn provider_for(cfg: &TlsConfig) -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    warn_if_pure_pq(cfg);
     let mut p = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
     let groups = kx_groups(cfg);
     if !groups.is_empty() {
@@ -460,7 +484,10 @@ fn alt_svc_value(cfg: &TlsConfig) -> Option<HeaderValue> {
     if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    HeaderValue::from_str(&format!("h3=\":{port}\"; ma=86400")).ok()
+    if cfg.alt_svc_max_age == 0 {
+        return None;
+    }
+    HeaderValue::from_str(&format!("h3=\":{port}\"; ma={}", cfg.alt_svc_max_age)).ok()
 }
 
 pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcceptor>) -> Result<()> {
@@ -938,6 +965,12 @@ pub fn describe(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> serde_json:
         // 单独指定 UDP 端口时以它为准
         cfg.quic_listen = "0.0.0.0:8443".into();
         assert!(alt_svc_value(&cfg).unwrap().to_str().unwrap().contains(":8443"));
+
+        // max-age 可配；0 = 不主动通告
+        cfg.alt_svc_max_age = 3600;
+        assert!(alt_svc_value(&cfg).unwrap().to_str().unwrap().contains("ma=3600"));
+        cfg.alt_svc_max_age = 0;
+        assert!(alt_svc_value(&cfg).is_none());
     }
 
 mod tests {
