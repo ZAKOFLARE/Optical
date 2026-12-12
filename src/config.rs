@@ -240,6 +240,10 @@ pub struct TlsConfig {
     pub session_tickets: bool,
 }
 
+fn default_admin_tls() -> String {
+    "auto".into()
+}
+
 fn default_ws_idle() -> u64 {
     300
 }
@@ -269,6 +273,15 @@ pub struct AdminConfig {
     /// argon2 哈希；为空时启动会生成随机口令并打印到控制台
     #[serde(skip_serializing_if = "String::is_empty")]
     pub password_hash: String,
+    /// 管理面是否走 HTTPS：`auto`（默认）/ `on` / `off`。
+    ///
+    /// `auto` 的意思很具体：**管理面绑在非回环地址又没开 `tls.enabled` 时，
+    /// 启动就自己签一张自签证书把管理面挂到 HTTPS 上**——像宝塔那样。
+    /// 不这么做的话只有两条路：要么明文裸奔，要么强制 Secure cookie 导致
+    /// 浏览器不回传、明文 http 上永远登不进去。
+    /// 回环地址保持跟随 `tls.enabled`（本机调试别整活）。
+    #[serde(default = "default_admin_tls")]
+    pub tls: String,
     /// 是否启用 TOTP 二次验证
     pub totp_enabled: bool,
     /// TOTP 的 HMAC 摘要：sha1 / sha256 / sha512。
@@ -962,6 +975,7 @@ impl Default for AdminConfig {
             enabled: true,
             username: "admin".to_string(),
             password_hash: String::new(),
+            tls: default_admin_tls(),
             totp_enabled: false,
             totp_algorithm: TotpAlgorithm::default(),
             totp_secret: String::new(),
@@ -1385,6 +1399,13 @@ impl Config {
         if self.server.request_timeout_ms == 0 {
             errs.push("server.request_timeout_ms 必须大于 0".to_string());
         }
+        match self.admin.tls.as_str() {
+            "auto" | "on" | "off" => {}
+            other => errs.push(format!(
+                "admin.tls 只能是 auto / on / off，当前是 {other}"
+            )),
+        }
+
         for name in &self.tls.key_exchange {
             if crate::tls::lookup_kx_group(name).is_none() {
                 errs.push(format!(

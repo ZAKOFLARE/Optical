@@ -1,6 +1,6 @@
 [package]
 name = "optical"
-version = "0.3.60"
+version = "0.3.61"
 edition = "2021"
 rust-version = "1.75"
 description = "Optical - 跨平台网关：转发/路由 + WAF + TLS + 双操作面"
@@ -33,11 +33,15 @@ hyper-util = { version = "0.1", features = [
     "http1",
     "http2",
     "tokio",
+    # 管理面要自己套 TLS 层：hyper 手动 serve 时需要用 TowerToHyperService
+    "service",
 ] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
 axum = { version = "0.8", features = ["ws"] }
+# 管理面自己套 TLS 时直接调 Router::call / oneshot（axum 已经间接依赖它，这里只是显式化）
+tower = { version = "0.5", default-features = false, features = ["util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

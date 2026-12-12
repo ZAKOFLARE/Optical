@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 const INDEX_HTML: &str = include_str!("webui/index.html");
 const COOKIE_NAME: &str = "optical_sid";
 
-pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Result<()> {
+fn build_router(state: Arc<AppState>) -> Router {
     let public = Router::new()
         .route("/", get(index))
         .route("/favicon.ico", get(favicon))
@@ -84,7 +84,11 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Resul
         .route("/api/appearance/asset/{kind}", delete(api_appearance_drop))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
-    let app = public.merge(protected).fallback(not_found).with_state(state.clone());
+    public.merge(protected).fallback(not_found).with_state(state)
+}
+
+pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Result<()> {
+    let app = build_router(state.clone());
 
     // 带连接信息启动，否则 ConnectInfo 取不到对端地址，
     // 登录记录里所有直连都会变成"未知来源"。
@@ -101,6 +105,72 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Resul
     })
     .await?;
     Ok(())
+}
+
+
+/// 管理面是否该走 TLS（banner 与启动逻辑共用一份判断，避免两处各猜一套）。
+pub fn admin_wants_tls(cfg: &crate::config::Config) -> bool {
+    match cfg.admin.tls.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => !listen_is_loopback(&cfg.server.admin_listen) && !cfg.tls.enabled,
+    }
+}
+
+/// 管理面的 HTTPS 版本。
+///
+/// 没有走 `axum::serve`：它要一个 `Listener`，而 TLS 包装层不是。
+/// 这里自己 accept + rustls 握手 + hyper 的 auto 连接（h1/h2 都支持），
+/// 唯一要手工补的是 `ConnectInfo`——登录限速与审计都靠它拿真实来源 IP，
+/// 漏了就会把所有人记成"未知来源"。
+pub async fn serve_tls(
+    state: Arc<AppState>,
+    listener: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+) -> anyhow::Result<()> {
+    let app = build_router(state.clone());
+    loop {
+        if state.is_draining() {
+            return Ok(());
+        }
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "管理面 TLS accept 失败");
+                continue;
+            }
+        };
+        let acceptor = acceptor.clone();
+        let mut app = app.clone();
+        tokio::spawn(async move {
+            let tls = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                acceptor.accept(stream),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    tracing::debug!(%peer, error = %e, "管理面 TLS 握手失败");
+                    return;
+                }
+                Err(_) => return,
+            };
+            let io = hyper_util::rt::TokioIo::new(tls);
+            let svc = hyper::service::service_fn(move |mut req| {
+                // 每个连接一个 ConnectInfo；axum 的 extractor 从扩展里读它。
+                // Router 的 call 要 &mut（内部有状态），而 service_fn 是 Fn，
+                // 所以每请求 clone 一份 Router——Router 内部是 Arc，clone 很便宜。
+                use tower::ServiceExt;
+                req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+                let app = app.clone();
+                async move { app.oneshot(req).await }
+            });
+            let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection_with_upgrades(io, svc)
+                .await;
+        });
+    }
 }
 
 // ---------- 认证 ----------
@@ -136,7 +206,7 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 
 /// 监听地址是否只绑在回环上。`:8080`（空主机）/ `0.0.0.0:8080` / `[::]:8080`
 /// 都算对外暴露；只有 `127.0.0.1` / `[::1]` / `localhost` 算回环。
-fn listen_is_loopback(listen: &str) -> bool {
+pub fn listen_is_loopback(listen: &str) -> bool {
     let s = listen.trim();
     let host = if let Some(rest) = s.strip_prefix('[') {
         // [::1]:8080
@@ -219,15 +289,20 @@ async fn api_login(
             // （否则会话 cookie 走明文可被嗅探），并打 warn 提示这种组合本身就不该出现。
             // 回环 + 明文是本地调试的常规姿势，这种组合不加 Secure——浏览器不会在
             // http://127.0.0.1 上回传 Secure cookie，硬加会把本机登录直接弄坏。
-            let admin_public = !listen_is_loopback(&cfg.server.admin_listen);
-            let secure = cfg.tls.enabled || admin_public;
-            if admin_public && !cfg.tls.enabled {
-                tracing::warn!(
-                    listen = %cfg.server.admin_listen,
-                    "管理面绑在非回环地址且未启用 TLS：会话 cookie 走明文可被嗅探。\
-                     已强制加 Secure（浏览器不会在明文 http 上回传它，登录会失败）——\
-                     请改用 TLS，或把管理面收回 127.0.0.1"
-                );
+            // 关键：跟"管理面实际跑的是什么协议"走，别拿监听地址猜。
+            // 曾经的做法是"非回环就强加 Secure"，结果明文 http 上浏览器根本不回传
+            // 这个 cookie，登录直接死循环。现在 auto 模式会自动签自签证书上 HTTPS，
+            // 只有在显式 admin.tls = "off" 且非回环这种"用户坚持裸奔"的情况下才不加。
+            let secure = st.admin_https();
+            if !secure {
+                let admin_public = !listen_is_loopback(&cfg.server.admin_listen);
+                if admin_public {
+                    tracing::warn!(
+                        listen = %cfg.server.admin_listen,
+                        "管理面在明文 HTTP 上且绑在非回环地址：会话 cookie 可被嗅探。\
+                         设 admin.tls = \"on\"（或 auto）即自动签自签证书上 HTTPS"
+                    );
+                }
             }
             let cookie = format!(
                 "{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}{}",

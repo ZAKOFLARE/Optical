@@ -540,6 +540,7 @@ mod tests {
             max_failed_attempts: 3,
             failed_window_secs: 60,
             single_session: false,
+            tls: "auto".into(),
         }
     }
 

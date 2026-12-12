@@ -96,6 +96,12 @@ totp_secret = ""             # Base32；WebUI「安全」页可一键生成
 session_ttl_secs = 3600
 max_failed_attempts = 5
 failed_window_secs = 300
+# 管理面是否走 HTTPS：auto（默认）/ on / off
+#   auto：管理面绑在非回环地址又没开 tls.enabled 时，启动自动签自签证书上 HTTPS
+#         （浏览器提示不受信任，点「继续访问」即可）——避免"明文裸奔"和
+#         "强制 Secure cookie 导致登不进去"这两个死局。
+#   回环地址（127.0.0.1）保持跟随 tls.enabled，本机调试不用管证书。
+tls = "auto"
 
 # ---------- 响应缓存 ----------
 [cache]

@@ -50,6 +50,7 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 34 | SSL / 密钥交换 | 自签证书带真实 SAN（`tls.san` + 域名），可一键重签；外部 cert/key 不会被覆盖；`tls.http_redirect` 全局 301；证书页展示来源/SAN/到期时间/生效的密钥交换组；**后量子混合密钥交换**（`tls.key_exchange`）：默认 `X25519MLKEM768 → X25519 → secp256r1 → secp384r1`，可切 `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / 纯 `MLKEM768/1024`，TCP 与 QUIC 同序 | ✅ |
 | 35 | 内存回收 | 统计桶回收复用 + 裁剪迟滞；静态文件缓存 LRU + 字节预算（64 MiB / 4096 条，单文件 ≤1 MiB）；按 `server.heap_trim_secs`（默认 5 秒）高频轻扫归还空闲页 | ✅ |
 | 36 | Cloudflare Turnstile（旋转门） | 按 host 分组（site_key/secret_key），未过验证弹挑战页、过测发 HttpOnly 会话 cookie（TTL 可配）；bypass 规则放行探针/API；挑战页与验证响应 no-store + Vary 防缓存串味 | ✅ |
+| 37 | 管理面 TLS | `admin.tls = auto/on/off`：非回环 + 未开 `tls.enabled` 时自动签自签证书把管理面挂到 HTTPS（宝塔式兜底），会话 cookie 的 Secure 跟实际协议走，不再出现"强制 Secure 导致明文 http 永远登不进去" | ✅ |
 
 > **关于 QUIC**：HTTP/3 已落地（`tls.quic = true`）：quinn 传输 + h3 帧层 + TLS1.3，
 > 和 TCP 上的 HTTPS 走同一个 `proxy::handle`，WAF/规则/缓存/站点一条不少；

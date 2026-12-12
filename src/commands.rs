@@ -292,16 +292,59 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
         );
     }
 
+    // ---- 管理面协议决策 ----
+    // auto：非回环 + 没开 tls.enabled → 自己签一张自签证书挂 HTTPS。
+    // 这是"宝塔式"兜底：既不用明文裸奔，也不会因为 Secure cookie 把登录焊死。
+    let admin_public = !crate::admin::listen_is_loopback(&cfg.server.admin_listen);
+    // banner 与这里必须用同一份判断，否则打印的地址和实际协议会对不上
+    let want_admin_tls = crate::admin::admin_wants_tls(&cfg);
+    let admin_tls_acceptor = if want_admin_tls {
+        match crate::tls::build_acceptor(&cfg.tls, &state.paths.tls_dir, state.base_dir()) {
+            Ok(m) => {
+                if m.self_signed {
+                    tracing::warn!(
+                        listen = %cfg.server.admin_listen,
+                        cert = %m.cert_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+                        "管理面未启用 tls.enabled，已自动签发自签证书改用 HTTPS（浏览器会提示不受信任，                         点「继续访问」即可；想彻底消警告就把 admin.tls 指向受信证书或开启 tls.enabled）"
+                    );
+                }
+                Some(m.acceptor)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "管理面 TLS 初始化失败，退回明文 HTTP");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    state.set_admin_https(admin_tls_acceptor.is_some());
+
+    if cfg.admin.enabled && admin_public && admin_tls_acceptor.is_none() {
+        tracing::warn!(
+            listen = %cfg.server.admin_listen,
+            "管理面在明文 HTTP 上对外监听（admin.tls = off）：会话 cookie 不加密、可被嗅探"
+        );
+    }
+
     // 主网关与管理面是"命根子"：它们退出直接结束进程，所以这里登记为 true 之后
     // 不会有机会置 false——/api/health 里它们恒为 true，除非进程已经不在了。
     state.set_listener("gw", true);
     state.set_listener("admin", true);
 
+    let admin_state = state.clone();
+    let admin_fut = async move {
+        match admin_tls_acceptor {
+            Some(acc) => crate::admin::serve_tls(admin_state, admin_listener, acc).await,
+            None => crate::admin::serve(admin_state, admin_listener).await,
+        }
+    };
+
     tokio::select! {
         // 主网关 / 管理面监听意外退出仍是**致命**的：它们挂了服务就等于没了，
         // 硬撑着跑只会让探针误判健康（故障策略见 /api/health）。
         r = crate::proxy::serve(state.clone(), gw_listener) => r?,
-        r = crate::admin::serve(state.clone(), admin_listener) => r?,
+        r = admin_fut => r?,
         _ = shutdown_signal() => {
             // 退出链三步，顺序不能换：
             // 1) 置排空标记 → 各监听 accept 循环停止接入（新连接不再进来）
@@ -421,7 +464,19 @@ fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&cr
     if !cfg.server.listen_v6.trim().is_empty() {
         println!("  gateway6  http://{}", cfg.server.listen_v6);
     }
-    println!("  webui     http://{}", cfg.server.admin_listen);
+    // 管理面协议如实打印：用自签证书时明确提示浏览器会拦，
+    // 否则用户看到 https 却打不开，第一反应是"网关坏了"
+    let admin_https = crate::admin::admin_wants_tls(cfg);
+    if admin_https {
+        let self_signed = cfg.tls.cert.trim().is_empty() || !cfg.tls.enabled;
+        println!(
+            "  webui     https://{}{}",
+            cfg.server.admin_listen,
+            if self_signed { "  [自签证书，浏览器需点「继续访问」]" } else { "" }
+        );
+    } else {
+        println!("  webui     http://{}", cfg.server.admin_listen);
+    }
     // 绑了所有网卡就提醒一句：控制台对外可达，别让人裸奔在公网上
     let wildcard = cfg.server.admin_listen.starts_with("0.0.0.0")
         || cfg.server.admin_listen.starts_with("[::]")

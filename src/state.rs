@@ -160,6 +160,9 @@ pub struct AppState {
     stats_enabled: std::sync::atomic::AtomicBool,
     /// 关闭排空标记：置位后各监听 accept 循环停止接入，在途连接继续跑完
     draining: std::sync::atomic::AtomicBool,
+    /// 管理面实际是否跑在 HTTPS 上。cookie 的 Secure 标志必须跟着"实际协议"走，
+    /// 而不是跟着"地址是不是回环"猜——猜错的代价是用户永远登不进去。
+    admin_https: std::sync::atomic::AtomicBool,
     /// 各监听器存活状态：spawn 时登记 true，serve 返回/出错时置 false。
     /// /api/health 靠它回答"我还完整吗"——只回一个 ok:true 等于把探针养瞎。
     listeners: std::sync::Mutex<std::collections::HashMap<&'static str, bool>>,
@@ -259,6 +262,7 @@ impl AppState {
             stats_rev: AtomicU64::new(0),
             stats_enabled: std::sync::atomic::AtomicBool::new(stats_on),
             draining: std::sync::atomic::AtomicBool::new(false),
+            admin_https: std::sync::atomic::AtomicBool::new(false),
             listeners: std::sync::Mutex::new(std::collections::HashMap::new()),
             sys_prev: Mutex::new(None),
             apps: Arc::new(crate::apps::AppManager::default()),
@@ -849,6 +853,15 @@ impl AppState {
     /// 在途请求返回 200 而不是 connection reset，全靠这一步。
     /// 登记/更新监听器状态。名字是固定短标识（gw / admin / https / quic …），
     /// 故意用 &'static str：这套名字会出现在 /api/health 的 JSON 里，是给运维看的契约。
+    pub fn set_admin_https(&self, https: bool) {
+        self.admin_https
+            .store(https, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn admin_https(&self) -> bool {
+        self.admin_https.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn set_listener(&self, name: &'static str, alive: bool) {
         let mut g = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
         g.insert(name, alive);
