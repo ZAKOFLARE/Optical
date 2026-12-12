@@ -463,19 +463,28 @@ impl AppManager {
         }
 
         // 阶段二：不持锁并发等待，总耗时取决于最慢的那个而不是总和。
+        // 超时的那个再补一刀 SIGKILL，然后**再等一次**——不 wait 的话，
+        // 进程成了僵尸还占着端口，下一次启动照样 bind 失败。
         let results = futures_util::future::join_all(pending.into_iter().map(|(name, mut child)| async move {
             let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
                 .await
                 .is_ok();
-            (name, reaped)
+            if reaped {
+                return (name, true);
+            }
+            let _ = child.start_kill();
+            let killed = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+                .await
+                .is_ok();
+            (name, killed)
         }))
         .await;
         for (name, reaped) in results {
             if reaped {
                 tracing::info!(app = %name, "网关退出，已停止托管应用");
             } else {
-                // 超时后再补一刀 SIGKILL，尽量别把占端口的进程留给下一次启动
-                tracing::warn!(app = %name, "托管应用 5 秒内未退出，已放弃等待");
+                // 连 SIGKILL 都收不掉（D 状态/被杀不掉的内核阻塞），只能记下来
+                tracing::error!(app = %name, "托管应用强杀后仍未退出，可能残留占端口");
             }
         }
         n
