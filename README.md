@@ -171,6 +171,9 @@ optical config show | path | init [--force] | validate | set <key> <value>
 optical route list | add [--backend NAME | --backend-group GROUP] | remove
 optical passwd <明文口令> [--write]      # 生成 argon2 哈希；--write 直接写进配置
 optical status [--json] [--admin ADDR]
+optical stop [--timeout 30] [--force]     # 优雅关闭：停接入 → 排空在途 → 收托管应用
+optical start [--wait 15] [--if-not-running] [RUN_ARGS…]   # 后台起，等健康检查通过
+optical restart | reboot [--timeout 30]   # = stop + start
 optical upstream-echo --listen 127.0.0.1:8081
 optical install [--dir DIR] [--force] [--no-path]   # 把 optical 装进 PATH，任何目录都能敲
 optical totp status | off                           # 离线看/关 2FA（忘密钥时的应急出口）
@@ -178,6 +181,15 @@ optical totp status | off                           # 离线看/关 2FA（忘密
 
 `status` 通过进程启动时写下的本地令牌（配置同目录、0600、退出即删）访问管理面，
 不靠"回环免登录"这种口子。
+
+`stop` / `restart` 的停止动作走**文件式请求**（`<data_dir>/optical.stop`），不是信号：
+Windows 上根本没有 SIGTERM，`TerminateProcess` 是硬杀——硬杀就等于丢在途请求、
+留孤儿进程。网关每 250ms 轮询这个文件，命中后走和 SIGINT/SIGTERM 完全相同的排空链
+（停止接入 → 等在途连接 → 收托管应用）。`--force` 只在超时后补 SIGKILL / `taskkill /F`。
+
+`start` 是后台拉起（Unix `setsid`、Windows `DETACHED_PROCESS`），日志写到
+`<配置名>.out.log`；`--wait N` 会等到 `/api/health` 通过才算成功——spawn 成功不等于
+起了（端口被占、证书炸了都在 banner 之后才暴露）。进程号落在 `<data_dir>/optical.pid`。
 
 `config set` 支持 `listen / admin-listen / default-upstream / timeout-ms / log-level / waf-mode`。
 

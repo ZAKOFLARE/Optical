@@ -89,6 +89,14 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
         crate::backends::spawn_health_checks(state.backends.clone(), move || st.try_config());
     }
 
+    // pid 文件：CLI 的 stop/start/restart 靠它认人。放在 data_dir 而不是配置目录，
+    // 是因为 data_dir 本来就是"运行时产物"的家，且已被 .gitignore 覆盖。
+    let pid_path = state.paths.data_dir.join("optical.pid");
+    if let Some(dir) = pid_path.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    let _ = std::fs::write(&pid_path, std::process::id().to_string());
+
     // CLI 本地会话：启动签发 → 落盘 0600 → 退出删除
     let token_path = abs_path.with_extension("token");
     let cli_token = format!("cli-{}", crate::auth::random_password(32));
@@ -346,6 +354,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
         r = crate::proxy::serve(state.clone(), gw_listener) => r?,
         r = admin_fut => r?,
         _ = shutdown_signal() => {
+            tracing::info!("收到退出信号（SIGINT/SIGTERM）");
             // 退出链三步，顺序不能换：
             // 1) 置排空标记 → 各监听 accept 循环停止接入（新连接不再进来）
             // 2) 等在途连接跑完（最多 10s）→ 慢请求拿到 200 而不是 connection reset
@@ -370,8 +379,33 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
                 tracing::info!(apps, "托管应用已随网关停止");
             }
         }
+        // 文件式停止请求：`optical stop` 落一个文件，这里轮询到就走同一条排空链。
+        // 为什么不用信号：Windows 上 SIGTERM 根本不存在，terminate 是硬杀，
+        // 硬杀就等于丢在途请求 + 留孤儿进程——正是 P0-5/P1-1 要修的东西。
+        _ = wait_stop_request(&state.paths.data_dir) => {
+            tracing::info!("收到停止请求（optical stop），开始优雅关闭");
+            state.begin_drain();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let n = state.active_conns();
+                if n == 0 {
+                    tracing::info!("在途连接已排空");
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(conns = n, "排空超时（10s），仍有连接未收尾");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let apps = state.apps.shutdown_all().await;
+            if apps > 0 {
+                tracing::info!(apps, "托管应用已随网关停止");
+            }
+        }
     }
     let _ = std::fs::remove_file(&token_path);
+    let _ = std::fs::remove_file(&pid_path);
     Ok(())
 }
 
@@ -548,6 +582,19 @@ fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&cr
         println!("  管理面认证：已关闭（admin.enabled = false）");
     }
     println!();
+}
+
+/// 轮询 `<data_dir>/optical.stop`。发现就删掉它并返回，触发优雅关闭。
+/// 250ms 一次纯属"人感觉不到延迟"和"别空转 CPU"的折中。
+async fn wait_stop_request(data_dir: &std::path::Path) {
+    let path = data_dir.join("optical.stop");
+    loop {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 async fn shutdown_signal() {
@@ -1011,6 +1058,233 @@ pub async fn route_cmd(config_opt: Option<PathBuf>, cmd: RouteCmd) -> Result<()>
 
 // ---------- status ----------
 
+// ---------------- 进程管控：stop / start / restart ----------------
+
+/// data_dir 下的运行期文件。和网关侧写的是同一套路径，改一处即可。
+fn runtime_paths(config_path: &Path) -> (PathBuf, PathBuf) {
+    let cfg = Config::load(config_path).unwrap_or_default();
+    let paths = cfg.resolve_paths(config_path);
+    (paths.data_dir.join("optical.pid"), paths.data_dir.join("optical.stop"))
+}
+
+fn read_pid(pid_path: &Path) -> Option<u32> {
+    std::fs::read_to_string(pid_path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+/// 进程是否还活着。
+/// 不引 libc / sysinfo：一条外部命令足够，而且"平台差异"这里本来就只有一行。
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output();
+        match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
+            Err(_) => false,
+        }
+    }
+}
+
+/// 强杀：只在 `--force` 或优雅停止超时后使用
+fn kill_hard(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdout(std::process::Stdio::null())
+            .status();
+    }
+}
+
+pub async fn stop_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs) -> Result<()> {
+    let path = crate::config::resolve_path(config_opt);
+    let (pid_path, stop_path) = runtime_paths(&path);
+
+    let Some(pid) = read_pid(&pid_path) else {
+        // 清了残留的停止文件，避免下次启动被"上一次的停止请求"当头一棒
+        let _ = std::fs::remove_file(&stop_path);
+        println!("没有发现运行中的实例（{} 不存在）", pid_path.display());
+        return Ok(());
+    };
+
+    if !pid_alive(pid) {
+        println!("pid {pid} 已不在运行，清理残留文件");
+        let _ = std::fs::remove_file(&pid_path);
+        let _ = std::fs::remove_file(&stop_path);
+        return Ok(());
+    }
+
+    println!("正在停止 optical（pid {pid}，优雅关闭，最多等 {}s）…", args.timeout);
+    // 先落停止请求文件；网关的 250ms 轮询会捡到它并走排空链
+    std::fs::write(&stop_path, b"stop").with_context(|| {
+        format!("写不了停止请求文件 {}（权限或目录不存在）", stop_path.display())
+    })?;
+
+    let started = std::time::Instant::now();
+    loop {
+        if !pid_alive(pid) {
+            let _ = std::fs::remove_file(&pid_path);
+            let _ = std::fs::remove_file(&stop_path);
+            println!("已停止（耗时 {:.1}s）", started.elapsed().as_secs_f64());
+            return Ok(());
+        }
+        if started.elapsed().as_secs() >= args.timeout {
+            if args.force {
+                println!("{}s 内未退出，强制结束 pid {pid}", args.timeout);
+                kill_hard(pid);
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let _ = std::fs::remove_file(&pid_path);
+                let _ = std::fs::remove_file(&stop_path);
+                if pid_alive(pid) {
+                    bail!("强杀后进程仍未退出，请手动检查 pid {pid}");
+                }
+                println!("已强制停止");
+                return Ok(());
+            }
+            bail!(
+                "{}s 内未退出（在途请求可能还在排空）。确认要硬杀就加 --force",
+                args.timeout
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs) -> Result<()> {
+    let path = crate::config::resolve_path(config_opt);
+    let (pid_path, _) = runtime_paths(&path);
+
+    if let Some(pid) = read_pid(&pid_path) {
+        if pid_alive(pid) {
+            if args.if_not_running {
+                println!("已在运行（pid {pid}），按 --if-not-running 直接返回");
+                return Ok(());
+            }
+            bail!("已在运行（pid {pid}）。要重启用 `optical restart`");
+        }
+        let _ = std::fs::remove_file(&pid_path);
+    }
+
+    let exe = std::env::current_exe().context("取不到当前可执行文件路径")?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("run").arg("--config").arg(&path);
+    cmd.args(&args.run_args);
+    // 脱离当前终端：输出进日志文件，stdin 断开，父子进程不共享信号
+    let log_path = absolutize(&path.with_extension("out.log"));
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(std::process::Stdio::from(f));
+            cmd.stderr(std::process::Stdio::from(f2));
+        }
+    }
+    cmd.stdin(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        // setsid：新会话，Ctrl+C 不会连带打死它（等价 nohup 的核心效果）
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let child = cmd.spawn().with_context(|| format!("启动失败：{}", exe.display()))?;
+    println!("已启动（pid {}），日志 {}", child.id(), log_path.display());
+
+    // 等健康检查：光 spawn 成功不算数，端口可能被别人占着、证书可能炸了
+    if args.wait > 0 {
+        let admin = Config::load(&path)
+            .map(|c| c.server.admin_listen)
+            .unwrap_or_else(|_| crate::config::DEFAULT_ADMIN_LISTEN.to_string());
+        let started = std::time::Instant::now();
+        loop {
+            if health_ok(&path, &admin).await {
+                println!("健康检查通过（{:.1}s）", started.elapsed().as_secs_f64());
+                return Ok(());
+            }
+            if started.elapsed().as_secs() >= args.wait {
+                bail!(
+                    "启动后 {}s 内健康检查未通过，请看 {}",
+                    args.wait,
+                    log_path.display()
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
+    Ok(())
+}
+
+pub async fn restart_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs) -> Result<()> {
+    let path = crate::config::resolve_path(config_opt);
+    stop_cmd(Some(path.clone()), args).await?;
+    // 端口刚释放，给内核一点时间收回 TIME_WAIT/SO_REUSEADDR 之外的残留
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    start_cmd(
+        Some(path),
+        crate::cli::StartArgs {
+            run_args: Vec::new(),
+            wait: 15,
+            if_not_running: false,
+        },
+    )
+    .await
+}
+
+/// 探针：管理面可能已经是 HTTPS（admin.tls=auto），两种都试，自签直接放行。
+async fn health_ok(path: &Path, admin: &str) -> bool {
+    for scheme in ["http", "https"] {
+        let url = format!("{scheme}://{}/api/health", connect_addr(admin));
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args(["-sf", "-m", "3"]);
+        if scheme == "https" {
+            cmd.arg("-k");
+        }
+        cmd.arg(&url);
+        if let Ok(st) = cmd.status().await {
+            if st.success() {
+                return true;
+            }
+        }
+        // 没有 curl 的平台：退回内置 HTTP 客户端（只管 http，https 自签拿不到）
+        if scheme == "http" && http_get(path, admin, "/api/health").await.is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result<()> {
     let path = crate::config::resolve_path(config_opt);
     let admin = match args.admin {
@@ -1020,9 +1294,13 @@ pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result
             .unwrap_or_else(|_| crate::config::DEFAULT_ADMIN_LISTEN.to_string()),
     };
 
-    let body = match http_get(&path, &admin, "/api/status").await {
-        Ok(b) => b,
-        Err(e) => bail!("连不上管理面 http://{}（实例可能没启动）: {e}", connect_addr(&admin)),
+    let (body, scheme) = match api_fetch(&path, &admin, "/api/status").await {
+        Ok(v) => v,
+        Err(e) => bail!(
+            "连不上管理面 {}://{}（实例可能没启动）: {e}",
+            "http/https",
+            connect_addr(&admin)
+        ),
     };
 
     if args.json {
@@ -1034,7 +1312,7 @@ pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result
     let g = |k: &str| v.get(k).cloned().unwrap_or(serde_json::Value::Null);
     let num = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
 
-    println!("optical {} @ http://{admin}", g("version"));
+    println!("optical {} @ {scheme}://{admin}", g("version"));
     println!("  状态      {}", if g("ok").as_bool().unwrap_or(false) { "运行中" } else { "异常" });
     println!("  网关      http://{}", g("listen").as_str().unwrap_or("-"));
     if let Some(tls) = v.get("tls") {
@@ -1158,6 +1436,38 @@ async fn http_get(config_path: &Path, addr: &str, path: &str) -> Result<String> 
     Ok(String::from_utf8_lossy(&body).to_string())
 }
 
+/// 带 scheme 兜底的取数：管理面可能是明文，也可能因为 `admin.tls = auto` 变成
+/// HTTPS 自签。CLI 不该逼用户记住这件事——两种都试，谁通用谁。
+///
+/// 为什么走 curl 而不是内置客户端：内置的 `HttpConnector` 只做明文，
+/// 为自签再搭一套 rustls 客户端不划算（而且 `-k` 的语义要自己实现）。
+async fn api_fetch(config_path: &Path, addr: &str, path: &str) -> Result<(String, &'static str)> {
+    let host = connect_addr(addr);
+    let token = load_token(config_path);
+    for (scheme, insecure) in [("http", false), ("https", true)] {
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args(["-sf", "-m", "3"]);
+        if insecure {
+            cmd.arg("-k");
+        }
+        cmd.args(["-H", "accept: application/json"]);
+        if let Some(t) = &token {
+            cmd.args(["-H", &format!("cookie: optical_sid={t}")]);
+        }
+        cmd.arg(format!("{scheme}://{host}{path}"));
+        cmd.stdout(std::process::Stdio::piped());
+        match cmd.output().await {
+            Ok(o) if o.status.success() => {
+                return Ok((String::from_utf8_lossy(&o.stdout).to_string(), scheme));
+            }
+            _ => continue,
+        }
+    }
+    // 没有 curl 的环境退回内置客户端（只支持明文）
+    let body = http_get(config_path, addr, path).await?;
+    Ok((body, "http"))
+}
+
 async fn http_request(req: Request<Full<Bytes>>) -> Result<Bytes> {
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(Duration::from_millis(600)));
@@ -1186,5 +1496,44 @@ _  / / /__  __ \  __/_  /_  ___/  __ `/_  /
     } else {
         println!("{}", BANNER);
         println!("optical {} · ZAKOFLARE", env!("CARGO_PKG_VERSION"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_paths_follow_config_location() {
+        let dir = std::env::temp_dir().join(format!("optical-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("optical.toml");
+        std::fs::write(&cfg_path, "[server]\nlisten = \"127.0.0.1:1\"\n").unwrap();
+
+        let (pid, stop) = runtime_paths(&cfg_path);
+        // pid 与停止请求必须在同一个 data_dir 里，否则 stop 找不到实例
+        assert_eq!(pid.parent(), stop.parent());
+        assert_eq!(pid.file_name().unwrap(), "optical.pid");
+        assert_eq!(stop.file_name().unwrap(), "optical.stop");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pid_ignores_garbage() {
+        let dir = std::env::temp_dir().join(format!("optical-pid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("optical.pid");
+
+        std::fs::write(&p, " 12345\n").unwrap();
+        assert_eq!(read_pid(&p), Some(12345), "行尾空白要能容忍");
+
+        std::fs::write(&p, "not-a-pid").unwrap();
+        assert_eq!(read_pid(&p), None, "垃圾内容不能被当成 pid");
+
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(read_pid(&p), None, "文件不存在就返回 None");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

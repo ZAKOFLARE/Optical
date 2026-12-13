@@ -1,6 +1,6 @@
 [package]
 name = "optical"
-version = "0.3.62"
+version = "0.3.64"
 edition = "2021"
 rust-version = "1.75"
 description = "Optical - 跨平台网关：转发/路由 + WAF + TLS + 双操作面"
@@ -10,6 +10,10 @@ publish = false
 [[bin]]
 name = "optical"
 path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+# 只为一件事：start 子进程时 setsid 脱离终端（Linux/macOS 都没有可靠的等价 syscall 包装）
+libc = "0.2"
 
 [dependencies]
 tokio = { version = "1", features = [

@@ -8,7 +8,7 @@ use std::path::PathBuf;
     name = "optical",
     version,
     about = "Optical —— 跨平台网关（转发 / 路由 / WAF / TLS，CLI + WebUI）",
-    after_help = "示例:\n  optical run --listen 0.0.0.0:8080 --upstream http://127.0.0.1:8081\n  optical route add --name api --prefix /api --upstream http://127.0.0.1:8082\n  optical status"
+    after_help = "示例:\n  optical run --listen 0.0.0.0:8080 --upstream http://127.0.0.1:8081\n  optical route add --name api --prefix /api --upstream http://127.0.0.1:8082\n  optical status\n  optical stop                 # 优雅关闭（排空在途请求 + 收掉托管应用）\n  optical restart --timeout 60 # 重启，最多等 60 秒退出\n  optical start --wait 20      # 后台启动并等健康检查"
 )]
 pub struct Cli {
     /// 配置文件路径（默认 ./optical.toml，也可用环境变量 OPTICAL_CONFIG）
@@ -35,6 +35,13 @@ pub enum Command {
     },
     /// 查询运行中实例的状态
     Status(StatusArgs),
+    /// 停止正在运行的实例（优雅关闭：先停止接入，再等在途请求跑完，最后收掉托管应用）
+    Stop(StopArgs),
+    /// 后台启动实例（不占用当前终端）
+    Start(StartArgs),
+    /// 重启实例 = stop + start（别名 reboot）
+    #[command(alias = "reboot")]
+    Restart(StopArgs),
     /// 启动一个演示用回显上游（验证转发是否通）
     UpstreamEcho(EchoArgs),
     /// 生成/写入管理面口令（argon2 哈希）
@@ -158,6 +165,32 @@ pub struct RouteAddArgs {
     /// 转发时剥离 path_prefix
     #[arg(long)]
     pub strip_prefix: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct StopArgs {
+    /// 等多久还没退出就放弃（秒）
+    #[arg(long, default_value_t = 30, value_name = "SECS")]
+    pub timeout: u64,
+
+    /// 超时后强杀（SIGKILL / taskkill /F），不给排空时间
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct StartArgs {
+    /// 启动参数：等价于 `optical run` 的那些覆盖项，原样透传给子进程
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub run_args: Vec<String>,
+
+    /// 启动后等健康检查通过的最长时间（秒）
+    #[arg(long, default_value_t = 15, value_name = "SECS")]
+    pub wait: u64,
+
+    /// 已在运行时不报错，直接返回
+    #[arg(long)]
+    pub if_not_running: bool,
 }
 
 #[derive(Args, Debug, Default)]
