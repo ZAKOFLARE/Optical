@@ -21,6 +21,8 @@ mod config;
 mod echo;
 mod errors;
 mod history;
+mod i18n;
+mod i18n_help;
 mod ipfilter;
 mod limits;
 mod proxy;
@@ -37,18 +39,50 @@ mod sys;
 mod tls;
 mod waf;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use cli::{Cli, Command};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Cli::parse();
+    // 语言要在解析之前定下来：clap 的 help/about 是构建 Command 时写死的
+    let argv: Vec<String> = std::env::args().collect();
+    i18n::set(i18n::pre_scan_lang(&argv));
 
-    match args.command.unwrap_or(Command::Run(Default::default())) {
+    // 英文环境下把 clap 的 help 也换掉：只翻运行期消息、help 还是中文的话，
+    // 外国同事连 `--help` 都读不懂，等于没做国际化。
+    let args = if i18n::is_en() {
+        let mut cmd = Cli::command();
+        i18n_help::apply_en(&mut cmd);
+        match Cli::from_arg_matches(&cmd.get_matches()) {
+            Ok(a) => a,
+            Err(e) => e.exit(),
+        }
+    } else {
+        Cli::parse()
+    };
+
+    // 无子命令时的默认行为不是"无脑启动"：一台机器上正常情况下只有一个实例，
+    // 已经有进程在跑还去 bind 端口，用户只会看到 "Address in use" 这种
+    // 既不是错误也没有信息量的失败。这里先看有没有活着的实例：
+    // 有 → 当 `optical logs` 用（顺带给出状态），没有才启动。
+    let cmd = match args.command {
+        Some(c) => c,
+        None => {
+            if commands::detect_running(&args.config).is_some() {
+                Command::Logs(crate::cli::LogsArgs { lines: 40, follow: false, json: false })
+            } else {
+                Command::Run(Default::default())
+            }
+        }
+    };
+
+    match cmd {
         Command::Run(run) => commands::run_gateway(args.config, run).await,
         Command::Config { cmd } => commands::config_cmd(args.config, cmd).await,
         Command::Route { cmd } => commands::route_cmd(args.config, cmd).await,
         Command::Status(st) => commands::status_cmd(args.config, st).await,
+        Command::Logs(l) => commands::logs_cmd(args.config, l).await,
+        Command::Setup(s) => commands::setup_cmd(args.config, s).await,
         Command::Stop(s) => commands::stop_cmd(args.config, s).await,
         Command::Start(s) => commands::start_cmd(args.config, s).await,
         Command::Restart(s) => commands::restart_cmd(args.config, s).await,

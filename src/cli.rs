@@ -15,6 +15,10 @@ pub struct Cli {
     #[arg(short = 'c', long, global = true, env = "OPTICAL_CONFIG", value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// 输出语言：zh | en（默认跟随系统；也可用环境变量 OPTICAL_LANG）
+    #[arg(long, global = true, value_name = "zh|en")]
+    pub lang: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -42,6 +46,10 @@ pub enum Command {
     /// 重启实例 = stop + start（别名 reboot）
     #[command(alias = "reboot")]
     Restart(StopArgs),
+    /// 查看实例日志（无子命令且实例在跑时，默认就是这个）
+    Logs(LogsArgs),
+    /// 首次配置向导：WebUI 是否绑域名、证书从哪来（申请/自签/下载/引用路径）
+    Setup(SetupArgs),
     /// 启动一个演示用回显上游（验证转发是否通）
     UpstreamEcho(EchoArgs),
     /// 生成/写入管理面口令（argon2 哈希）
@@ -83,6 +91,11 @@ pub struct RunArgs {
     /// 网关监听地址，覆盖 server.listen
     #[arg(short = 'l', long, value_name = "IP:PORT")]
     pub listen: Option<String>,
+
+    /// 管理面 HTTPS 策略：auto | on | off（覆盖 admin.tls）。
+    /// 证书出问题时用 `--admin-tls off` 先登进去再说，不用改文件
+    #[arg(long, value_name = "auto|on|off")]
+    pub admin_tls: Option<String>,
 
     /// WebUI / REST 监听地址，覆盖 server.admin_listen
     #[arg(long, value_name = "IP:PORT")]
@@ -165,6 +178,73 @@ pub struct RouteAddArgs {
     /// 转发时剥离 path_prefix
     #[arg(long)]
     pub strip_prefix: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct LogsArgs {
+    /// 显示最后多少行
+    #[arg(short = 'n', long, default_value_t = 40, value_name = "N")]
+    pub lines: usize,
+
+    /// 持续跟随（等价 tail -f，Ctrl+C 退出）
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+
+    /// 只输出行数统计等机器可读信息
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// 证书来源
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertSource {
+    /// 用 ACME（certbot）向 Let's Encrypt 申请；需要域名 + 公网 80 可达
+    Acme,
+    /// 自签：域名证书给域名签，IP 证书把 IP 写进 SAN
+    SelfSigned,
+    /// 从外部 URL 下载 cert/key
+    Url,
+    /// 引用本机已有文件路径
+    Path,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct SetupArgs {
+    /// WebUI 绑定的域名或 IP（留空则只监听地址，不改证书）
+    #[arg(long, value_name = "HOST")]
+    pub domain: Option<String>,
+
+    /// 证书来源：acme | self-signed | url | path（不给则交互询问）
+    #[arg(long, value_name = "KIND")]
+    pub cert_source: Option<String>,
+
+    /// cert-source=url 时的证书链地址
+    #[arg(long, value_name = "URL")]
+    pub cert_url: Option<String>,
+
+    /// cert-source=url 时的私钥地址
+    #[arg(long, value_name = "URL")]
+    pub key_url: Option<String>,
+
+    /// cert-source=path 时的证书路径
+    #[arg(long, value_name = "PATH")]
+    pub cert: Option<String>,
+
+    /// cert-source=path 时的私钥路径
+    #[arg(long, value_name = "PATH")]
+    pub key: Option<String>,
+
+    /// ACME 申请用的邮箱（到期提醒）
+    #[arg(long, value_name = "MAIL")]
+    pub email: Option<String>,
+
+    /// 关掉 WebUI 的 HTTPS（admin.tls = off），排查"证书相关问题"时用
+    #[arg(long)]
+    pub no_webui_ssl: bool,
+
+    /// 全部采用默认值，不交互（脚本/CI 用）
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug, Default)]

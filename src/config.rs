@@ -1947,6 +1947,9 @@ pub fn resolve_path(explicit: Option<PathBuf>) -> PathBuf {
 pub struct Overrides {
     pub listen: Option<String>,
     pub admin_listen: Option<String>,
+    /// 管理面 HTTPS 策略覆盖（auto/on/off）。命令行给的值只影响本次运行，
+    /// 不写回文件——排查证书问题不该顺手改掉线上配置。
+    pub admin_tls: Option<String>,
     pub upstream: Option<String>,
     pub timeout_ms: Option<u64>,
     pub log_level: Option<String>,
@@ -1959,6 +1962,9 @@ impl Overrides {
         }
         if let Some(v) = &self.admin_listen {
             cfg.server.admin_listen = v.clone();
+        }
+        if let Some(v) = &self.admin_tls {
+            cfg.admin.tls = v.clone();
         }
         if let Some(v) = &self.upstream {
             cfg.server.default_upstream = v.clone();

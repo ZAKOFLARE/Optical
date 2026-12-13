@@ -171,6 +171,9 @@ optical config show | path | init [--force] | validate | set <key> <value>
 optical route list | add [--backend NAME | --backend-group GROUP] | remove
 optical passwd <明文口令> [--write]      # 生成 argon2 哈希；--write 直接写进配置
 optical status [--json] [--admin ADDR]
+optical                                  # 没有实例就启动；已有实例时 = optical logs
+optical logs [-n 40] [-f] [--json]        # 看日志（自动识别 out.log / *.log / data_dir）
+optical setup [--domain H] [--cert-source acme|self-signed|url|path] [--no-webui-ssl] [--yes]
 optical stop [--timeout 30] [--force]     # 优雅关闭：停接入 → 排空在途 → 收托管应用
 optical start [--wait 15] [--if-not-running] [RUN_ARGS…]   # 后台起，等健康检查通过
 optical restart | reboot [--timeout 30]   # = stop + start
@@ -190,6 +193,34 @@ Windows 上根本没有 SIGTERM，`TerminateProcess` 是硬杀——硬杀就等
 `start` 是后台拉起（Unix `setsid`、Windows `DETACHED_PROCESS`），日志写到
 `<配置名>.out.log`；`--wait N` 会等到 `/api/health` 通过才算成功——spawn 成功不等于
 起了（端口被占、证书炸了都在 banner 之后才暴露）。进程号落在 `<data_dir>/optical.pid`。
+
+**不带子命令时不会硬起第二个实例**：检测到已有进程就退化成 `optical logs`
+（先报 pid 与运行状态，再给最近的日志）。一台机器上放多个 Optical 是特例，
+默认行为应该服务于常态——而不是让用户看到 `Address in use` 然后自己猜。
+
+### 首次配置向导
+
+```bash
+optical setup                     # 交互：WebUI 用域名还是 IP、证书从哪来
+optical setup --no-webui-ssl      # 直接关掉 WebUI 的 HTTPS（admin.tls = off）
+```
+
+四种证书来源：
+
+| 来源 | 适用 | 说明 |
+| --- | --- | --- |
+| `acme` | 域名 + 公网 80 可达 | shell 调 `certbot certonly --standalone`，续期交给 certbot timer |
+| `self-signed` | 域名或 IP | 网关启动时自签；IP 会写进 SAN，用 IP 访问才不报名称不匹配 |
+| `url` | 已有证书托管在别处 | `--cert-url/--key-url` 下载到 `tls_dir`，私钥落盘 0600 |
+| `path` | 本机已有文件 | `--cert/--key`，**当场校验存在性**，不等启动才 502 |
+
+向导开头会提示：**NAT 服务器（公网 IP 不在本机网卡）与纯 IPv6 服务器上，基于域名/公网可达性的方案可能不可用**——
+这类机器请用 `self-signed` 或 `path`。`--yes` 走全默认（脚本/CI）。
+
+### 语言
+
+CLI 支持中/英：`--lang en`、环境变量 `OPTICAL_LANG=en`，否则跟随 `LANG`/`LC_ALL`
+（`zh*` 中文，`C`/`POSIX`/未设置回落中文，其它语言英文）。`--help` 也会跟着切。
 
 `config set` 支持 `listen / admin-listen / default-upstream / timeout-ms / log-level / waf-mode`。
 

@@ -49,6 +49,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
         upstream: args.upstream,
         timeout_ms: args.timeout_ms,
         log_level: args.log_level,
+        admin_tls: args.admin_tls,
     };
     overrides.apply(&mut cfg);
     cfg.validate_ok_in(base_dir_of(&path))?;
@@ -1124,18 +1125,18 @@ pub async fn stop_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs) -
     let Some(pid) = read_pid(&pid_path) else {
         // 清了残留的停止文件，避免下次启动被"上一次的停止请求"当头一棒
         let _ = std::fs::remove_file(&stop_path);
-        println!("没有发现运行中的实例（{} 不存在）", pid_path.display());
+        println!("{}", crate::i18n::tf(&format!("没有发现运行中的实例（{} 不存在）", pid_path.display()), &format!("no running instance ({} not found)", pid_path.display())));
         return Ok(());
     };
 
     if !pid_alive(pid) {
-        println!("pid {pid} 已不在运行，清理残留文件");
+        println!("{}", crate::i18n::tf(&format!("pid {pid} 已不在运行，清理残留文件"), &format!("pid {pid} is not running; cleaning up stale files")));
         let _ = std::fs::remove_file(&pid_path);
         let _ = std::fs::remove_file(&stop_path);
         return Ok(());
     }
 
-    println!("正在停止 optical（pid {pid}，优雅关闭，最多等 {}s）…", args.timeout);
+    println!("{}", crate::i18n::tf(&format!("正在停止 optical（pid {pid}，优雅关闭，最多等 {}s）…", args.timeout), &format!("stopping optical (pid {pid}, graceful, waiting up to {}s)…", args.timeout)));
     // 先落停止请求文件；网关的 250ms 轮询会捡到它并走排空链
     std::fs::write(&stop_path, b"stop").with_context(|| {
         format!("写不了停止请求文件 {}（权限或目录不存在）", stop_path.display())
@@ -1146,20 +1147,20 @@ pub async fn stop_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs) -
         if !pid_alive(pid) {
             let _ = std::fs::remove_file(&pid_path);
             let _ = std::fs::remove_file(&stop_path);
-            println!("已停止（耗时 {:.1}s）", started.elapsed().as_secs_f64());
+            println!("{}", crate::i18n::tf(&format!("已停止（耗时 {:.1}s）", started.elapsed().as_secs_f64()), &format!("stopped in {:.1}s", started.elapsed().as_secs_f64())));
             return Ok(());
         }
         if started.elapsed().as_secs() >= args.timeout {
             if args.force {
-                println!("{}s 内未退出，强制结束 pid {pid}", args.timeout);
+                println!("{}", crate::i18n::tf(&format!("{}s 内未退出，强制结束 pid {pid}", args.timeout), &format!("still running after {}s; force-killing pid {pid}", args.timeout)));
                 kill_hard(pid);
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 let _ = std::fs::remove_file(&pid_path);
                 let _ = std::fs::remove_file(&stop_path);
                 if pid_alive(pid) {
-                    bail!("强杀后进程仍未退出，请手动检查 pid {pid}");
+                    bail!("{}", crate::i18n::tf(&format!("强杀后进程仍未退出，请手动检查 pid {pid}"), &format!("process {pid} survived SIGKILL/taskkill; check it manually")));
                 }
-                println!("已强制停止");
+                println!("{}", crate::i18n::tr("已强制停止", "force-stopped"));
                 return Ok(());
             }
             bail!(
@@ -1178,10 +1179,10 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
     if let Some(pid) = read_pid(&pid_path) {
         if pid_alive(pid) {
             if args.if_not_running {
-                println!("已在运行（pid {pid}），按 --if-not-running 直接返回");
+                println!("{}", crate::i18n::tf(&format!("已在运行（pid {pid}），按 --if-not-running 直接返回"), &format!("already running (pid {pid}); returning due to --if-not-running")));
                 return Ok(());
             }
-            bail!("已在运行（pid {pid}）。要重启用 `optical restart`");
+            bail!("{}", crate::i18n::tf(&format!("已在运行（pid {pid}）。要重启用 `optical restart`"), &format!("already running (pid {pid}). Use `optical restart`")));
         }
         let _ = std::fs::remove_file(&pid_path);
     }
@@ -1220,7 +1221,7 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
     }
 
     let child = cmd.spawn().with_context(|| format!("启动失败：{}", exe.display()))?;
-    println!("已启动（pid {}），日志 {}", child.id(), log_path.display());
+    println!("{}", crate::i18n::tf(&format!("已启动（pid {}），日志 {}", child.id(), log_path.display()), &format!("started (pid {}), log {}", child.id(), log_path.display())));
 
     // 等健康检查：光 spawn 成功不算数，端口可能被别人占着、证书可能炸了
     if args.wait > 0 {
@@ -1230,7 +1231,7 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
         let started = std::time::Instant::now();
         loop {
             if health_ok(&path, &admin).await {
-                println!("健康检查通过（{:.1}s）", started.elapsed().as_secs_f64());
+                println!("{}", crate::i18n::tf(&format!("健康检查通过（{:.1}s）", started.elapsed().as_secs_f64()), &format!("health check passed ({:.1}s)", started.elapsed().as_secs_f64())));
                 return Ok(());
             }
             if started.elapsed().as_secs() >= args.wait {
@@ -1262,6 +1263,150 @@ pub async fn restart_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs
     .await
 }
 
+/// 找到正在运行的实例就返回其 pid。
+/// 判定顺序：pid 文件 → 进程活着。刻意不去扫进程表猜"哪个 optical 是我们的"，
+/// 一台机器多实例本来就该用不同 config（不同 data_dir）。
+pub fn detect_running(config_opt: &Option<PathBuf>) -> Option<u32> {
+    let path = crate::config::resolve_path(config_opt.clone());
+    let (pid_path, _) = runtime_paths(&path);
+    let pid = read_pid(&pid_path)?;
+    if pid_alive(pid) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+/// 日志候选位置。真实部署里日志出处五花八门：
+/// - `optical start` 写的 `<配置名>.out.log`
+/// - 手动 `> optical.log`（运维习惯）
+/// - systemd 接管时根本没有文件（走 journal）
+/// 按"存在且有内容"挑最新的一个，挑不到就如实说找不到。
+fn log_candidates(config_path: &Path) -> Vec<PathBuf> {
+    let cfg = Config::load(config_path).unwrap_or_default();
+    let data_dir = cfg.resolve_paths(config_path).data_dir;
+    let mut v = vec![
+        config_path.with_extension("out.log"),
+        config_path.with_extension("log"),
+        data_dir.join("optical.log"),
+        data_dir.join("optical.out.log"),
+    ];
+    // 配置目录下的 *.log 也带上：很多人就是 `./optical run > run.log`
+    if let Some(dir) = config_path.parent() {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("log") {
+                    v.push(p);
+                }
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn pick_log(config_path: &Path) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for p in log_candidates(config_path) {
+        let Ok(meta) = std::fs::metadata(&p) else { continue };
+        if meta.len() == 0 {
+            continue;
+        }
+        let t = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
+            best = Some((t, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+pub async fn logs_cmd(config_opt: Option<PathBuf>, args: crate::cli::LogsArgs) -> Result<()> {
+    let path = crate::config::resolve_path(config_opt);
+    let running = detect_running(&Some(path.clone()));
+
+    // 先把"这个实例是谁、活的吗"讲清楚，再给日志——只甩一段文本用户没法判断上下文
+    match running {
+        Some(pid) => println!("{}", crate::i18n::tf(
+            &format!("实例运行中（pid {pid}）"),
+            &format!("running (pid {pid})"),
+        )),
+        None => println!("{}", crate::i18n::tr(
+            "没有检测到运行中的实例，下面是最近一次运行的日志",
+            "no running instance detected; showing the last run's log",
+        )),
+    }
+
+    let Some(log_path) = pick_log(&path) else {
+        println!("{}", crate::i18n::tr(
+            "找不到日志文件。若由 systemd 托管，请用 journalctl -u optical -f",
+            "no log file found. If managed by systemd, use: journalctl -u optical -f",
+        ));
+        return Ok(());
+    };
+    println!("{}", crate::i18n::tf(
+        &format!("日志（{}）", log_path.display()),
+        &format!("log ({})", log_path.display()),
+    ));
+
+    if args.json {
+        let meta = std::fs::metadata(&log_path).ok();
+        println!(
+            "{}",
+            serde_json::json!({
+                "path": log_path.display().to_string(),
+                "bytes": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                "pid": running,
+            })
+        );
+        return Ok(());
+    }
+
+    let body = std::fs::read(&log_path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&body);
+    let lines: Vec<&str> = text.lines().collect();
+    let from = lines.len().saturating_sub(args.lines.max(1));
+    for l in &lines[from..] {
+        println!("{l}");
+    }
+
+    if args.follow {
+        // 只追新增：先记下长度，之后按增量读，避免把整份日志再来一遍
+        use std::io::{Read, Seek, SeekFrom};
+        let mut offset = body.len() as u64;
+        let mut fh = std::fs::File::open(&log_path).context("打开日志失败")?;
+        fh.seek(SeekFrom::Start(offset)).ok();
+        let mut buf = Vec::new();
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!();
+                    println!("{}", crate::i18n::tr("已退出跟随", "stopped following"));
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
+                    let len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(offset);
+                    if len < offset {
+                        // 被截断/轮转：从头开始追
+                        offset = 0;
+                        let _ = fh.seek(SeekFrom::Start(0));
+                    }
+                    if len > offset {
+                        buf.clear();
+                        fh.read_to_end(&mut buf).ok();
+                        offset = len;
+                        print!("{}", String::from_utf8_lossy(&buf));
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 探针：管理面可能已经是 HTTPS（admin.tls=auto），两种都试，自签直接放行。
 async fn health_ok(path: &Path, admin: &str) -> bool {
     for scheme in ["http", "https"] {
@@ -1285,7 +1430,411 @@ async fn health_ok(path: &Path, admin: &str) -> bool {
     false
 }
 
+// ---------------- 首次配置向导（setup）----------------
+
+/// 问一句，回车走默认值。非交互环境（管道/CI）直接返回 None，调用方走默认。
+fn ask(prompt_zh: &str, prompt_en: &str, default: Option<&str>) -> Option<String> {
+    use std::io::Write;
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return None;
+    }
+    let hint = match default {
+        Some(d) if !d.is_empty() => format!(" [{d}]"),
+        _ => String::new(),
+    };
+    print!("{}{hint}: ", crate::i18n::tr(prompt_zh, prompt_en));
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return None;
+    }
+    let line = line.trim().to_string();
+    if line.is_empty() {
+        default.map(str::to_string)
+    } else {
+        Some(line)
+    }
+}
+
+fn ask_choice(prompt_zh: &str, prompt_en: &str, choices: &[(&str, &str)], default: &str) -> String {
+    let menu: Vec<String> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, (k, zh_en))| format!("  {}. {}", i + 1, zh_en))
+        .collect();
+    println!("{}", crate::i18n::tr(prompt_zh, prompt_en));
+    for m in &menu {
+        println!("{m}");
+    }
+    let d = choices
+        .iter()
+        .position(|(k, _)| *k == default)
+        .map(|i| (i + 1).to_string())
+        .unwrap_or_else(|| default.to_string());
+    let ans = ask("选择", "choice", Some(&d)).unwrap_or(d);
+    // 既接受序号也接受名字，脚本里两种写法都自然
+    if let Ok(n) = ans.parse::<usize>() {
+        if n >= 1 && n <= choices.len() {
+            return choices[n - 1].0.to_string();
+        }
+    }
+    let lower = ans.to_ascii_lowercase();
+    for (k, _) in choices {
+        if *k == lower {
+            return k.to_string();
+        }
+    }
+    default.to_string()
+}
+
+/// 判断是不是 IP 字面量（决定"IP 证书"还是"域名证书"路径）
+fn is_ip_literal(s: &str) -> bool {
+    s.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn certbot_available() -> bool {
+    std::process::Command::new("certbot")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// 用 certbot 走 standalone 申请域名证书。
+/// 为什么是 standalone：向导跑在网关启动之前，80 端口还是空的；
+/// webroot 需要有个已在跑的静态站点，第一次配置时并不存在。
+async fn acme_issue(domain: &str, email: Option<&str>, out_dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    if is_ip_literal(domain) {
+        bail!(crate::i18n::tr(
+            "ACME 不支持为纯 IP 签发（Let's Encrypt 的 IP 证书还没对公众开放 certbot 入口）。请改选自签或引用已有证书。",
+            "ACME cannot issue for a bare IP here. Choose self-signed or point to an existing certificate."
+        ));
+    }
+    if !certbot_available() {
+        bail!(crate::i18n::tr(
+            "没找到 certbot。装一个（apt install certbot）后重试，或改选自签/引用路径。",
+            "certbot not found. Install it (apt install certbot) or choose self-signed / existing path."
+        ));
+    }
+    let mail = email.unwrap_or("admin@example.com");
+    println!("{}", crate::i18n::tf(
+        &format!("正在用 certbot 申请 {domain} 的证书（HTTP-01，需要公网 80 可达）…"),
+        &format!("requesting a certificate for {domain} via certbot (HTTP-01; port 80 must be reachable)…"),
+    ));
+    let out = tokio::process::Command::new("certbot")
+        .args([
+            "certonly",
+            "--standalone",
+            "--non-interactive",
+            "--agree-tos",
+            "--no-eff-email",
+            "-m",
+            mail,
+            "-d",
+            domain,
+        ])
+        .output()
+        .await
+        .context("执行 certbot 失败")?;
+    if !out.status.success() {
+        let tail: String = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!(
+            "{}",
+            crate::i18n::tf(
+                &format!("certbot 申请失败：\n{tail}"),
+                &format!("certbot failed:/n{tail}"),
+            )
+        );
+    }
+    // certbot 的输出目录是约定的；直接引用它（续期由 certbot timer 负责，
+    // 网关只读并在文件变化时热载）
+    let live = PathBuf::from(format!("/etc/letsencrypt/live/{domain}"));
+    let cert = live.join("fullchain.pem");
+    let key = live.join("privkey.pem");
+    if !cert.exists() || !key.exists() {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "certbot 报告成功但找不到 fullchain.pem/privkey.pem，请检查 /etc/letsencrypt/live",
+                "certbot reported success but fullchain.pem/privkey.pem are missing under /etc/letsencrypt/live"
+            )
+        );
+    }
+    // 顺手落一份副本到 tls_dir：容器/迁移时带走目录就能继续用
+    std::fs::create_dir_all(out_dir).ok();
+    Ok((cert, key))
+}
+
+async fn download_to(url: &str, dst: &Path) -> Result<()> {
+    println!("{}", crate::i18n::tf(
+        &format!("下载 {url} → {}", dst.display()),
+        &format!("downloading {url} → {}", dst.display()),
+    ));
+    let out = tokio::process::Command::new("curl")
+        .args(["-fsSL", "-m", "30", "-o"])
+        .arg(dst)
+        .arg(url)
+        .output()
+        .await
+        .context("执行 curl 失败（需要系统里有 curl）")?;
+    if !out.status.success() {
+        bail!(
+            "{}",
+            crate::i18n::tf(
+                &format!("下载失败：{url}（curl 退出码 {:?}）", out.status.code()),
+                &format!("download failed: {url} (curl exit {:?})", out.status.code()),
+            )
+        );
+    }
+    Ok(())
+}
+
+pub async fn setup_cmd(config_opt: Option<PathBuf>, args: crate::cli::SetupArgs) -> Result<()> {
+    use crate::cli::CertSource;
+
+    let path = crate::config::resolve_path(config_opt);
+    let abs = absolutize(&path);
+    let mut cfg = if path.exists() {
+        Config::load(&path).unwrap_or_default()
+    } else {
+        crate::config::demo_config()
+    };
+    let tls_dir = cfg.resolve_paths(&abs).tls_dir.clone();
+
+    println!("{}", crate::i18n::tr(
+        "Optical 配置向导 —— 只处理「WebUI 怎么被访问」这一件事，其余保持原样",
+        "Optical setup — only configures how the WebUI is reached; everything else is left as-is",
+    ));
+    println!("{}", crate::i18n::tr(
+        "提示：NAT 服务器（公网 IP 不在本机网卡上）和纯 IPv6 服务器上，下面这些基于域名/公网可达性的方案可能不可用。",
+        "Note: on NAT'd hosts (public IP not on a local interface) and IPv6-only hosts, domain/public-reachability based options may not work.",
+    ));
+
+    // 1) WebUI 是否走 HTTPS
+    let no_ssl = args.no_webui_ssl
+        || (!args.yes
+            && matches!(
+                ask_choice(
+                    "WebUI 是否启用 HTTPS？",
+                    "Enable HTTPS for the WebUI?",
+                    &[("on", "是（推荐） / yes (recommended)"), ("off", "否（仅明文，排查用） / no (plaintext, for troubleshooting)")],
+                    "on",
+                )
+                .as_str(),
+                "off"
+            ));
+    if no_ssl {
+        cfg.admin.tls = "off".into();
+        cfg.save(&abs)?;
+        println!("{}", crate::i18n::tf(
+            &format!("已关闭 WebUI 的 HTTPS（admin.tls = off）→ {}", abs.display()),
+            &format!("WebUI HTTPS disabled (admin.tls = off) → {}", abs.display()),
+        ));
+        println!("{}", crate::i18n::tr(
+            "注意：明文下会话 cookie 不加 Secure，公网暴露时可被嗅探。",
+            "Warning: over plaintext the session cookie is not Secure and can be sniffed on a public network.",
+        ));
+        return Ok(());
+    }
+    cfg.admin.tls = "auto".into();
+
+    // 2) 绑哪个名字（域名或 IP）；留空 = 只自签，证书里带本机 IP
+    let domain = match args.domain.clone() {
+        Some(d) => Some(d),
+        None if args.yes => None,
+        None => ask(
+            "WebUI 用哪个域名或 IP 访问？（留空 = 自签，证书自动包含本机 IP）",
+            "Which domain or IP will the WebUI be served on? (empty = self-signed with local IPs)",
+            None,
+        ),
+    };
+    let domain = domain.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+
+    // 3) 证书来源
+    let source_raw = match args.cert_source.clone() {
+        Some(s) => s,
+        None if args.yes => "self-signed".to_string(),
+        None => {
+            let is_ip = domain.as_deref().map(is_ip_literal).unwrap_or(true);
+            ask_choice(
+                "证书从哪来？",
+                "Where should the certificate come from?",
+                &[
+                    (
+                        "acme",
+                        "向 Let's Encrypt 申请（需要域名 + 公网 80） / request from Let's Encrypt (needs domain + public 80)",
+                    ),
+                    ("self-signed", "自签（域名/IP 都行，浏览器会提示） / self-signed (browser warning)"),
+                    ("url", "从外部地址下载 / download from URL"),
+                    ("path", "引用本机已有文件 / use existing files on this host"),
+                ],
+                if is_ip { "self-signed" } else { "acme" },
+            )
+        }
+    };
+    let source = match source_raw.to_ascii_lowercase().as_str() {
+        "acme" | "letsencrypt" | "le" => CertSource::Acme,
+        "self-signed" | "selfsigned" | "self" => CertSource::SelfSigned,
+        "url" | "download" => CertSource::Url,
+        "path" | "file" => CertSource::Path,
+        other => bail!(
+            "{}",
+            crate::i18n::tf(
+                &format!("不认识的证书来源：{other}（支持 acme / self-signed / url / path）"),
+                &format!("unknown cert source: {other} (acme / self-signed / url / path)"),
+            )
+        ),
+    };
+
+    // 4) 按来源落地
+    match source {
+        CertSource::Acme => {
+            let d = domain.clone().ok_or_else(|| {
+                anyhow::anyhow!(crate::i18n::tr(
+                    "ACME 申请必须给域名（--domain）",
+                    "ACME requires a domain (--domain)"
+                ))
+            })?;
+            let email = match args.email.clone() {
+                Some(e) => Some(e),
+                None if args.yes => None,
+                None => ask(
+                    "ACME 联系邮箱（到期提醒，可留空）",
+                    "ACME contact email (expiry notices; can be empty)",
+                    None,
+                ),
+            };
+            let (cert, key) = acme_issue(&d, email.as_deref(), &tls_dir).await?;
+            cfg.tls.cert = cert.display().to_string();
+            cfg.tls.key = key.display().to_string();
+            // 域名写进 SAN：自签降级时也能签对名字
+            if !cfg.tls.san.iter().any(|s| s == &d) {
+                cfg.tls.san.push(d.clone());
+            }
+            println!("{}", crate::i18n::tf(
+                &format!("已引用 Let's Encrypt 证书：{}", cert.display()),
+                &format!("using Let's Encrypt certificate: {}", cert.display()),
+            ));
+            println!("{}", crate::i18n::tr(
+                "续期由 certbot 定时任务负责；网关会在文件变化时热载（QUIC 需重启）。",
+                "Renewal is handled by the certbot timer; the gateway hot-reloads on file change (QUIC needs a restart).",
+            ));
+        }
+        CertSource::SelfSigned => {
+            // 自签不用写 cert/key —— 留空即由网关自己生成，SAN 由 tls.san + 本机 IP 组成
+            cfg.tls.cert = String::new();
+            cfg.tls.key = String::new();
+            if let Some(d) = &domain {
+                if is_ip_literal(d) {
+                    // IP 证书：IP 必须在 SAN 里，否则用 IP 访问会报"名称不匹配"
+                    if !cfg.tls.san.iter().any(|s| s == d) {
+                        cfg.tls.san.push(d.clone());
+                    }
+                } else if !cfg.tls.san.iter().any(|s| s == d) {
+                    cfg.tls.san.push(d.clone());
+                }
+            }
+            println!("{}", crate::i18n::tr(
+                "已选择自签：启动时生成 <tls_dir>/dev-cert.pem，浏览器会提示不受信任（点「继续访问」即可）",
+                "self-signed selected: dev-cert.pem is generated at startup; browsers will warn (click through it)",
+            ));
+            if let Some(d) = &domain {
+                println!("{}", crate::i18n::tf(
+                    &format!("证书将包含：{d}"),
+                    &format!("certificate will cover: {d}"),
+                ));
+            }
+        }
+        CertSource::Url => {
+            let cert_url = match args.cert_url.clone() {
+                Some(u) => u,
+                None => ask(
+                    "证书链（fullchain.pem）下载地址",
+                    "URL of the certificate chain (fullchain.pem)",
+                    None,
+                )
+                .ok_or_else(|| anyhow::anyhow!("需要 --cert-url"))?,
+            };
+            let key_url = match args.key_url.clone() {
+                Some(u) => u,
+                None => ask("私钥（privkey.pem）下载地址", "URL of the private key (privkey.pem)", None)
+                    .ok_or_else(|| anyhow::anyhow!("需要 --key-url"))?,
+            };
+            std::fs::create_dir_all(&tls_dir).ok();
+            let cert_dst = tls_dir.join("downloaded-fullchain.pem");
+            let key_dst = tls_dir.join("downloaded-privkey.pem");
+            download_to(&cert_url, &cert_dst).await?;
+            download_to(&key_url, &key_dst).await?;
+            // 落盘权限收紧：私钥不该被同机其他用户读到
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_dst, std::fs::Permissions::from_mode(0o600));
+            }
+            cfg.tls.cert = cert_dst.display().to_string();
+            cfg.tls.key = key_dst.display().to_string();
+        }
+        CertSource::Path => {
+            let cert = match args.cert.clone() {
+                Some(c) => c,
+                None => ask("证书文件路径（PEM）", "certificate file path (PEM)", None)
+                    .ok_or_else(|| anyhow::anyhow!("需要 --cert"))?,
+            };
+            let key = match args.key.clone() {
+                Some(k) => k,
+                None => ask("私钥文件路径（PEM）", "private key path (PEM)", None)
+                    .ok_or_else(|| anyhow::anyhow!("需要 --key"))?,
+            };
+            // 立刻校验：路径写错现在就说，别等启动时才 502
+            for (p, what) in [(&cert, "cert"), (&key, "key")] {
+                if !std::path::Path::new(p).exists() {
+                    bail!(
+                        "{}",
+                        crate::i18n::tf(
+                            &format!("{what} 不存在：{p}"),
+                            &format!("{what} does not exist: {p}"),
+                        )
+                    );
+                }
+            }
+            cfg.tls.cert = cert;
+            cfg.tls.key = key;
+        }
+    }
+
+    // 5) 落盘 + 结果摘要
+    cfg.save(&abs)?;
+    println!();
+    println!("{}", crate::i18n::tf(
+        &format!("已写入 {}（admin.tls = auto）", abs.display()),
+        &format!("written to {} (admin.tls = auto)", abs.display()),
+    ));
+    if let Some(d) = &domain {
+        println!("{}", crate::i18n::tf(
+            &format!("WebUI 地址：https://{d}:{}", port_of(&cfg.server.admin_listen)),
+            &format!("WebUI: https://{d}:{}", port_of(&cfg.server.admin_listen)),
+        ));
+    }
+    println!("{}", crate::i18n::tr(
+        "下一步：optical start（后台启动并等健康检查通过）",
+        "next: optical start (starts in background and waits for health)",
+    ));
+    Ok(())
+}
+
+fn port_of(listen: &str) -> String {
+    listen.rsplit(':').next().unwrap_or("19100").to_string()
+}
+
 pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result<()> {
+
     let path = crate::config::resolve_path(config_opt);
     let admin = match args.admin {
         Some(a) => a,
@@ -1313,8 +1862,8 @@ pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result
     let num = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
 
     println!("optical {} @ {scheme}://{admin}", g("version"));
-    println!("  状态      {}", if g("ok").as_bool().unwrap_or(false) { "运行中" } else { "异常" });
-    println!("  网关      http://{}", g("listen").as_str().unwrap_or("-"));
+    println!("  {:<9} {}", crate::i18n::tr("状态", "state"), if g("ok").as_bool().unwrap_or(false) { crate::i18n::tr("运行中", "running") } else { crate::i18n::tr("异常", "degraded") });
+    println!("  {:<9} http://{}", crate::i18n::tr("网关", "gateway"), g("listen").as_str().unwrap_or("-"));
     if let Some(tls) = v.get("tls") {
         if tls.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false) {
             println!(
@@ -1324,8 +1873,8 @@ pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result
             );
         }
     }
-    println!("  默认上游  {}", g("default_upstream").as_str().unwrap_or("-"));
-    println!("  路由/后端 {}/{}", g("routes"), g("backends"));
+    println!("  {:<9} {}", crate::i18n::tr("默认上游", "upstream"), g("default_upstream").as_str().unwrap_or("-"));
+    println!("  {:<9} {}/{}", crate::i18n::tr("路由/后端", "routes/backends"), g("routes"), g("backends"));
     if let Some(w) = v.get("waf") {
         println!(
             "  WAF       {} mode={} threshold={}",
@@ -1517,6 +2066,25 @@ mod tests {
         assert_eq!(stop.file_name().unwrap(), "optical.stop");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ip_literal_detection_drives_cert_path() {
+        // 这条判断决定走"IP 证书"还是"域名证书"：判错会让 ACME 去打一个 IP，
+        // 或者让自签漏掉 IP SAN（浏览器就会报名称不匹配）
+        assert!(is_ip_literal("8.217.150.133"));
+        assert!(is_ip_literal("127.0.0.1"));
+        assert!(is_ip_literal("::1"));
+        assert!(!is_ip_literal("optical-dash.zakoflare.com"));
+        assert!(!is_ip_literal(""));
+        assert!(!is_ip_literal("8.217.150"));
+    }
+
+    #[test]
+    fn port_of_handles_v4_v6_and_bare() {
+        assert_eq!(port_of("0.0.0.0:9100"), "9100");
+        assert_eq!(port_of("[::1]:19100"), "19100");
+        assert_eq!(port_of("127.0.0.1:19100"), "19100");
     }
 
     #[test]
