@@ -174,6 +174,7 @@ optical status [--json] [--admin ADDR]
 optical                                  # 没有实例就启动；已有实例时 = optical logs
 optical logs [-n 40] [-f] [--json]        # 看日志（自动识别 out.log / *.log / data_dir）
 optical setup [--domain H] [--cert-source acme|self-signed|url|path] [--no-webui-ssl] [--yes]
+optical restore [--config-only | --with-certs | --all] [--yes]   # 回到初始状态（自动备份）
 optical stop [--timeout 30] [--force]     # 优雅关闭：停接入 → 排空在途 → 收托管应用
 optical start [--wait 15] [--if-not-running] [RUN_ARGS…]   # 后台起，等健康检查通过
 optical restart | reboot [--timeout 30]   # = stop + start
@@ -216,6 +217,22 @@ optical setup --no-webui-ssl      # 直接关掉 WebUI 的 HTTPS（admin.tls = o
 
 向导开头会提示：**NAT 服务器（公网 IP 不在本机网卡）与纯 IPv6 服务器上，基于域名/公网可达性的方案可能不可用**——
 这类机器请用 `self-signed` 或 `path`。`--yes` 走全默认（脚本/CI）。
+
+向导还会问"要不要把 WebUI 端口从 9100 改到 443/8443"——9100 往往要额外放行安全组，
+而 443/8443 通常早就开着；想改就改，撞上网关自己的 443 会自动退到 8443。
+
+### WebUI 也要 HTTP/3
+
+`admin.quic = true`（默认跟随 admin.tls 是否启用）会给管理面开 UDP 监听，
+并在 HTTPS 响应里下发 `Alt-Svc: h3=":<port>"`。**只开安全组 UDP 端口是不够的**——
+没有 Alt-Svc，浏览器根本不会尝试升级；没有 UDP 监听，Alt-Svc 就是空头支票。
+
+### 证书签发与管理（不用再开运维面板）
+
+WebUI「访问控制 → HTTPS 证书 → 签发 / 续期」：自签 / ACME / 下载 / 引用路径四种方式，
+外加 `certbot renew` 一键续期。ACME 走 **webroot**：网关自己应答
+`/.well-known/acme-challenge/*`（从 `<data_dir>/acme-webroot` 读），不用停服务、
+不用额外开临时端口。签发后 TCP 侧热载，QUIC 需重启。
 
 ### 语言
 

@@ -541,6 +541,8 @@ mod tests {
             failed_window_secs: 60,
             single_session: false,
             tls: "auto".into(),
+            quic: false,
+            quic_listen: String::new(),
         }
     }
 

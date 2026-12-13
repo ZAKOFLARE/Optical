@@ -1059,6 +1059,45 @@
 
             <div class="tls-up">
               <div class="tls-up-head">
+                <button class="btn btn-sm" id="btn-cert-toggle" data-i18n="cert.title">签发 / 续期</button>
+                <span class="sec-hint" data-i18n="cert.hint">申请、自签、下载、引用本机文件都在这里，不用登服务器</span>
+              </div>
+              <div id="cert-body" style="display:none">
+                <div class="fields">
+                  <div class="field"><label data-i18n="cert.mode">方式</label>
+                    <select id="f-cert-mode">
+                      <option value="self-signed" data-i18n="cert.mode.self">自签（域名/IP 都行）</option>
+                      <option value="acme" data-i18n="cert.mode.acme">Let's Encrypt 申请（需域名 + 80 可达）</option>
+                      <option value="url" data-i18n="cert.mode.url">从外部地址下载</option>
+                      <option value="path" data-i18n="cert.mode.path">引用本机已有文件</option>
+                    </select></div>
+                  <div class="field"><label data-i18n="cert.domain">域名或 IP</label>
+                    <input type="text" id="f-cert-domain" placeholder="optical-dash.zakoflare.com"></div>
+                  <div class="field"><label data-i18n="cert.email">ACME 邮箱（到期提醒）</label>
+                    <input type="text" id="f-cert-email" placeholder="you@example.com"></div>
+                </div>
+                <div class="fields" id="cert-extra-path" style="display:none">
+                  <div class="field wide"><label data-i18n="cert.certpath">证书路径（PEM）</label>
+                    <input type="text" id="f-cert-path" class="mono" placeholder="/etc/ssl/fullchain.pem"></div>
+                  <div class="field wide"><label data-i18n="cert.keypath">私钥路径（PEM）</label>
+                    <input type="text" id="f-cert-keypath" class="mono" placeholder="/etc/ssl/privkey.pem"></div>
+                </div>
+                <div class="fields" id="cert-extra-url" style="display:none">
+                  <div class="field wide"><label data-i18n="cert.certurl">证书链下载地址</label>
+                    <input type="text" id="f-cert-url" class="mono" placeholder="https://.../fullchain.pem"></div>
+                  <div class="field wide"><label data-i18n="cert.keyurl">私钥下载地址</label>
+                    <input type="text" id="f-cert-keyurl" class="mono" placeholder="https://.../privkey.pem"></div>
+                </div>
+                <div id="cert-result" class="note" style="margin-top:8px"></div>
+                <div class="formfoot">
+                  <span class="note" data-i18n="cert.note">申请用 certbot webroot：网关自己应答 /.well-known/acme-challenge，不用停服务。签发后 TCP 侧自动热载，QUIC 需重启。</span>
+                  <span class="spacer"></span>
+                  <button class="btn btn-sm" id="btn-cert-renew" data-i18n="cert.renew">续期（certbot renew）</button>
+                  <button class="btn btn-primary btn-sm" id="btn-cert-issue" data-i18n="cert.issue">签发</button>
+                </div>
+              </div>
+
+              <div class="tls-up-head">
                 <button class="btn btn-sm" id="btn-tls-up-toggle" data-i18n="pt.up.title">上传证书</button>
                 <span class="sec-hint" data-i18n="pt.up.scope">只负责挂上去：申请和续期交给 ACME 客户端或服务器运维面板</span>
               </div>
@@ -1864,6 +1903,13 @@
       "dev.now":"刚刚","dev.min":"{n} 分钟前","dev.hour":"{n} 小时前","dev.day":"{n} 天前",
       "pt.tls.certpath":"自定义证书路径（PEM，留空则用自签）","pt.tls.keypath":"私钥路径（PEM，与证书配对）",
       "pt.tls.paths.note":"填路径就是「我自己管证书」：ACME 客户端往里写，网关只读；文件变了会自动热载。改路径要重启才换监听用的证书。","pt.tls.paths.save":"保存路径","pt.tls.paths.saved":"证书路径已保存","pt.tls.paths.both":"证书和私钥路径必须成对填写（都留空 = 自签）",
+      "cert.title":"签发 / 续期","cert.hint":"申请、自签、下载、引用本机文件都在这里，不用登服务器",
+      "cert.mode":"方式","cert.mode.self":"自签（域名/IP 都行）","cert.mode.acme":"Let's Encrypt 申请（需域名 + 80 可达）",
+      "cert.mode.url":"从外部地址下载","cert.mode.path":"引用本机已有文件","cert.domain":"域名或 IP",
+      "cert.email":"ACME 邮箱（到期提醒）","cert.certpath":"证书路径（PEM）","cert.keypath":"私钥路径（PEM）",
+      "cert.certurl":"证书链下载地址","cert.keyurl":"私钥下载地址","cert.renew":"续期（certbot renew）","cert.issue":"签发",
+      "cert.note":"申请用 certbot webroot：网关自己应答 /.well-known/acme-challenge，不用停服务。签发后 TCP 侧自动热载，QUIC 需重启。",
+      "cert.done":"证书已更新","cert.renewed":"续期命令已执行",
       "sc.title":"管理面安全","sc.auth":"登录与口令","sc.newpass":"新口令（≥8 位）",
       "sc.newpass.note":"落盘只存 argon2 哈希，明文不落任何地方。","sc.changepass":"改口令",
       "sc.totp":"二次验证 (TOTP)","sc.gen":"生成密钥","sc.totp.note":"用 Google Authenticator / 1Password 扫码或手输 Base32。",
@@ -2242,6 +2288,13 @@
       "dev.now":"just now","dev.min":"{n} min ago","dev.hour":"{n} h ago","dev.day":"{n} d ago",
       "pt.tls.certpath":"Custom certificate path (PEM, empty = self-signed)","pt.tls.keypath":"Private key path (PEM, must match)",
       "pt.tls.paths.note":"Set paths = you own the certs: your ACME client writes, the gateway only reads and hot-reloads on change. Restart to switch the listening cert.","pt.tls.paths.save":"Save paths","pt.tls.paths.saved":"Certificate paths saved","pt.tls.paths.both":"Cert and key paths must be set together (both empty = self-signed)",
+      "cert.title":"Issue / Renew","cert.hint":"Request, self-sign, download or point to local files — no need to SSH in",
+      "cert.mode":"Mode","cert.mode.self":"Self-signed (domain or IP)","cert.mode.acme":"Let's Encrypt (needs domain + port 80)",
+      "cert.mode.url":"Download from URL","cert.mode.path":"Use existing files on this host","cert.domain":"Domain or IP",
+      "cert.email":"ACME email (expiry notices)","cert.certpath":"Certificate path (PEM)","cert.keypath":"Private key path (PEM)",
+      "cert.certurl":"Certificate chain URL","cert.keyurl":"Private key URL","cert.renew":"Renew (certbot renew)","cert.issue":"Issue",
+      "cert.note":"Issuance uses certbot webroot: the gateway answers /.well-known/acme-challenge itself, no downtime. TCP hot-reloads; QUIC needs a restart.",
+      "cert.done":"certificate updated","cert.renewed":"renew command executed",
       "sc.title":"Admin Security","sc.auth":"Login & Password","sc.newpass":"New password (≥8)",
       "sc.newpass.note":"Only the argon2 hash is stored; plaintext never touches disk.","sc.changepass":"Change",
       "sc.totp":"Two-factor (TOTP)","sc.gen":"Generate secret","sc.totp.note":"Import the Base32 secret into any TOTP app.",
@@ -3899,6 +3952,61 @@
       }).finally(function(){ setBusy(btn, false); });
     });
     $("btn-fw-refresh").addEventListener("click", loadFirewall);
+    // ---------- 证书签发 / 续期 ----------
+    if ($("btn-cert-toggle")){
+      $("btn-cert-toggle").addEventListener("click", function(){
+        var b = $("cert-body");
+        b.style.display = b.style.display === "none" ? "" : "none";
+      });
+    }
+    if ($("f-cert-mode")){
+      $("f-cert-mode").addEventListener("change", function(){
+        var m = this.value;
+        $("cert-extra-path").style.display = m === "path" ? "" : "none";
+        $("cert-extra-url").style.display = m === "url" ? "" : "none";
+      });
+    }
+    if ($("btn-cert-issue")){
+      $("btn-cert-issue").addEventListener("click", function(){
+        var btn = this, mode = $("f-cert-mode").value;
+        var body = {
+          mode: mode,
+          domain: ($("f-cert-domain").value || "").trim(),
+          email: ($("f-cert-email").value || "").trim(),
+          cert: ($("f-cert-path").value || "").trim(),
+          key: ($("f-cert-keypath").value || "").trim(),
+          cert_url: ($("f-cert-url").value || "").trim(),
+          key_url: ($("f-cert-keyurl").value || "").trim()
+        };
+        setBusy(btn, true);
+        $("cert-result").textContent = "…";
+        api("/api/cert/issue", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify(body)})
+          .then(function(d){
+            $("cert-result").textContent = t("cert.done") + (d.restart_for_quic ? " · QUIC 需重启 / restart for QUIC" : "");
+            loadTls().catch(function(){});
+            loadConfig().catch(function(){});
+          })
+          .catch(function(e){ $("cert-result").textContent = e.message; })
+          .finally(function(){ setBusy(btn, false); });
+      });
+    }
+    if ($("btn-cert-renew")){
+      $("btn-cert-renew").addEventListener("click", function(){
+        var btn = this;
+        setBusy(btn, true);
+        $("cert-result").textContent = "…";
+        api("/api/cert/renew", {method:"POST", headers:{"content-type":"application/json"},
+          body: JSON.stringify({domain: ($("f-cert-domain").value || "").trim()})})
+          .then(function(d){
+            $("cert-result").textContent = (d.ok ? t("cert.renewed") : "certbot failed") +
+              "\n" + (d.stdout || "") + (d.stderr || "");
+            loadTls().catch(function(){});
+          })
+          .catch(function(e){ $("cert-result").textContent = e.message; })
+          .finally(function(){ setBusy(btn, false); });
+      });
+    }
+
     if ($("btn-tls-paths")){
       $("btn-tls-paths").addEventListener("click", function(){
         var cert = ($("f-tls-certpath").value || "").trim();

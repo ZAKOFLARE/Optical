@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 const INDEX_HTML: &str = include_str!("webui/index.html");
 const COOKIE_NAME: &str = "optical_sid";
 
-fn build_router(state: Arc<AppState>) -> Router {
+pub fn build_router(state: Arc<AppState>) -> Router {
     let public = Router::new()
         .route("/", get(index))
         .route("/favicon.ico", get(favicon))
@@ -65,6 +65,8 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tls", get(api_tls_info))
         .route("/api/tls/selfsigned", post(api_tls_selfsigned))
         .route("/api/tls/upload", post(api_tls_upload))
+        .route("/api/cert/issue", post(api_cert_issue))
+        .route("/api/cert/renew", post(api_cert_renew))
         .route("/api/ipfilter", get(api_ipfilter))
         .route("/api/ipfilter/check", post(api_ipfilter_check))
         .route("/api/ipfilter/import", post(api_ipfilter_import))
@@ -109,11 +111,23 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Resul
 
 
 /// 管理面是否该走 TLS（banner 与启动逻辑共用一份判断，避免两处各猜一套）。
+/// 从监听地址推出 Alt-Svc 的 h3 端口。地址非法就给 None（不发比发错好）。
+fn admin_alt_svc(addr: &str) -> Option<http::HeaderValue> {
+    let port = addr.rsplit(':').next()?.trim();
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    http::HeaderValue::from_str(&format!("h3=\":{port}\"; ma=3600")).ok()
+}
+
 pub fn admin_wants_tls(cfg: &crate::config::Config) -> bool {
     match cfg.admin.tls.as_str() {
         "on" => true,
         "off" => false,
-        _ => !listen_is_loopback(&cfg.server.admin_listen) && !cfg.tls.enabled,
+        // auto = "对外就别裸奔"：只要管理面绑在非回环地址就上 HTTPS。
+        // 曾经这里多一个 `&& !tls.enabled`，含义变成"网关自己开了 TLS 时管理面反而走明文"——
+        // 完全反了，而且顺手把管理面 QUIC（依赖 TLS 材料）也一起废掉。
+        _ => !listen_is_loopback(&cfg.server.admin_listen),
     }
 }
 
@@ -129,6 +143,20 @@ pub async fn serve_tls(
     acceptor: tokio_rustls::TlsAcceptor,
 ) -> anyhow::Result<()> {
     let app = build_router(state.clone());
+    let alt_svc = {
+        // Alt-Svc 只在"确实起了 UDP 监听"时才发：发了却没人听，浏览器会白等
+        let cfg = state.request_config().await;
+        if cfg.admin.quic {
+            let addr = if cfg.admin.quic_listen.trim().is_empty() {
+                cfg.server.admin_listen.clone()
+            } else {
+                cfg.admin.quic_listen.clone()
+            };
+            admin_alt_svc(&addr)
+        } else {
+            None
+        }
+    };
     loop {
         if state.is_draining() {
             return Ok(());
@@ -142,6 +170,7 @@ pub async fn serve_tls(
         };
         let acceptor = acceptor.clone();
         let mut app = app.clone();
+        let alt_svc_inner = alt_svc.clone();
         tokio::spawn(async move {
             let tls = match tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -157,6 +186,7 @@ pub async fn serve_tls(
                 Err(_) => return,
             };
             let io = hyper_util::rt::TokioIo::new(tls);
+            let alt_svc = alt_svc_inner.clone();
             let svc = hyper::service::service_fn(move |mut req| {
                 // 每个连接一个 ConnectInfo；axum 的 extractor 从扩展里读它。
                 // Router 的 call 要 &mut（内部有状态），而 service_fn 是 Fn，
@@ -164,7 +194,17 @@ pub async fn serve_tls(
                 use tower::ServiceExt;
                 req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
                 let app = app.clone();
-                async move { app.oneshot(req).await }
+                let alt_svc = alt_svc.clone();
+                async move {
+                    let mut resp = app.oneshot(req).await?;
+                    if let Some(v) = alt_svc {
+                        resp.headers_mut().insert(
+                            http::header::HeaderName::from_static("alt-svc"),
+                            v,
+                        );
+                    }
+                    Ok::<_, std::convert::Infallible>(resp)
+                }
             });
             let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
                 .serve_connection_with_upgrades(io, svc)
@@ -1360,6 +1400,192 @@ async fn api_tls_info(State(st): State<Arc<AppState>>) -> Json<Value> {
         o.insert("quic".into(), json!(cfg.tls.quic));
     }
     Json(v)
+}
+
+// ---------------- 证书签发 / 续期（省掉一个运维面板） ----------------
+
+#[derive(Deserialize)]
+struct CertIssueReq {
+    /// self-signed | acme | path | url
+    mode: String,
+    /// 域名或 IP；acme 必须是域名
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    cert_url: String,
+    #[serde(default)]
+    key_url: String,
+    #[serde(default)]
+    cert: String,
+    #[serde(default)]
+    key: String,
+}
+
+/// 用 certbot 的 webroot 模式申请：网关自己就能应答 /.well-known/acme-challenge，
+/// 不需要停服务、不需要额外开 80 端口的临时进程。
+async fn issue_acme(st: &Arc<AppState>, domain: &str, email: &str) -> anyhow::Result<(String, String)> {
+    if domain.parse::<std::net::IpAddr>().is_ok() {
+        anyhow::bail!("ACME 不支持纯 IP，请改用自签或上传证书");
+    }
+    let webroot = st.paths.data_dir.join("acme-webroot");
+    std::fs::create_dir_all(webroot.join(".well-known/acme-challenge"))?;
+
+    let mail = if email.trim().is_empty() { "admin@example.com" } else { email.trim() };
+    let out = tokio::process::Command::new("certbot")
+        .args([
+            "certonly",
+            "--webroot",
+            "-w",
+            &webroot.display().to_string(),
+            "--non-interactive",
+            "--agree-tos",
+            "--no-eff-email",
+            "-m",
+            mail,
+            "-d",
+            domain,
+        ])
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("执行 certbot 失败（是否已安装？）: {e}"))?;
+    if !out.status.success() {
+        let tail: String = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!("certbot 申请失败：\n{tail}");
+    }
+    let live = format!("/etc/letsencrypt/live/{domain}");
+    Ok((format!("{live}/fullchain.pem"), format!("{live}/privkey.pem")))
+}
+
+async fn api_cert_issue(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<CertIssueReq>,
+) -> Result<Json<Value>, ApiError> {
+    let mut cfg = st.snapshot().await;
+    let base = st.base_dir().to_path_buf();
+    let tls_dir = st.paths.tls_dir.clone();
+    let domain = req.domain.trim().to_string();
+
+    match req.mode.as_str() {
+        "acme" => {
+            if domain.is_empty() {
+                return Err(ApiError::bad(anyhow::anyhow!("acme 模式必须填域名")));
+            }
+            let (cert, key) = issue_acme(&st, &domain, &req.email).await.map_err(ApiError::bad)?;
+            cfg.tls.cert = cert.clone();
+            cfg.tls.key = key.clone();
+            if !cfg.tls.san.iter().any(|s| s == &domain) {
+                cfg.tls.san.push(domain.clone());
+            }
+        }
+        "self-signed" => {
+            // 清空 cert/key 让网关自己签；域名/IP 都进 SAN
+            cfg.tls.cert = String::new();
+            cfg.tls.key = String::new();
+            let name = if domain.is_empty() {
+                None
+            } else {
+                Some(domain.clone())
+            };
+            if let Some(n) = name {
+                if !cfg.tls.san.iter().any(|s| s == &n) {
+                    cfg.tls.san.push(n);
+                }
+            }
+            // 删掉旧的自签文件，强制下次启动按新 SAN 重签
+            let _ = std::fs::remove_file(tls_dir.join("dev-cert.pem"));
+            let _ = std::fs::remove_file(tls_dir.join("dev-key.pem"));
+            let _ = std::fs::remove_file(tls_dir.join("dev-cert.json"));
+        }
+        "path" => {
+            for (p, what) in [(&req.cert, "证书"), (&req.key, "私钥")] {
+                if p.trim().is_empty() {
+                    return Err(ApiError::bad(anyhow::anyhow!("{what}路径不能为空")));
+                }
+                let full = crate::config::resolve_one(p, &base);
+                if !full.exists() {
+                    return Err(ApiError::bad(anyhow::anyhow!("{what}不存在: {}", full.display())));
+                }
+            }
+            cfg.tls.cert = req.cert.clone();
+            cfg.tls.key = req.key.clone();
+        }
+        "url" => {
+            if req.cert_url.trim().is_empty() || req.key_url.trim().is_empty() {
+                return Err(ApiError::bad(anyhow::anyhow!("下载模式需要 certificate / key 两个地址")));
+            }
+            std::fs::create_dir_all(&tls_dir).ok();
+            let cert_dst = tls_dir.join("downloaded-fullchain.pem");
+            let key_dst = tls_dir.join("downloaded-privkey.pem");
+            for (url, dst) in [(&req.cert_url, &cert_dst), (&req.key_url, &key_dst)] {
+                let out = tokio::process::Command::new("curl")
+                    .args(["-fsSL", "-m", "30", "-o"])
+                    .arg(dst)
+                    .arg(url)
+                    .output()
+                    .await
+                    .map_err(|e| ApiError::bad(anyhow::anyhow!("执行 curl 失败: {e}")))?;
+                if !out.status.success() {
+                    return Err(ApiError::bad(anyhow::anyhow!("下载失败: {url}")));
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&key_dst, std::fs::Permissions::from_mode(0o600));
+            }
+            cfg.tls.cert = cert_dst.display().to_string();
+            cfg.tls.key = key_dst.display().to_string();
+        }
+        other => {
+            return Err(ApiError::bad(anyhow::anyhow!(
+                "未知模式: {other}（self-signed / acme / path / url）"
+            )))
+        }
+    }
+
+    st.apply(cfg).await.map_err(ApiError::bad)?;
+    Ok(Json(json!({
+        "ok": true,
+        "mode": req.mode,
+        // 证书热载在 TCP 侧生效；QUIC 端点是启动时固定的，得重启
+        "restart_for_quic": st.request_config().await.tls.quic,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct CertRenewReq {
+    /// acme 域名；留空则对所有已存在的 LE 证书 renew
+    #[serde(default)]
+    domain: String,
+}
+
+async fn api_cert_renew(
+    State(_st): State<Arc<AppState>>,
+    Json(req): Json<CertRenewReq>,
+) -> Result<Json<Value>, ApiError> {
+    let mut cmd = tokio::process::Command::new("certbot");
+    cmd.arg("renew");
+    if !req.domain.trim().is_empty() {
+        cmd.args(["--cert-name", req.domain.trim()]);
+    }
+    let out = cmd
+        .output()
+        .await
+        .map_err(|e| ApiError::bad(anyhow::anyhow!("执行 certbot 失败（是否已安装？）: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    Ok(Json(json!({
+        "ok": out.status.success(),
+        "stdout": stdout,
+        "stderr": stderr,
+    })))
 }
 
 #[derive(Deserialize)]

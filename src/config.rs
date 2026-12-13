@@ -273,6 +273,13 @@ pub struct AdminConfig {
     /// argon2 哈希；为空时启动会生成随机口令并打印到控制台
     #[serde(skip_serializing_if = "String::is_empty")]
     pub password_hash: String,
+    /// 管理面是否同时开 HTTP/3（UDP）。浏览器拿到 Alt-Svc 后才会升级，
+    /// 所以这个开关同时负责"起 UDP 监听"和"在 HTTPS 响应里通告 h3"。
+    #[serde(default)]
+    pub quic: bool,
+    /// 管理面 QUIC 监听地址（UDP）；留空 = 与 admin_listen 同端口
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub quic_listen: String,
     /// 管理面是否走 HTTPS：`auto`（默认）/ `on` / `off`。
     ///
     /// `auto` 的意思很具体：**管理面绑在非回环地址又没开 `tls.enabled` 时，
@@ -975,6 +982,8 @@ impl Default for AdminConfig {
             enabled: true,
             username: "admin".to_string(),
             password_hash: String::new(),
+            quic: false,
+            quic_listen: String::new(),
             tls: default_admin_tls(),
             totp_enabled: false,
             totp_algorithm: TotpAlgorithm::default(),
@@ -1399,6 +1408,20 @@ impl Config {
         if self.server.request_timeout_ms == 0 {
             errs.push("server.request_timeout_ms 必须大于 0".to_string());
         }
+        if self.admin.quic {
+            if self.admin.tls == "off" {
+                errs.push("admin.quic = true 但 admin.tls = off：HTTP/3 只能跑在 TLS 之上".to_string());
+            }
+            if !self.admin.quic_listen.trim().is_empty()
+                && self.admin.quic_listen.parse::<std::net::SocketAddr>().is_err()
+            {
+                errs.push(format!(
+                    "admin.quic_listen 不是合法地址: {}",
+                    self.admin.quic_listen
+                ));
+            }
+        }
+
         match self.admin.tls.as_str() {
             "auto" | "on" | "off" => {}
             other => errs.push(format!(

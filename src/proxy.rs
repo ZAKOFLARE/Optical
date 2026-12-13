@@ -243,6 +243,38 @@ where
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    // ---- ACME 验证路径：内建直出，不经上游 ----
+    // 放在所有闸之前是有意的：Let's Encrypt 的校验请求来自任意 IP，
+    // 被 IP 名单/WAF 拦掉就等于"证书永远签不下来"，而且报错极难定位。
+    if let Some(rest) = path.strip_prefix("/.well-known/acme-challenge/") {
+        let safe = !rest.is_empty()
+            && rest
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != ".." && seg != "." && !seg.contains('\\'));
+        if safe {
+            let file = state
+                .paths
+                .data_dir
+                .join("acme-webroot")
+                .join(".well-known")
+                .join("acme-challenge")
+                .join(rest);
+            if let Ok(tok) = tokio::fs::read_to_string(&file).await {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "text/plain")
+                    // 挑战串必须不被任何中间层缓存
+                    .header(http::header::CACHE_CONTROL, "no-store")
+                    .body(Full::new(Bytes::from(tok)).map_err(|never| match never {}).boxed())
+                    .unwrap_or_else(|_| {
+                        error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "ACME 响应构造失败", None)
+                    });
+            }
+        }
+        state.metrics.errors.fetch_add(1, Ordering::Relaxed);
+        return error_response(&state, &cfg, StatusCode::NOT_FOUND, "ACME 挑战文件不存在", Some("acme"));
+    }
+
     // ---- IP 黑白名单：数据面最前面的闸 ----
     // 放在这里是为了"被拒的请求什么都不发生"：不进 WAF、不选路、不占后端连接，
     // 但要留一条审计——谁被挡了、被哪条规则挡的，事后必须能查。

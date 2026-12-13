@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Status(st) => commands::status_cmd(args.config, st).await,
         Command::Logs(l) => commands::logs_cmd(args.config, l).await,
         Command::Setup(s) => commands::setup_cmd(args.config, s).await,
+        Command::Restore(r) => commands::restore_cmd(args.config, r).await,
         Command::Stop(s) => commands::stop_cmd(args.config, s).await,
         Command::Start(s) => commands::start_cmd(args.config, s).await,
         Command::Restart(s) => commands::restart_cmd(args.config, s).await,

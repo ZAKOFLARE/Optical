@@ -50,6 +50,8 @@ pub enum Command {
     Logs(LogsArgs),
     /// 首次配置向导：WebUI 是否绑域名、证书从哪来（申请/自签/下载/引用路径）
     Setup(SetupArgs),
+    /// 还原到初始状态（配置 / 快照 / 证书 / 日志），带确认与自动备份
+    Restore(RestoreArgs),
     /// 启动一个演示用回显上游（验证转发是否通）
     UpstreamEcho(EchoArgs),
     /// 生成/写入管理面口令（argon2 哈希）
@@ -178,6 +180,25 @@ pub struct RouteAddArgs {
     /// 转发时剥离 path_prefix
     #[arg(long)]
     pub strip_prefix: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct RestoreArgs {
+    /// 只重置配置文件（证书、日志、审计都保留）
+    #[arg(long)]
+    pub config_only: bool,
+
+    /// 连同证书一起删（下次启动重新自签/重新申请）
+    #[arg(long)]
+    pub with_certs: bool,
+
+    /// 连配置快照与审计日志一起清（真正的"回到刚装好"）
+    #[arg(long)]
+    pub all: bool,
+
+    /// 不做任何确认，直接执行（脚本用；危险）
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug, Default)]

@@ -307,6 +307,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     let admin_public = !crate::admin::listen_is_loopback(&cfg.server.admin_listen);
     // banner 与这里必须用同一份判断，否则打印的地址和实际协议会对不上
     let want_admin_tls = crate::admin::admin_wants_tls(&cfg);
+    let mut admin_material: Option<crate::tls::TlsMaterial> = None;
     let admin_tls_acceptor = if want_admin_tls {
         match crate::tls::build_acceptor(&cfg.tls, &state.paths.tls_dir, state.base_dir()) {
             Ok(m) => {
@@ -317,6 +318,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
                         "管理面未启用 tls.enabled，已自动签发自签证书改用 HTTPS（浏览器会提示不受信任，                         点「继续访问」即可；想彻底消警告就把 admin.tls 指向受信证书或开启 tls.enabled）"
                     );
                 }
+                admin_material = Some(m.clone());
                 Some(m.acceptor)
             }
             Err(e) => {
@@ -340,6 +342,46 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     // 不会有机会置 false——/api/health 里它们恒为 true，除非进程已经不在了。
     state.set_listener("gw", true);
     state.set_listener("admin", true);
+
+    // 管理面 QUIC：和网关同一条 h3 链路，只是把请求喂进管理面 Router。
+    // 只有"已经用 TLS"才有意义——h3 的握手就是 TLS1.3。
+    if cfg.admin.quic && admin_material.is_some() {
+        let m = admin_material.as_ref().unwrap();
+        let addr = if cfg.admin.quic_listen.trim().is_empty() {
+            cfg.server.admin_listen.clone()
+        } else {
+            cfg.admin.quic_listen.clone()
+        };
+        match crate::quic::server_config(
+            m.certs.clone(),
+            m.key.as_ref().clone_key(),
+            crate::tls::provider_for(&cfg.tls),
+        ) {
+            Ok(sc) => match tokio::net::UdpSocket::bind(&addr).await {
+                Ok(sock) => {
+                    state.set_listener("admin_quic", true);
+                    let st = state.clone();
+                    let router = crate::admin::build_router(state.clone());
+                    tracing::info!(addr = %addr, "管理面 QUIC 监听已启动（HTTP/3）");
+                    tokio::spawn(async move {
+                        if let Err(e) = crate::quic::serve_admin(st.clone(), sock, sc, router).await
+                        {
+                            tracing::error!(error = %e, "管理面 QUIC 监听退出");
+                        }
+                        st.set_listener("admin_quic", false);
+                    });
+                }
+                Err(e) => {
+                    state.set_listener("admin_quic", false);
+                    tracing::error!(addr = %addr, error = %e, "管理面 QUIC 端口绑定失败（UDP）");
+                }
+            },
+            Err(e) => {
+                state.set_listener("admin_quic", false);
+                tracing::error!(error = %e, "管理面 QUIC 配置构建失败");
+            }
+        }
+    }
 
     let admin_state = state.clone();
     let admin_fut = async move {
@@ -1230,6 +1272,28 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
             .unwrap_or_else(|_| crate::config::DEFAULT_ADMIN_LISTEN.to_string());
         let started = std::time::Instant::now();
         loop {
+            // 先确认自己拉起来的那个进程还在：端口上有人应答 ≠ 是我们的进程。
+            // 之前旧实例占着同一端口时，健康检查会被旧进程"代答"，部署脚本
+            // 于是以为成功了，实际新进程早就 bind 失败退出。
+            if !pid_alive(child.id()) {
+                let tail = std::fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                bail!(
+                    "{}",
+                    crate::i18n::tf(
+                        &format!("进程启动后立即退出，日志尾部：\n{tail}"),
+                        &format!("the process exited right after start; log tail://n{tail}"),
+                    )
+                );
+            }
             if health_ok(&path, &admin).await {
                 println!("{}", crate::i18n::tf(&format!("健康检查通过（{:.1}s）", started.elapsed().as_secs_f64()), &format!("health check passed ({:.1}s)", started.elapsed().as_secs_f64())));
                 return Ok(());
@@ -1809,6 +1873,39 @@ pub async fn setup_cmd(config_opt: Option<PathBuf>, args: crate::cli::SetupArgs)
         }
     }
 
+    // 4.5) 端口：默认 9100 意味着还要多开一个公网端口，
+    //      而 443/8443 往往已经在安全组里放行了——顺手问一句能省掉一堆"打不开"。
+    let cur_port = port_of(&cfg.server.admin_listen);
+    if !args.yes {
+        let pick = ask_choice(
+            "WebUI 端口要不要改成 443 或 8443？（9100 需要额外放行）",
+            "Change the WebUI port to 443 or 8443? (9100 needs an extra firewall rule)",
+            &[
+                ("keep", "保持 9100 / keep 9100"),
+                ("443", "改到 443 / use 443"),
+                ("8443", "改到 8443 / use 8443"),
+            ],
+            "keep",
+        );
+        if pick == "443" || pick == "8443" {
+            // 443 常被网关自己的 HTTPS 占着：撞了就是启动失败，必须当场讲清楚
+            let gw_port = port_of(&cfg.tls.listen);
+            if pick == gw_port && cfg.tls.enabled {
+                println!("{}", crate::i18n::tf(
+                    &format!("注意：网关 HTTPS 已占用 {gw_port}，管理面改用 {pick} 会冲突；已自动退到 8443"),
+                    &format!("note: gateway HTTPS already uses {gw_port}; falling back to 8443"),
+                ));
+                set_admin_port(&mut cfg, "8443");
+            } else {
+                set_admin_port(&mut cfg, &pick);
+            }
+            println!("{}", crate::i18n::tf(
+                &format!("WebUI 端口：{cur_port} → {}", port_of(&cfg.server.admin_listen)),
+                &format!("WebUI port: {cur_port} → {}", port_of(&cfg.server.admin_listen)),
+            ));
+        }
+    }
+
     // 5) 落盘 + 结果摘要
     cfg.save(&abs)?;
     println!();
@@ -1829,11 +1926,158 @@ pub async fn setup_cmd(config_opt: Option<PathBuf>, args: crate::cli::SetupArgs)
     Ok(())
 }
 
+/// 只换端口保留监听地址：`0.0.0.0:9100` → `0.0.0.0:443`
+fn set_admin_port(cfg: &mut Config, port: &str) {
+    let host = cfg
+        .server
+        .admin_listen
+        .rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    cfg.server.admin_listen = format!("{host}:{port}");
+}
+
 fn port_of(listen: &str) -> String {
     listen.rsplit(':').next().unwrap_or("19100").to_string()
 }
 
+// ---------------- 还原到初始状态 ----------------
+
+pub async fn restore_cmd(config_opt: Option<PathBuf>, args: crate::cli::RestoreArgs) -> Result<()> {
+    let path = crate::config::resolve_path(config_opt);
+    let abs = absolutize(&path);
+
+    if let Some(pid) = detect_running(&Some(path.clone())) {
+        bail!(
+            "{}",
+            crate::i18n::tf(
+                &format!("实例正在运行（pid {pid}），先 `optical stop` 再还原，避免它把配置又写回去"),
+                &format!("instance is running (pid {pid}); run `optical stop` first so it can't write the config back"),
+            )
+        );
+    }
+
+    let cfg = Config::load(&abs).unwrap_or_default();
+    let paths = cfg.resolve_paths(&abs);
+    let scope_all = args.all;
+    let with_certs = args.with_certs || scope_all;
+    let with_history = scope_all;
+
+    println!("{}", crate::i18n::tr(
+        "将要还原的内容：",
+        "the following will be reset:",
+    ));
+    println!("  {} {}", crate::i18n::tr("配置", "config"), abs.display());
+    if with_certs {
+        println!("  {} {}", crate::i18n::tr("证书目录", "tls dir"), paths.tls_dir.display());
+    }
+    if with_history {
+        println!("  {} {}", crate::i18n::tr("配置快照", "snapshots"), paths.config_history.display());
+        println!("  {} {}", crate::i18n::tr("审计日志", "audit log"), paths.audit_file.display());
+        println!("  {} {}", crate::i18n::tr("ACME 验证目录", "acme webroot"), paths.data_dir.join("acme-webroot").display());
+    }
+    if args.config_only {
+        println!("{}", crate::i18n::tr(
+            "（--config-only：只动配置文件，证书/日志/审计保留）",
+            "(--config-only: only the config file is touched; certs/logs/audit are kept)",
+        ));
+    }
+
+    if !args.yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "非交互环境必须加 --yes 才会执行（这是破坏性操作）",
+                    "refusing to run in a non-interactive shell without --yes (destructive)",
+                )
+            );
+        }
+        let ans = ask(
+            "确认继续？输入 yes 执行，其它任意键取消",
+            "continue? type yes to proceed, anything else cancels",
+            Some("no"),
+        )
+        .unwrap_or_else(|| "no".into());
+        if ans.trim() != "yes" {
+            println!("{}", crate::i18n::tr("已取消，什么都没改", "cancelled; nothing changed"));
+            return Ok(());
+        }
+    }
+
+    // 先备份再动手：还原是破坏性操作，"后悔药"必须自动给，而不是让用户自己想起备份
+    if abs.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak = PathBuf::from(format!("{}.bak.{ts}", abs.display()));
+        std::fs::copy(&abs, &bak).with_context(|| format!("备份配置失败: {}", bak.display()))?;
+        println!("{}", crate::i18n::tf(
+            &format!("已备份原配置 → {}", bak.display()),
+            &format!("backed up the old config → {}", bak.display()),
+        ));
+    }
+
+    // 干净的初始配置：不保留任何示例路由/站点/应用
+    crate::config::demo_config().save(&abs)?;
+    println!("{}", crate::i18n::tf(
+        &format!("配置已重置 → {}", abs.display()),
+        &format!("config reset → {}", abs.display()),
+    ));
+
+    let mut removed = 0usize;
+    if with_certs {
+        removed += remove_dir_all_count(&paths.tls_dir);
+    }
+    if with_history {
+        removed += remove_dir_all_count(&paths.config_history);
+        removed += remove_file_count(&paths.audit_file);
+        removed += remove_dir_all_count(&paths.data_dir.join("acme-webroot"));
+        // 运行期产物：pid/stop/本地令牌
+        removed += remove_file_count(&paths.data_dir.join("optical.pid"));
+        removed += remove_file_count(&paths.data_dir.join("optical.stop"));
+        removed += remove_file_count(&abs.with_extension("token"));
+    }
+    println!("{}", crate::i18n::tf(
+        &format!("已清理 {removed} 项"),
+        &format!("removed {removed} item(s)"),
+    ));
+    println!("{}", crate::i18n::tr(
+        "下次启动会生成新的管理口令并打印到控制台。",
+        "the next start will generate a new admin password and print it on the console.",
+    ));
+    Ok(())
+}
+
+fn remove_dir_all_count(p: &Path) -> usize {
+    if !p.exists() {
+        return 0;
+    }
+    match std::fs::remove_dir_all(p) {
+        Ok(_) => 1,
+        Err(e) => {
+            tracing::warn!(path = %p.display(), error = %e, "删除目录失败");
+            0
+        }
+    }
+}
+
+fn remove_file_count(p: &Path) -> usize {
+    if !p.exists() {
+        return 0;
+    }
+    match std::fs::remove_file(p) {
+        Ok(_) => 1,
+        Err(e) => {
+            tracing::warn!(path = %p.display(), error = %e, "删除文件失败");
+            0
+        }
+    }
+}
+
 pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result<()> {
+
 
     let path = crate::config::resolve_path(config_opt);
     let admin = match args.admin {

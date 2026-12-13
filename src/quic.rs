@@ -90,7 +90,102 @@ fn tune_udp_buffers(sock: &std::net::UdpSocket) {
 }
 
 /// QUIC 监听循环。UDP socket 由调用方绑好再传进来（便于统一报错文案）。
-pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::ServerConfig) -> Result<()> {
+/// HTTP/3 处理器：拿到已适配好的请求 + 对端地址，返回内部响应。
+///
+/// 网关与管理面共用同一个 accept/多路复用循环，只有"请求怎么处理"和
+/// "要不要做 WS 拦截"不同。抽成闭包是为了避免把 rs 复制两份——两份迟早走偏。
+pub type Handler = Arc<
+    dyn Fn(http::Request<H3Body>, std::net::SocketAddr, Arc<AppState>) -> BoxFuture<Response<ProxyBody>>
+        + Send
+        + Sync,
+>;
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// 数据面入口：所有 h3 请求交给 proxy::handle，和 TCP 侧完全同一条链路。
+pub async fn serve(
+    state: Arc<AppState>,
+    socket: UdpSocket,
+    server_cfg: quinn::ServerConfig,
+) -> Result<()> {
+    let cfg = state.request_config().await;
+    let clients = Clients::new(
+        cfg.server.upstream_keepalive_secs,
+        cfg.server.upstream_pool_idle_secs,
+        cfg.server.upstream_pool_max_idle,
+    );
+    let handler: Handler = Arc::new(move |req, peer, st| {
+        let clients = clients.clone();
+        Box::pin(async move { crate::proxy::handle(req, st, clients, peer, "https").await })
+    });
+    serve_with(state, socket, server_cfg, handler).await
+}
+
+/// 管理面入口：h3 请求进和管理面 TCP 完全相同的 axum Router。
+/// 登录、会话、限速、审计全都复用，不因为是 UDP 就少一层校验。
+pub async fn serve_admin(
+    state: Arc<AppState>,
+    socket: UdpSocket,
+    server_cfg: quinn::ServerConfig,
+    router: axum::Router,
+) -> Result<()> {
+    let handler: Handler = Arc::new(move |req, peer, _st| {
+        let router = router.clone();
+        Box::pin(async move {
+            use tower::ServiceExt;
+            // ConnectInfo 必须补：登录限速与审计靠它拿真实来源，漏了会全记成"未知来源"
+            let mut req = req;
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            match router.oneshot(req).await {
+                Ok(resp) => {
+                    // 管理面响应都是 JSON/小页面：整体收下来再包 Full，
+                    // 规避 axum Body 不满足 Sync 导致 boxed() 不可用的问题，
+                    // 也省掉一层流式适配的复杂度。
+                    let (parts, body) = resp.into_parts();
+                    let bytes = match http_body_util::BodyExt::collect(body).await {
+                        Ok(c) => c.to_bytes(),
+                        Err(e) => Bytes::from(format!("读取响应体失败: {e}")),
+                    };
+                    let mut out = Response::new(
+                        http_body_util::Full::new(bytes)
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    );
+                    *out.status_mut() = parts.status;
+                    *out.headers_mut() = parts.headers;
+                    out
+                }
+                Err(e) => {
+                    let msg = format!("{e}");
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(
+                            http_body_util::Full::new(Bytes::from(msg))
+                                .map_err(|never| match never {})
+                                .boxed(),
+                        )
+                        .unwrap_or_else(|_| {
+                            Response::new(
+                                http_body_util::Full::new(Bytes::new())
+                                    .map_err(|never| match never {})
+                                    .boxed(),
+                            )
+                        })
+                }
+            }
+        })
+    });
+    serve_with(state, socket, server_cfg, handler).await
+}
+
+/// 通用 HTTP/3 监听循环。
+pub async fn serve_with(
+    state: Arc<AppState>,
+    socket: UdpSocket,
+    server_cfg: quinn::ServerConfig,
+    handler: Handler,
+) -> Result<()> {
     // 收发缓冲调到 4 MiB：quinn 默认值在高 BDP 路径（跨境/移动网）上是瓶颈，
     // 而且它自己会 warn 出来。失败只告警不致命——容器里 sysctl 限死了也照样能跑。
     let std_sock = socket.into_std().context("UDP socket 转 std 失败")?;
@@ -103,13 +198,7 @@ pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::S
     )
     .context("QUIC endpoint 创建失败")?;
 
-    let cfg = state.request_config().await;
-    let clients = Clients::new(
-        cfg.server.upstream_keepalive_secs,
-        cfg.server.upstream_pool_idle_secs,
-        cfg.server.upstream_pool_max_idle,
-    );
-
+    let _ = &state;
     loop {
         // 关闭排空中停止接入新 QUIC 连接；已建立的多路复用连接继续跑完
         if state.is_draining() {
@@ -120,8 +209,8 @@ pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::S
         let Some(incoming) = endpoint.accept().await else {
             return Ok(());
         };
+        let handler = handler.clone();
         let state = state.clone();
-        let clients = clients.clone();
         tokio::spawn(async move {
             match incoming.await {
                 Ok(conn) => {
@@ -147,15 +236,15 @@ pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::S
                     loop {
                         match h3.accept().await {
                             Ok(Some(resolver)) => {
-                                let state = state.clone();
-                                let clients = clients.clone();
+                                let handler = handler.clone();
+                                let st = state.clone();
                                 tokio::spawn(async move {
                                     // h3 0.0.9 把"读请求头"拆成了单独一步：
                                     // 不在这里 await 就不会占用连接级的 accept 循环
                                     match resolver.resolve_request().await {
                                         Ok((req, stream)) => {
                                             if let Err(e) =
-                                                handle_request(req, stream, state, clients, peer).await
+                                                serve_one(req, stream, handler, peer, st).await
                                             {
                                                 tracing::debug!(%peer, error = %e, "h3 请求处理失败");
                                             }
@@ -182,12 +271,13 @@ pub async fn serve(state: Arc<AppState>, socket: UdpSocket, server_cfg: quinn::S
     }
 }
 
-async fn handle_request<S>(
+/// 单个 h3 请求：读体 → 交给 handler → 写回响应。
+async fn serve_one<S>(
     req: http::Request<()>,
     stream: h3::server::RequestStream<S, Bytes>,
-    state: Arc<AppState>,
-    clients: Clients,
+    handler: Handler,
     peer: std::net::SocketAddr,
+    state: Arc<AppState>,
 ) -> Result<()>
 where
     S: h3::quic::BidiStream<Bytes> + Send + 'static,
@@ -197,7 +287,7 @@ where
     let (mut send, recv) = stream.split();
 
     // 请求体：分成收/发两半，收的一半交给后台任务推进 mpsc，
-    // 这样 proxy::handle 拿到的仍然是一个普通 Body，不需要知道 QUIC 的存在。
+    // 这样下游拿到的仍然是一个普通 Body，不需要知道 QUIC 的存在。
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(BODY_CHANNEL);
     let mut recv = recv;
     tokio::spawn(async move {
@@ -225,9 +315,10 @@ where
     let body = H3Body { rx };
     let req = http::Request::from_parts(parts, body);
 
-    let resp = proxy::handle(req, state, clients, peer, "https").await;
+    let resp = handler(req, peer, state).await;
 
-    // WebSocket 升级在 h3 走 extended CONNECT，这里没实现；明确拒绝比挂着好。
+    // WebSocket 的 Upgrade 在 h3 里属于 extended CONNECT，网关侧不实现；
+    // 明确拒绝比挂着等超时好（管理面不会走到这里）
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let only = Response::builder()
             .status(StatusCode::NOT_IMPLEMENTED)

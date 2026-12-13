@@ -41,7 +41,26 @@ def main() -> int:
         print(f"FAIL: {len(missing)} 个 id 在 HTML 里不存在")
         return 1
 
-    print(f"OK: {len(refs)} 个引用全部有对应元素（{len(ids)} 个 id）")
+    # div 配平：少一个 </div> 不会报错，只会让整页布局默默错位
+    # （曾经因为替换掉一个 tls-up-head 开标签，让"概览"和"访问控制"叠在一起）
+    opened = len(re.findall(r"<div\b", text))
+    closed = len(re.findall(r"</div>", text))
+    if opened != closed:
+        print(f"FAIL: <div> 不配平：开 {opened} / 闭 {closed}（差 {opened - closed}）")
+        return 1
+
+    # 逐页检查：每个 section.page 内部必须自成一棵树
+    for m in re.finditer(r'<section class="page" id="([^"]+)"', text):
+        pid = m.group(1)
+        # 到本页自己的 </section> 为止：页面是兄弟节点，第一个闭合就是它
+        close = text.find("</section>", m.start())
+        body = text[m.start(): close if close != -1 else len(text)]
+        o, c = len(re.findall(r"<div\b", body)), len(re.findall(r"</div>", body))
+        if o != c:
+            print(f"FAIL: 页面 {pid} 的 div 不配平（开 {o} / 闭 {c}）")
+            return 1
+
+    print(f"OK: {len(refs)} 个引用全部有对应元素（{len(ids)} 个 id），div 配平")
     return 0
 
 
