@@ -124,7 +124,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     let tls_setup = if cfg.tls.enabled {
         match bind(&cfg.tls.listen, "HTTPS").await {
             Ok(l) => {
-                match crate::tls::build_acceptor(&cfg.tls, &state.paths.tls_dir, state.base_dir()) {
+                match crate::tls::build_acceptor(&cfg.tls, &state.paths.tls_dir, state.base_dir(), &cfg.tls_hosts()) {
                     Ok(m) => {
                         // 证书降级不是"小事一桩"：443 能服务但证件是兜底的，
                         // 得让状态页和管理面都能看见原因
@@ -181,11 +181,15 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     if let Some((listener, listener_v6, material)) = tls_setup {
         // 证书热载：续签交给 ACME 客户端，我们只负责"文件变了就重新装载"。
         // 两个监听器共用同一个 HotAcceptor，换一次两边都生效。
+        // 先让 QUIC 拿走它需要的那份材料，再 move 进 HotAcceptor
+        let quic_certs = material.certs.clone();
+        let quic_key = material.key.clone();
         let hot = std::sync::Arc::new(crate::tls::HotAcceptor::new(
             &cfg.tls,
             &state.paths.tls_dir,
             state.base_dir(),
-            material.clone(),
+            &cfg.tls_hosts(),
+            material,
         ));
         crate::tls::spawn_hot_reload(state.clone(), hot.clone());
 
@@ -199,7 +203,11 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             } else {
                 cfg.tls.quic_listen.clone()
             };
-            match quic_material(&material, &cfg.tls) {
+            match crate::quic::server_config(
+                quic_certs.clone(),
+                (*quic_key).clone_key(),
+                crate::tls::provider_for(&cfg.tls),
+            ) {
                 Ok(sc) => match tokio::net::UdpSocket::bind(&quic_addr).await {
                     Ok(sock) => {
                         tracing::info!(addr = %quic_addr, "QUIC 监听已启动（HTTP/3，强制 TLS1.3）");
@@ -309,7 +317,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     let want_admin_tls = crate::admin::admin_wants_tls(&cfg);
     let mut admin_material: Option<crate::tls::TlsMaterial> = None;
     let admin_tls_acceptor = if want_admin_tls {
-        match crate::tls::build_acceptor(&cfg.tls, &state.paths.tls_dir, state.base_dir()) {
+        match crate::tls::build_acceptor(&cfg.tls, &state.paths.tls_dir, state.base_dir(), &cfg.tls_hosts()) {
             Ok(m) => {
                 if m.self_signed {
                     tracing::warn!(

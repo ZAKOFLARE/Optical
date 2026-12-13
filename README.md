@@ -221,6 +221,28 @@ optical setup --no-webui-ssl      # 直接关掉 WebUI 的 HTTPS（admin.tls = o
 向导还会问"要不要把 WebUI 端口从 9100 改到 443/8443"——9100 往往要额外放行安全组，
 而 443/8443 通常早就开着；想改就改，撞上网关自己的 443 会自动退到 8443。
 
+### 一个实例挂多个域名（SNI 多证书）
+
+同一个 IP 上放了第二个域名，访问它必然报 `ERR_CERT_COMMON_NAME_INVALID`——
+除非服务端按 SNI 发不同证书。现在会自动装配：
+
+| 来源 | 说明 |
+| --- | --- |
+| `tls.cert/key` | 默认证书（SNI 不匹配或无 SNI 时用它） |
+| `tls.certs[]` | 显式映射，一张证书可覆盖多个域名，支持 `*.example.com` |
+| `/etc/letsencrypt/live/<域名>/` | certbot 目录约定，自动发现 |
+| `<tls_dir>/<域名>.pem` + `.key.pem` | 手动投放 |
+
+自动发现只扫"这台实例可能被访问的域名"（`sites[].hosts` + `tls.san` + `tls.certs[].domains`），
+不去遍历无关目录。网关、管理面、QUIC **共用同一个选择器**——三条腿签出不同身份是最糟的情况。
+
+### 管理面 CORS
+
+`admin.cors_origins` 默认空 = **只放行同主机的任意端口**。
+站点在 `example.com:443`、控制台在 `example.com:9100`，浏览器按端口判跨域，
+不放行的话页面里的 fetch 直接被拦。要别的来源就列出来，`*` 全放行。
+预检（OPTIONS）在最外层处理，不进鉴权——预检不带 Cookie，进鉴权只会拿到 401。
+
 ### WebUI 也要 HTTP/3
 
 `admin.quic = true`（默认跟随 admin.tls 是否启用）会给管理面开 UDP 监听，

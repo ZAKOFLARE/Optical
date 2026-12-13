@@ -86,7 +86,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/appearance/asset/{kind}", delete(api_appearance_drop))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
-    public.merge(protected).fallback(not_found).with_state(state)
+    public
+        .merge(protected)
+        .fallback(not_found)
+        // CORS 必须在最外层：预检请求不带 Cookie，若先进 require_auth 会被 401，
+        // 浏览器拿不到 Allow-* 头就直接判定跨域失败。
+        .layer(axum::middleware::from_fn_with_state(state.clone(), cors_mw))
+        .with_state(state)
 }
 
 pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Result<()> {
@@ -211,6 +217,124 @@ pub async fn serve_tls(
                 .await;
         });
     }
+}
+
+// ---------- CORS ----------
+
+/// 取 origin 里的主机名（忽略协议与端口）。
+/// 手写而不引 url crate：这里只需要"两个 origin 是不是同一台主机"这一个判断。
+fn origin_host(origin: &str) -> Option<String> {
+    let rest = origin.split_once("://").map(|(_, r)| r).unwrap_or(origin);
+    let host = rest.split('/').next()?;
+    // IPv6 字面量形如 [::1]:9100
+    let host = if host.starts_with('[') {
+        host.split(']').next()?.trim_start_matches('[').to_string()
+    } else {
+        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host).to_string()
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+/// 判断某个 Origin 是否允许访问管理面。
+///
+/// 规则（任一命中即放行）：
+/// 1. `cors_origins` 里有 `*`
+/// 2. `cors_origins` 里精确列了这个 origin
+/// 3. **同主机任意端口**：站点在 :443、控制台在 :9100 是常态，
+///    而浏览器按 origin（协议+主机+端口）判跨域，不做这一条就等于
+///    "自己的站点调自己的 API 还要挨 CORS 拦"
+fn cors_allowed(list: &[String], origin: &str, req_host: Option<&str>) -> bool {
+    if list.iter().any(|v| v.trim() == "*") {
+        return true;
+    }
+    let o = origin.trim().trim_end_matches('/');
+    if list.iter().any(|v| v.trim().trim_end_matches('/') == o) {
+        return true;
+    }
+    match (origin_host(o), req_host.and_then(origin_host)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+async fn cors_mw(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let cfg = st.snapshot().await;
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let allowed = match (&origin, cfg.admin.cors_origins.as_slice()) {
+        (Some(o), list) => cors_allowed(list, o, host.as_deref()),
+        (None, _) => false,
+    };
+
+    let preflight = req.method() == http::Method::OPTIONS
+        && req.headers().contains_key("access-control-request-method");
+
+    if preflight {
+        // 预检直接答，不进业务逻辑：它本来就没有 Cookie、也不需要鉴权
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if allowed {
+            let o = origin.clone().unwrap_or_default();
+            add_cors_headers(resp.headers_mut(), &o);
+            resp.headers_mut().insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+            );
+            // 回显请求要用的头，省得每加一个自定义头就得改一遍服务端
+            if let Some(want) = req
+                .headers()
+                .get("access-control-request-headers")
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Ok(v) = HeaderValue::from_str(want) {
+                    resp.headers_mut()
+                        .insert(header::ACCESS_CONTROL_ALLOW_HEADERS, v);
+                }
+            }
+            resp.headers_mut().insert(
+                header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("600"),
+            );
+        }
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    if allowed {
+        if let Some(o) = origin {
+            add_cors_headers(resp.headers_mut(), &o);
+        }
+    }
+    resp
+}
+
+fn add_cors_headers(h: &mut HeaderMap, origin: &str) {
+    if let Ok(v) = HeaderValue::from_str(origin) {
+        // 回显具体 Origin 而不是 "*"：带 credentials 的响应不允许 "*"
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        HeaderValue::from_static("true"),
+    );
+    // 同一 URL 对不同 Origin 返回不同头，缓存必须按 Origin 分桶
+    h.append(header::VARY, HeaderValue::from_static("Origin"));
 }
 
 // ---------- 认证 ----------
@@ -2477,5 +2601,42 @@ pub fn ensure_admin_password(cfg: &mut AdminConfig) -> Option<String> {
             tracing::error!(error = %e, "生成管理面口令失败");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+
+    #[test]
+    fn same_host_any_port_is_allowed() {
+        // 站点 :443 与控制台 :9100 是不同 origin，但同主机——这是我们的主场景
+        assert!(cors_allowed(&[], "https://example.com", Some("example.com:9100")));
+        assert!(cors_allowed(&[], "https://example.com:8443", Some("example.com")));
+        assert!(cors_allowed(&[], "http://example.com", Some("example.com:9100")));
+    }
+
+    #[test]
+    fn foreign_host_is_denied_by_default() {
+        assert!(!cors_allowed(&[], "https://evil.com", Some("example.com:9100")));
+        assert!(!cors_allowed(&[], "https://sub.example.com", Some("example.com:9100")));
+    }
+
+    #[test]
+    fn explicit_list_and_wildcard() {
+        let list = vec!["https://dash.zakoflare.com".to_string()];
+        assert!(cors_allowed(&list, "https://dash.zakoflare.com", Some("other.host:9100")));
+        // 后缀伪装不能过：字符串比较必须是完整 origin
+        assert!(!cors_allowed(&list, "https://dash.zakoflare.com.evil.com", Some("x")));
+
+        let star = vec!["*".to_string()];
+        assert!(cors_allowed(&star, "https://anything.example", Some("x")));
+    }
+
+    #[test]
+    fn ipv6_and_ports_are_parsed() {
+        assert_eq!(origin_host("https://[::1]:9100").as_deref(), Some("::1"));
+        assert_eq!(origin_host("https://a.b:443/x").as_deref(), Some("a.b"));
+        assert_eq!(origin_host("a.b").as_deref(), Some("a.b"));
     }
 }

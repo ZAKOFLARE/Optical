@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::pki_types::CertificateDer;
+use tokio_rustls::rustls::sign::CertifiedKey;
 use tokio_rustls::rustls::ServerConfig as RustlsConfig;
 use tokio_rustls::TlsAcceptor;
 
@@ -36,6 +37,11 @@ pub fn install_crypto_provider() {
 #[derive(Clone)]
 pub struct TlsMaterial {
     pub acceptor: TlsAcceptor,
+    /// 按 SNI 选证书的选择器。网关、管理面、QUIC 三处必须共用同一份，
+    /// 否则同一个域名在 TCP 与 UDP 上会拿到不同身份（浏览器会认为被劫持）。
+    pub resolver: std::sync::Arc<SniResolver>,
+    /// 实际装配进选择器的域名（诊断/UI 用）
+    pub covered: Vec<String>,
     /// 同一对材料也给 QUIC 用：TCP 与 UDP 必须签同一张证书，
     /// 否则浏览器在 h3 升级时看到的是"换了个身份"。
     pub certs: Vec<CertificateDer<'static>>,
@@ -52,7 +58,12 @@ pub struct TlsMaterial {
 
 /// `tls_dir` 是自签证书的落盘目录（来自 `[paths] tls_dir`），
 /// `base_dir` 用于解析配置里的相对证书路径（以配置文件所在目录为准）。
-pub fn build_acceptor(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> Result<TlsMaterial> {
+pub fn build_acceptor(
+    cfg: &TlsConfig,
+    tls_dir: &Path,
+    base_dir: &Path,
+    hosts: &[String],
+) -> Result<TlsMaterial> {
     install_crypto_provider();
 
     let dir = tls_dir.to_path_buf();
@@ -117,12 +128,16 @@ pub fn build_acceptor(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path) -> Resul
         }
     };
 
-    let server = build_config(cfg, &cert_pem, &key_pem)?;
-    // 单独再解析一次拿原始材料：build_config 内部把 certs/key move 进了 rustls 配置
+    // 先按 SNI 装好多证书，再用它建配置；单证书路径也走这里（default 就是它）
+    let (resolver, covered) = build_resolver(cfg, &cert_pem, &key_pem, &dir, base_dir, hosts)?;
+    let server = build_config_with_resolver(cfg, resolver.clone())?;
+    // 单独再解析一次拿原始材料：QUIC 侧要用同一份默认证书
     let (certs, key) = parse_material(&cert_pem, &key_pem)?;
 
     Ok(TlsMaterial {
         acceptor: TlsAcceptor::from(Arc::new(server)),
+        resolver,
+        covered,
         certs,
         key: std::sync::Arc::new(key),
         cert_path,
@@ -268,6 +283,194 @@ fn parse_material(
     Ok((certs, key))
 }
 
+/// 按 SNI 选证书。
+///
+/// 没有它的时候，一个实例只能挂一张证书：同一个 IP 上放了第二个域名，
+/// 访问它就必然报 ERR_CERT_COMMON_NAME_INVALID——而"一张证书一个域名"
+/// 在多站点场景下根本不成立。
+#[derive(Debug)]
+pub struct SniResolver {
+    by_name: std::collections::HashMap<String, std::sync::Arc<CertifiedKey>>,
+    wildcard: Vec<(String, std::sync::Arc<CertifiedKey>)>,
+    default: std::sync::Arc<CertifiedKey>,
+}
+
+impl tokio_rustls::rustls::server::ResolvesServerCert for SniResolver {
+    fn resolve(
+        &self,
+        hello: tokio_rustls::rustls::server::ClientHello<'_>,
+    ) -> Option<std::sync::Arc<CertifiedKey>> {
+        // 没有 SNI（直接用 IP 访问、老客户端）必须回落到默认证书：
+        // 返回 None 会让 rustls 直接发 access_denied，连错误页都出不来。
+        let Some(sni) = hello.server_name() else {
+            return Some(self.default.clone());
+        };
+        let name = sni.to_ascii_lowercase();
+        if let Some(ck) = self.by_name.get(&name) {
+            return Some(ck.clone());
+        }
+        // 泛域名：*.example.com 覆盖 a.example.com（不覆盖 example.com 本身）
+        for (suffix, ck) in &self.wildcard {
+            if let Some(rest) = name.strip_suffix(suffix) {
+                if !rest.is_empty() && !rest.contains('.') {
+                    return Some(ck.clone());
+                }
+            }
+        }
+        // 没匹配上就回落到默认证书：宁可让浏览器看到"名字不符"，
+        // 也不要在这时候直接拒绝握手（那连错误页都加载不出来）
+        Some(self.default.clone())
+    }
+}
+
+/// 把 PEM 装成 rustls 能用的 CertifiedKey（含私钥与签名算法探测）。
+fn load_certified(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<std::sync::Arc<CertifiedKey>> {
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
+    let (certs, key) = parse_material(cert_pem, key_pem)?;
+    let signing = aws_lc_rs::sign::any_supported_type(&key)
+        .map_err(|e| anyhow::anyhow!("私钥类型不受支持: {e}"))?;
+    Ok(std::sync::Arc::new(CertifiedKey::new(certs, signing)))
+}
+
+/// 组装 SNI 选择器。
+///
+/// 证书来源（后者不覆盖前者，按域名去重）：
+/// 1. `tls.cert/key` —— 默认证书
+/// 2. `tls.certs[]` —— 显式映射（一张证书可覆盖多个域名，支持泛域名）
+/// 3. `/etc/letsencrypt/live/<域名>/` —— certbot 的目录约定，自动发现
+/// 4. `<tls_dir>/<域名>.pem` + `<tls_dir>/<域名>.key.pem` —— 手动投放
+///
+/// hosts 是"这台实例可能被哪些域名访问"，来自 sites[].hosts + tls.san。
+fn build_resolver(
+    cfg: &TlsConfig,
+    default_cert: &str,
+    default_key: &str,
+    tls_dir: &Path,
+    base_dir: &Path,
+    hosts: &[String],
+) -> Result<(std::sync::Arc<SniResolver>, Vec<String>)> {
+    let default = load_certified(default_cert, default_key)?;
+    let mut by_name: std::collections::HashMap<String, std::sync::Arc<CertifiedKey>> =
+        std::collections::HashMap::new();
+    let mut wildcard: Vec<(String, std::sync::Arc<CertifiedKey>)> = Vec::new();
+    let mut covered: Vec<String> = Vec::new();
+
+    fn add(
+        names: &[String],
+        ck: &std::sync::Arc<CertifiedKey>,
+        by_name: &mut std::collections::HashMap<String, std::sync::Arc<CertifiedKey>>,
+        wildcard: &mut Vec<(String, std::sync::Arc<CertifiedKey>)>,
+        covered: &mut Vec<String>,
+    ) {
+        for n in names {
+            let n = n.trim().to_ascii_lowercase();
+            if n.is_empty() {
+                continue;
+            }
+            if let Some(suffix) = n.strip_prefix("*.") {
+                // 存成 ".example.com"，比对时用 strip_suffix
+                wildcard.push((format!(".{suffix}"), ck.clone()));
+                covered.push(n.clone());
+            } else if by_name.insert(n.clone(), ck.clone()).is_none() {
+                covered.push(n.clone());
+            }
+        }
+    }
+
+    // 2) 显式映射
+    for e in &cfg.certs {
+        if e.cert.trim().is_empty() || e.key.trim().is_empty() {
+            continue;
+        }
+        let cp = crate::config::resolve_one(&e.cert, base_dir);
+        let kp = crate::config::resolve_one(&e.key, base_dir);
+        match (
+            std::fs::read_to_string(&cp),
+            std::fs::read_to_string(&kp),
+        ) {
+            (Ok(c), Ok(k)) => match load_certified(&c, &k) {
+                Ok(ck) => add(&e.domains, &ck, &mut by_name, &mut wildcard, &mut covered),
+                Err(err) => tracing::warn!(cert = %cp.display(), error = %err, "显式证书装载失败，已跳过"),
+            },
+            _ => tracing::warn!(cert = %cp.display(), "显式证书文件读不到，已跳过"),
+        }
+    }
+
+    // 3)/4) 自动发现：只认 hosts 里出现过的域名，避免去扫无关目录
+    for host in hosts {
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() || by_name.contains_key(&host) {
+            continue;
+        }
+        // 泛域名 host 没法直接找 live 目录，跳过（用 tls.certs 显式配）
+        if host.starts_with("*.") {
+            continue;
+        }
+        let candidates = [
+            (
+                PathBuf::from(format!("/etc/letsencrypt/live/{host}/fullchain.pem")),
+                PathBuf::from(format!("/etc/letsencrypt/live/{host}/privkey.pem")),
+            ),
+            (
+                tls_dir.join(format!("{host}.pem")),
+                tls_dir.join(format!("{host}.key.pem")),
+            ),
+        ];
+        for (cp, kp) in candidates {
+            if !cp.exists() || !kp.exists() {
+                continue;
+            }
+            match (
+                std::fs::read_to_string(&cp),
+                std::fs::read_to_string(&kp),
+            ) {
+                (Ok(c), Ok(k)) => match load_certified(&c, &k) {
+                    Ok(ck) => {
+                        add(&[host.clone()], &ck, &mut by_name, &mut wildcard, &mut covered);
+                        break;
+                    }
+                    Err(err) => tracing::warn!(cert = %cp.display(), error = %err, "自动发现的证书装载失败"),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    if !covered.is_empty() {
+        tracing::info!(domains = ?covered, "已启用按 SNI 多证书装配");
+    }
+    Ok((
+        std::sync::Arc::new(SniResolver { by_name, wildcard, default }),
+        covered,
+    ))
+}
+
+/// 用 SNI 选择器构建服务端配置（生产路径）。
+fn build_config_with_resolver(
+    cfg: &TlsConfig,
+    resolver: std::sync::Arc<SniResolver>,
+) -> Result<RustlsConfig> {
+    const TLS13_ONLY: &[&tokio_rustls::rustls::SupportedProtocolVersion] =
+        &[&tokio_rustls::rustls::version::TLS13];
+    const TLS12_AND_13: &[&tokio_rustls::rustls::SupportedProtocolVersion] = &[
+        &tokio_rustls::rustls::version::TLS13,
+        &tokio_rustls::rustls::version::TLS12,
+    ];
+    let versions = if cfg.min_version == "1.3" {
+        TLS13_ONLY
+    } else {
+        TLS12_AND_13
+    };
+    Ok(RustlsConfig::builder_with_provider(provider_for(cfg))
+        .with_protocol_versions(versions)
+        .context("协议版本配置失败")?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver))
+}
+
 fn build_config(cfg: &TlsConfig, cert_pem: &str, key_pem: &str) -> Result<RustlsConfig> {
     let (certs, key) = parse_material(cert_pem, key_pem)?;
 
@@ -330,10 +533,20 @@ pub struct HotAcceptor {
     self_signed: std::sync::atomic::AtomicBool,
     /// 配置里是否显式指定了证书
     configured: bool,
+    /// 这台实例可能被哪些域名访问（SNI 装配要重新扫一遍这些域名）
+    hosts: Vec<String>,
+    /// 启动时实际装配成功的域名（诊断用）
+    covers: Vec<String>,
 }
 
 impl HotAcceptor {
-    pub fn new(cfg: &TlsConfig, tls_dir: &Path, base_dir: &Path, m: TlsMaterial) -> Self {
+    pub fn new(
+        cfg: &TlsConfig,
+        tls_dir: &Path,
+        base_dir: &Path,
+        hosts: &[String],
+        m: TlsMaterial,
+    ) -> Self {
         let configured = !(cfg.cert.trim().is_empty() || cfg.key.trim().is_empty());
         let watch = if configured {
             vec![
@@ -353,6 +566,8 @@ impl HotAcceptor {
             fp: std::sync::Mutex::new(String::new()),
             self_signed: std::sync::atomic::AtomicBool::new(m.self_signed),
             configured,
+            hosts: hosts.to_vec(),
+            covers: m.covered.clone(),
         };
         // 基线必须在**建对象时**就取，不能留到第一次检查：
         // 启动后到第一次检查之间的 20 秒里，ACME 客户端完全可能已经把文件换了，
@@ -404,7 +619,7 @@ impl HotAcceptor {
             }
         }
 
-        match build_acceptor(&self.cfg, &self.tls_dir, &self.base_dir) {
+        match build_acceptor(&self.cfg, &self.tls_dir, &self.base_dir, &self.hosts) {
             Ok(m) => {
                 // 配置了真证书，但这次装出来的是自签 —— 说明新文件读不了或对不上，
                 // 典型场景是 ACME 客户端正写到一半。保留旧证书，下一轮再看。
@@ -1026,7 +1241,7 @@ mod tests {
         cfg.key = "/nonexistent/key.pem".into();
         cfg.degrade = "self-signed".into();
 
-        let m = build_acceptor(&cfg, &dir, &dir).expect("证书坏了也要能起来");
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).expect("证书坏了也要能起来");
         assert!(m.self_signed, "应退回自签");
         assert!(m.degraded.is_some(), "必须留下降级原因，否则又在让人猜");
         assert!(m.degraded.unwrap().contains("证书"), "原因要说清是证书的问题");
@@ -1042,7 +1257,7 @@ mod tests {
         cfg.cert = "/nonexistent/cert.pem".into();
         cfg.key = "/nonexistent/key.pem".into();
         cfg.degrade = "strict".into();
-        match build_acceptor(&cfg, &dir, &dir) {
+        match build_acceptor(&cfg, &dir, &dir, &[]) {
             Ok(_) => panic!("strict 模式下不该起得来"),
             Err(e) => assert!(format!("{e:#}").contains("strict"), "{e:#}"),
         }
@@ -1063,7 +1278,7 @@ mod tests {
         cfg.cert = dir.join("c.pem").display().to_string();
         cfg.key = dir.join("k.pem").display().to_string();
         cfg.degrade = "self-signed".into();
-        let m = build_acceptor(&cfg, &dir, &dir).expect("降级模式下仍要能起来");
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).expect("降级模式下仍要能起来");
         assert!(m.degraded.is_some(), "错配要给出原因");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1078,7 +1293,7 @@ mod tests {
         cfg.enabled = true;
         cfg.cert = dir.join("c.pem").display().to_string();
         cfg.key = dir.join("k.pem").display().to_string();
-        let m = build_acceptor(&cfg, &dir, &dir).unwrap();
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
         assert!(!m.self_signed);
         assert!(m.degraded.is_none());
         std::fs::remove_dir_all(&dir).ok();
@@ -1109,8 +1324,8 @@ mod tests {
         cfg.cert = dir.join("c.pem").display().to_string();
         cfg.key = dir.join("k.pem").display().to_string();
 
-        let m = build_acceptor(&cfg, &dir, &dir).unwrap();
-        let hot = HotAcceptor::new(&cfg, &dir, &dir, m);
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        let hot = HotAcceptor::new(&cfg, &dir, &dir, &[], m);
         assert!(hot.maybe_reload().is_none(), "第一次只建基线，不做替换");
 
         // 模拟 ACME 客户端换上新证书
@@ -1136,8 +1351,8 @@ mod tests {
         cfg.key = dir.join("k.pem").display().to_string();
         cfg.degrade = "self-signed".into();
 
-        let m = build_acceptor(&cfg, &dir, &dir).unwrap();
-        let hot = HotAcceptor::new(&cfg, &dir, &dir, m);
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        let hot = HotAcceptor::new(&cfg, &dir, &dir, &[], m);
         hot.maybe_reload();
         let before = hot.acceptor();
 
@@ -1236,7 +1451,7 @@ mod tests {
             key: String::new(),
             ..Default::default()
         };
-        let m = build_acceptor(&cfg, &dir, &dir).unwrap();
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
         assert!(m.self_signed);
         assert!(m.cert_path.unwrap().exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1251,7 +1466,7 @@ mod tests {
             min_version: "1.3".into(),
             ..Default::default()
         };
-        let m = build_acceptor(&cfg, &dir, &dir).unwrap();
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
         assert_eq!(m.versions, "TLS 1.3");
         let _ = std::fs::remove_dir_all(&dir);
     }

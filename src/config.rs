@@ -218,6 +218,13 @@ pub struct TlsConfig {
     /// QUIC 监听地址（UDP）。留空 = 与 `listen` 同端口换成 UDP
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub quic_listen: String,
+    /// 多域名证书映射：同一个实例上挂多个域名时，按 SNI 选证书。
+    ///
+    /// 不配也行——启动时会自动扫 `/etc/letsencrypt/live/<域名>/`，
+    /// 只要域名出现在 sites/tls.san 里就自动装配。这个字段是给
+    /// "证书不在 LE 目录、或者一张证书要覆盖多个域名"的场景兜底。
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub certs: Vec<TlsCertEntry>,
     /// Alt-Svc 的缓存期（秒）。太长会让客户端在关掉 QUIC 后还往 UDP 打很久，
     /// 太短则每次都要重新探一遍。默认 1 天；设 0 = 不主动通告 h3。
     #[serde(default = "default_alt_svc_ma")]
@@ -289,6 +296,15 @@ pub struct AdminConfig {
     /// 回环地址保持跟随 `tls.enabled`（本机调试别整活）。
     #[serde(default = "default_admin_tls")]
     pub tls: String,
+    /// 允许跨域访问管理面 API 的来源。
+    ///
+    /// 默认空 = **只放行同主机的任意端口**：站点在 `example.com:443`、
+    /// 控制台在 `example.com:9100`，端口不同浏览器就判为跨域，
+    /// 不放行的话页面里的 fetch 会直接被 CORS 拦掉。
+    /// 需要别的来源就显式列出；写 `*` 全放行（会话 cookie 走 credentials，
+    /// 这种情况下仍会回显具体 Origin 而不是字面量 `*`）。
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub cors_origins: Vec<String>,
     /// 是否启用 TOTP 二次验证
     pub totp_enabled: bool,
     /// TOTP 的 HMAC 摘要：sha1 / sha256 / sha512。
@@ -384,6 +400,16 @@ pub struct ResolvedPaths {
     pub audit_file: PathBuf,
     pub tls_dir: PathBuf,
     pub error_pages_dir: PathBuf,
+}
+
+/// 一张证书 + 它负责的域名列表。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TlsCertEntry {
+    /// 这张证书覆盖的域名（支持泛域名 `*.example.com`）
+    pub domains: Vec<String>,
+    pub cert: String,
+    pub key: String,
 }
 
 /// 自定义错误页：目录优先（`<status>.html`），其次内联模板，最后内置模板。
@@ -968,6 +994,7 @@ impl Default for TlsConfig {
             http_redirect: false,
             quic: false,
             quic_listen: String::new(),
+            certs: Vec::new(),
             alt_svc_max_age: default_alt_svc_ma(),
             degrade: default_tls_degrade(),
             session_cache_size: default_tls_session_cache(),
@@ -985,6 +1012,7 @@ impl Default for AdminConfig {
             quic: false,
             quic_listen: String::new(),
             tls: default_admin_tls(),
+            cors_origins: Vec::new(),
             totp_enabled: false,
             totp_algorithm: TotpAlgorithm::default(),
             totp_secret: String::new(),
@@ -1312,6 +1340,36 @@ impl Config {
         let cfg: Config =
             toml::from_str(&raw).with_context(|| format!("解析 TOML 失败: {}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// 这台实例可能被哪些域名访问：sites 里的 hosts + tls.san + tls.certs 里声明的域名。
+    /// SNI 多证书装配靠它决定"去哪些目录找证书"，所以必须覆盖全部入口，
+    /// 漏一个就等于那个域名永远拿不到自己的证书。
+    pub fn tls_hosts(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        for s in &self.sites {
+            for h in &s.hosts {
+                let h = h.trim().to_ascii_lowercase();
+                if !h.is_empty() && h != "*" && !v.contains(&h) {
+                    v.push(h);
+                }
+            }
+        }
+        for h in &self.tls.san {
+            let h = h.trim().to_ascii_lowercase();
+            if !h.is_empty() && !v.contains(&h) {
+                v.push(h);
+            }
+        }
+        for c in &self.tls.certs {
+            for h in &c.domains {
+                let h = h.trim().to_ascii_lowercase();
+                if !h.is_empty() && !v.contains(&h) {
+                    v.push(h);
+                }
+            }
+        }
+        v
     }
 
     pub fn to_toml(&self) -> String {

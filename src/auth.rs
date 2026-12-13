@@ -541,6 +541,7 @@ mod tests {
             failed_window_secs: 60,
             single_session: false,
             tls: "auto".into(),
+            cors_origins: Vec::new(),
             quic: false,
             quic_listen: String::new(),
         }
