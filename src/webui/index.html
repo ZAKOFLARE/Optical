@@ -2386,13 +2386,30 @@
     range: Number(localStorage.getItem("optical.range")) || 3600
   };
 
-  // 秒 → "15 秒 / 5 分 / 1 小时 / 1 天"
+  // 秒 → "15 秒" / "5 分 20 秒" / "1 小时 30 分" / "2 天 3 小时"
+  // 不能直接写 secs/60：降采样后的桶宽是 5→10→20→…→320 这种非整分钟值，
+  // 除出来就是 5.333333333333333 分——图例里挂一串浮点数，谁看谁皱眉。
+  // 规则：最多给两个相邻单位、全是整数；进位靠四舍五入后归一（59.6 分 → 1 小时）。
   function spanText(secs){
     var zh = lang === "zh";
-    if (secs < 60) return secs + (zh ? " 秒" : "s");
-    if (secs < 3600) return (secs / 60) + (zh ? " 分" : "min");
-    if (secs < 86400) return (secs / 3600) + (zh ? " 小时" : "h");
-    return (secs / 86400) + (zh ? " 天" : "d");
+    secs = Math.max(0, Math.round(Number(secs) || 0));
+    function u(n, z, e){ return n + (zh ? " " + z : e); }
+    if (secs < 60) return u(secs, "秒", "s");
+    if (secs < 3600) {
+      var m = Math.floor(secs / 60), r = secs % 60;
+      if (r === 0) return u(m, "分", "min");
+      return zh ? (m + " 分 " + r + " 秒") : (m + " min " + r + " s");
+    }
+    if (secs < 86400) {
+      var h = Math.floor(secs / 3600), m2 = Math.round((secs % 3600) / 60);
+      if (m2 === 60) { h += 1; m2 = 0; }
+      if (m2 === 0) return u(h, "小时", "h");
+      return zh ? (h + " 小时 " + m2 + " 分") : (h + " h " + m2 + " min");
+    }
+    var d = Math.floor(secs / 86400), h2 = Math.round((secs % 86400) / 3600);
+    if (h2 === 24) { d += 1; h2 = 0; }
+    if (h2 === 0) return u(d, "天", "d");
+    return zh ? (d + " 天 " + h2 + " 小时") : (d + " d " + h2 + " h");
   }
   var state = {
     cfg:null, status:null, metrics:null, history:null, snapshots:[], audit:[],
