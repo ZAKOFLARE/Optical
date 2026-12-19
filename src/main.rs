@@ -11,6 +11,7 @@
 mod admin;
 mod appearance;
 mod apps;
+mod forward;
 mod auth;
 mod backends;
 mod cache;

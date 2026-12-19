@@ -948,6 +948,14 @@ where
         path: &path,
     };
     let mut decision = resolve(&cfg, &info, &SingleUpstream);
+    // 路由维度标签：命中路由用路由名；没命中路由但命中了自定义规则时记 `rule:<名字>`。
+    // 以前统统一律 `default`，规则改回源/缓存/压缩的流量全堆在 default 里，
+    // 排行榜上看不出是哪条规则在干活，也分不清"真默认上游"和"规则接管"。
+    let route_label: String = match decision.route_name.as_deref() {
+        Some(n) => n.to_string(),
+        None if !rule_route.is_empty() => rule_route.clone(),
+        None => "default".to_string(),
+    };
     let route: Option<RouteConfig> = decision
         .route_name
         .as_deref()
@@ -1058,7 +1066,7 @@ where
             let mut hm = headers;
             if cfg.expose_debug_headers() {
                 hm.insert(HeaderName::from_static("x-optical-cache"), HeaderValue::from_static("HIT"));
-                if let Ok(v) = HeaderValue::from_str(decision.route_name.as_deref().unwrap_or("default")) {
+                if let Ok(v) = HeaderValue::from_str(route_label.as_str()) {
                     hm.insert(HeaderName::from_static("x-optical-route"), v);
                 }
             }
@@ -1069,7 +1077,7 @@ where
                 crate::stats::ReqDims {
                     // 走默认上游时也要有名字：留空会让"路由"这一栏只剩 `-`，
                     // 分不清"没配路由"和"配了但没命中"
-                    route: decision.route_name.as_deref().unwrap_or("default"),
+                    route: route_label.as_str(),
                     backend: "",
                     host: original_host.as_deref().unwrap_or(""),
                 },
@@ -1131,7 +1139,7 @@ where
             &ua,
             &ip_str,
             &host_str,
-            Some(decision.route_name.as_deref().unwrap_or("default")),
+            Some(route_label.as_str()),
             StatusCode::BAD_GATEWAY,
             "上游地址解析失败",
         );
@@ -1146,7 +1154,7 @@ where
                 &ua,
                 &ip_str,
                 &host_str,
-                Some(decision.route_name.as_deref().unwrap_or("default")),
+                Some(route_label.as_str()),
                 StatusCode::BAD_GATEWAY,
                 "上游缺少 host",
             )
@@ -1209,7 +1217,7 @@ where
                 &ua,
                 &ip_str,
                 &host_str,
-                Some(decision.route_name.as_deref().unwrap_or("default")),
+                Some(route_label.as_str()),
                 StatusCode::BAD_GATEWAY,
                 {
                     // e 里可能带着源站 URI，只进日志，别回给客户端
@@ -1262,7 +1270,7 @@ where
                 &ua,
                 &ip_str,
                 &host_str,
-                Some(decision.route_name.as_deref().unwrap_or("default")),
+                Some(route_label.as_str()),
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("上游超时（{} ms）", timeout_ms),
             )
@@ -1276,7 +1284,7 @@ where
                 &ua,
                 &ip_str,
                 &host_str,
-                Some(decision.route_name.as_deref().unwrap_or("default")),
+                Some(route_label.as_str()),
                 StatusCode::BAD_GATEWAY,
                 {
                     // 源站地址只写日志给运维排查，绝不进错误页——错误页面向客户端，
@@ -1471,7 +1479,7 @@ where
                                 &ip_str,
                                 status.as_u16(),
                                 crate::stats::ReqDims {
-                                    route: decision.route_name.as_deref().unwrap_or("default"),
+                                    route: route_label.as_str(),
                                     backend: backend_name.as_deref().unwrap_or(""),
                                     host: original_host.as_deref().unwrap_or(""),
                                 },
@@ -1514,7 +1522,7 @@ where
         &ip_str,
         status.as_u16(),
         crate::stats::ReqDims {
-            route: decision.route_name.as_deref().unwrap_or("default"),
+            route: route_label.as_str(),
             backend: backend_name.as_deref().unwrap_or(""),
             host: original_host.as_deref().unwrap_or(""),
         },
@@ -1523,7 +1531,7 @@ where
 
     tracing::debug!(
         peer = %peer,
-        route = decision.route_name.as_deref().unwrap_or("default"),
+        route = route_label.as_str(),
         upstream = %authority,
         %path,
         status = status.as_u16(),

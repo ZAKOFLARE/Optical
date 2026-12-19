@@ -238,6 +238,16 @@ audit_max_bytes = 4194304            # 审计日志总字节上限（约 4 MiB�
 # restart = true           # 异常退出后自动重启（短时间反复退出会暂停 5 秒再试）
 # autostart = true         # 网关启动时自动拉起
 
+# ---------- L4 端口转发（TCP / UDP 反向代理） ----------
+# 只搬字节、不解析 HTTP，不经过 WAF / 自定义规则 / 缓存 / 站点；适合数据库、Redis、SSH、
+# 游戏服、DNS 这类非 HTTP 服务。监听地址必须是 IP:端口（不能和 server/admin/tls 监听撞车）。
+# [[forwards]]
+# name = "mysql"
+# enabled = true
+# protocol = "tcp"          # tcp | udp | both
+# listen = "0.0.0.0:3306"   # 对外监听
+# target = "127.0.0.1:3306" # 目标 host:端口（支持域名，每连接解析）
+
 # ---------- 响应压缩 ----------
 # 只压"确定值得压"的东西：文本类、长度已知、落在区间内、上游没压过。
 # 上游已经带 Content-Encoding 就原样透传——二次压缩只会更大更慢。
@@ -254,9 +264,12 @@ level = 5          # 1..9；brotli 会折半使用（9 档在网关上会把 CPU
 # 不写进配置——配置里存路径迟早和磁盘对不上（删了文件、迁了目录），
 # 界面就会指着一个不存在的名字。
 [appearance]
-enabled = false     # 上传过图片或改过颜色后会自动置 true
+enabled = false     # 上传过图片/CSS 或改过颜色后会自动置 true
 accent = "#0052d9"  # 主题色 #rrggbb；深浅两档由它推出来
 chart_style = "line" # line | bar
+gzip = true         # 个性化资源（品牌 SVG、自定义 CSS 等文本资源）用 gzip 传输；png/jpg 本身已压缩不再压
+# 自定义 CSS 与四张品牌图都落在 <data_dir>/branding/（custom.css、bg.*、login.* …），
+# 不写进配置：文件是唯一事实，URL 带 mtime 版本号；在 WebUI「外观」页上传/编辑/删除。
 
 # ---------- IP 黑白名单 ----------
 # 数据面入口的第一道闸：在 WAF、规则、选路之前就决定"这个请求要不要继续"。

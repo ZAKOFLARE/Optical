@@ -1371,9 +1371,15 @@ mod tests {
         // 新旧证书指纹完全一样，换证永远不会被感知（Oracle Linux aarch64 上实测复现）。
         let dir = tmpdir("hot-same-meta");
         let (c1, k1) = test_pair(&["one.example.com"]);
-        let (c2, k2) = test_pair(&["two.example.com"]);
-        assert_eq!(c1.len(), c2.len(), "用例前提：新旧证书文件长度相同");
-        assert_eq!(k1.len(), k2.len(), "用例前提：新旧私钥文件长度相同");
+        // rcgen 默认 ECDSA：DER 签名长度在 70~72 字节间浮动，PEM 总长可能差 4 个字符。
+        // 用例要的是"长度相同"，所以换一对直到长度一致（c2 的 SAN 不同，内容必然不同）。
+        let (c2, k2) = loop {
+            let (c, k) = test_pair(&["two.example.com"]);
+            if c.len() == c1.len() && k.len() == k1.len() {
+                break (c, k);
+            }
+        };
+        assert_ne!(c1, c2);
         let t = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         write_with_mtime(&dir.join("c.pem"), &c1, t);
         write_with_mtime(&dir.join("k.pem"), &k1, t);

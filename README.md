@@ -45,12 +45,15 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 29 | 概览增强 | 状态码分布 / 缓存命中两个环形图 + 本进程内存、CPU、线程、运行时长（Linux 读 /proc，macOS 走 ps，Windows 用 GetProcessMemoryInfo/GetProcessTimes，读不到显示「—」） | ✅ |
 | 30 | WS 承载配置 | 配置版本号变化时 WS 直接推 `rev` + 完整 `config`，别的会话改完规则/路由这边不用刷新就能看到；本页正在编辑时不覆盖，保存后自动同步 | ✅ |
 | 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、内存文件缓存（LRU + 64 MiB 字节预算，identity/gzip/br 分变体）、gzip/brotli 压缩（站点级 inherit/off/gzip/br/both）、边缘缓存 s-maxage、请求方法白名单（`allow_methods`，默认只放 GET/HEAD，可开 POST/PUT 或 WebDAV 动词）、站点级 Server 头、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
-| 32 | 动态项目 | `[[apps]]`：Go/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避），端口映射到 host+path_prefix，CORS（预检 + 真实响应，支持 *.example.com 通配，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502；配置项与占位符中英全量翻译 | ✅ |
+| 32 | 动态项目 | `[[apps]]`：Go/Rust/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避；Rust 空入口默认 `cargo run --release`），端口映射到 host+path_prefix（**一个应用支持多个 hostname**，展开为多条同名合成路由，校验不再误报重名），CORS（预检 + 真实响应，支持 *.example.com 通配，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502；配置项与占位符中英全量翻译；未保存草稿点启停会被拦下并高亮「保存」按钮（守护同理） | ✅ |
 | 33 | 端口放行 | 单独一页：端口 = "包能不能进内核栈"，与 URL/域名规则分开；按监听端口自动推导，幂等写入 nft / iptables / ufw（只 ACCEPT 不 DROP），配置保存后自动重放 | ✅ |
 | 34 | SSL / 密钥交换 | 自签证书带真实 SAN（`tls.san` + 域名），可一键重签；外部 cert/key 不会被覆盖；`tls.http_redirect` 全局 301；证书页展示来源/SAN/到期时间/生效的密钥交换组；**后量子混合密钥交换**（`tls.key_exchange`）：默认 `X25519MLKEM768 → X25519 → secp256r1 → secp384r1`，可切 `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / 纯 `MLKEM768/1024`，TCP 与 QUIC 同序 | ✅ |
 | 35 | 内存回收 | 统计桶回收复用 + 裁剪迟滞；静态文件缓存 LRU + 字节预算（64 MiB / 4096 条，单文件 ≤1 MiB）；按 `server.heap_trim_secs`（默认 5 秒）高频轻扫归还空闲页 | ✅ |
 | 36 | Cloudflare Turnstile（旋转门） | 按 host 分组（site_key/secret_key），未过验证弹挑战页、过测发 HttpOnly 会话 cookie（TTL 可配）；bypass 规则放行探针/API；挑战页与验证响应 no-store + Vary 防缓存串味 | ✅ |
 | 37 | 管理面 TLS | `admin.tls = auto/on/off`：非回环 + 未开 `tls.enabled` 时自动签自签证书把管理面挂到 HTTPS（宝塔式兜底），会话 cookie 的 Secure 跟实际协议走，不再出现"强制 Secure 导致明文 http 永远登不进去" | ✅ |
+| 39 | 端口转发（L4 反代） | `[[forwards]]`：TCP / UDP / both 原始字节转发（监听 IP:端口 → 目标 host:端口），不经过 HTTP 管线/WAF/规则/缓存；独立任务按配置指纹热对齐（2 秒内生效、删除即停、绑定失败显示原因并每 3 秒重试）；每项统计连接数/活跃数/上下行字节；`/api/forwards`、WS 查询、快照推送、`/api/health` 不受影响；WebUI 在「路由」页下方 | ✅ |
+| 40 | 外观增强 | 个性化资源默认 gzip（`appearance.gzip` 可关，SVG/CSS 等文本资源生效，已压缩位图不再二次压）；支持上传/编辑**自定义 CSS**（`branding/custom.css`，≤512 KB，`/api/branding/css` 外链注入，保存即生效、自动启用外观） | ✅ |
+| 41 | 排行榜导出扩展 | 导出 CSV / TXT 可选「详细数据」或「仅列表（一行一个 key，无表头无 BOM）」——列表可直接粘进 IP 黑白名单导入框 | ✅ |
 | 38 | 进程守护（Supervisor 式） | `[[daemons]]`：单一二进制托管，不映射端口；启动用户（Unix getpwnam_r + uid/gid，连同 HOME/USER）、运行目录、启动命令、进程数量（1..64，每份注入 PROCESS_NUM/PROCESS_COUNT）、环境变量（KEY=VALUE）、自动重启、自动启动；独立进程组 SIGTERM→SIGKILL 收尾；`/api/daemons` 与 `/api/daemons/{name}/{start,stop,restart}`、WS `daemon.*`、快照推送与日志尾巴；WebUI 在「应用」页下半部分，开关样式向 Supervisor 看齐 | ✅ |
 
 > **关于 QUIC**：HTTP/3 已落地（`tls.quic = true`）：quinn 传输 + h3 帧层 + TLS1.3，
@@ -83,6 +86,7 @@ optical/
     ├── compress.rs              gzip/brotli 协商与编码（Accept-Encoding 解析）
     ├── backends.rs              后端池 + 分组选路 + 四种负载均衡 + 主动探活
     ├── apps.rs                  动态项目（拉起/守护/日志/端口映射）+ 进程守护（Supervisor 式：用户/份数/环境变量）
+    ├── forward.rs               L4 端口转发（TCP/UDP 反代：字节转发/会话回收/流量统计）
     ├── turnstile.rs             Cloudflare Turnstile 人机验证（挑战页 + 会话 cookie）
     ├── errors.rs                自定义错误页（文件 / 内联 / 内置三级回退）
     ├── auth.rs                  argon2id + TOTP（可配摘要）+ 会话 + 限速
@@ -340,8 +344,8 @@ identity 与 gzip/br 变体各自独立缓存，命中后不再每请求重压�
 | 页 | 内容 |
 | --- | --- |
 | 概览 | 采样粒度 + 8 格 KPI（请求/带宽/缓存命中率/规则命中率/时长/TLS/路由后端/上游）+ 状态码与缓存两个环形图 + 本进程资源占用 + 全局检索 |
-| 分析 | 流量曲线 + 排行榜独立成页（路由/后端/域名/状态码/IP/UA/规则 多维分组，交叉筛选，P50/P999 分位，导出 CSV / TXT） |
-| 路由 | 行内编辑、backend / 分组下拉引用、筛选、整表保存 |
+| 分析 | 流量曲线 + 排行榜独立成页（路由/后端/域名/状态码/IP/UA/规则 多维分组，交叉筛选，P50/P999 分位；导出 CSV / TXT 支持详细数据或仅列表；自定义规则命中的流量记作 `rule:<名字>` 而不再混进 default） |
+| 路由 | 行内编辑、backend / 分组下拉引用、筛选、整表保存；下方为 L4 端口转发（TCP/UDP 反代）配置与实时状态 |
 | 站点 | `[[sites]]` 静态站点直出，ETag/304、SPA 回退、内存缓存、压缩策略（gzip/br/both）、边缘缓存、请求方法白名单、站点级 Server 头、额外响应头 |
 | 应用 | `[[apps]]` 动态项目：启停/重启/日志尾巴、端口映射、CORS；`[[daemons]]` 进程守护：启动用户 / 运行目录 / 进程数量 / 环境变量 / 自动重启 / 自动启动 |
 | 端口 | 端口放行（nft / iptables / ufw，只 ACCEPT 不 DROP） |
@@ -352,7 +356,7 @@ identity 与 gzip/br 变体各自独立缓存，命中后不再每请求重压�
 | 配置 | 服务/传输/交付形态（三档）、TLS 会话复用、存储配额、自定义错误页、原始 TOML |
 | 历史 | 配置快照（回滚/删除）+ 审计日志 |
 | 安全 | 认证开关、改口令、TOTP 生成与启用、会话列表、单点登录 |
-| 外观 | 主题色/图表样式/面板不透明度（1%~100%）+ 四张图（本地上传或外链 URL） |
+| 外观 | 主题色/图表样式/面板不透明度（1%~100%）+ 四张图（本地上传或外链 URL）+ 自定义 CSS 上传/编辑 + 资源 gzip 开关 |
 
 顶栏：连接状态、中/EN、明/暗、热重载、退出。全部资源内嵌，**不依赖任何 CDN**。
 

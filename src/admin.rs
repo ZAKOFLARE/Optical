@@ -62,6 +62,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/apps/{name}/{action}", post(api_app_action))
         .route("/api/daemons", get(api_daemons))
         .route("/api/daemons/{name}/{action}", post(api_daemon_action))
+        .route("/api/forwards", get(api_forwards))
         .route("/api/firewall", get(api_firewall))
         .route("/api/firewall/apply", post(api_firewall_apply))
         .route("/api/tls", get(api_tls_info))
@@ -86,6 +87,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             )),
         )
         .route("/api/appearance/asset/{kind}", delete(api_appearance_drop))
+        .route(
+            "/api/appearance/css",
+            post(api_appearance_css_upload).delete(api_appearance_css_drop),
+        )
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     public
@@ -839,6 +844,7 @@ async fn run_ws_query(st: &Arc<AppState>, action: &str, token: &str) -> (bool, V
         "backends" => api_backends(State(st.clone())).await.0,
         "apps" => api_apps(State(st.clone())).await.0,
         "daemons" => api_daemons(State(st.clone())).await.0,
+        "forwards" => api_forwards(State(st.clone())).await.0,
         "firewall" => api_firewall(State(st.clone())).await.0,
         "tls" => api_tls_info(State(st.clone())).await.0,
         "ipfilter" => api_ipfilter(State(st.clone())).await.0,
@@ -991,6 +997,7 @@ async fn ws_loop(mut socket: WebSocket, st: Arc<AppState>, token: String) {
     // 每秒读一次是为了及时发现进程退出；内容没变就不附到包里，免得日志没动静也重发。
     let mut sent_apps_fp = u64::MAX;
     let mut sent_daemons_fp = u64::MAX;
+    let mut sent_forwards_fp = u64::MAX;
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1128,6 +1135,28 @@ async fn ws_loop(mut socket: WebSocket, st: Arc<AppState>, token: String) {
             if fp != sent_daemons_fp {
                 payload["daemons"] = json!(daemons);
                 sent_daemons_fp = fp;
+            }
+        }
+        {
+            // L4 端口转发状态：运行态/错误/流量计数变了才推
+            use std::hash::{Hash, Hasher};
+            let forwards = st.forwards.status(&cfg.forwards).await;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for f in &forwards {
+                f.name.hash(&mut h);
+                f.running.hash(&mut h);
+                f.error.hash(&mut h);
+                f.tcp_active.hash(&mut h);
+                f.tcp_conns.hash(&mut h);
+                f.udp_sessions.hash(&mut h);
+                f.udp_packets.hash(&mut h);
+                f.bytes_up.hash(&mut h);
+                f.bytes_down.hash(&mut h);
+            }
+            let fp = h.finish();
+            if fp != sent_forwards_fp {
+                payload["forwards"] = json!(forwards);
+                sent_forwards_fp = fp;
             }
         }
         payload["backend_groups"] = json!(st.backends.groups(&cfg));
@@ -1535,6 +1564,13 @@ async fn api_daemon_action(
         Ok(pid) => Ok(Json(json!({ "ok": true, "pid": pid }))),
         Err(e) => Err(ApiError::bad(e)),
     }
+}
+
+/// L4 端口转发列表：配置 + 运行状态（监听是否成功 / 连接数 / 上下行字节 / 错误）
+async fn api_forwards(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = st.snapshot().await;
+    let list = st.forwards.status(&cfg.forwards).await;
+    Json(json!({ "ok": true, "forwards": list }))
 }
 
 /// 防火墙视图：期望端口 + 实际状态 + 当前配置。
@@ -2255,30 +2291,83 @@ async fn api_appearance(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(crate::appearance::payload(&cfg.appearance, &st.paths.data_dir))
 }
 
-/// 品牌图。`?v=` 只是给浏览器做缓存键，路径里不参与查找。
-async fn api_branding(State(st): State<Arc<AppState>>, AxumPath(kind): AxumPath<String>) -> Response {
-    match crate::appearance::read_asset(&st.paths.data_dir, &kind) {
-        Some((bytes, mime)) => (
-            [
-                (header::CONTENT_TYPE, mime),
-                // 地址带 mtime 版本号，内容变了地址就变，可以放心长期缓存
-                (
-                    header::CACHE_CONTROL,
-                    "public, max-age=31536000, immutable".to_string(),
-                ),
-                // SVG 能带脚本。这里只当图片用，但直接打开这个地址也是一条路，
-                // 加个 sandbox 把脚本和同源权限一起掐掉。
-                (
-                    header::CONTENT_SECURITY_POLICY,
-                    "sandbox; default-src 'none'; style-src 'unsafe-inline'".to_string(),
-                ),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            ],
-            bytes,
-        )
-            .into_response(),
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+/// 品牌图 / 自定义 CSS。`?v=` 只是给浏览器做缓存键，路径里不参与查找。
+///
+/// 个性化资源默认走 gzip（`appearance.gzip` 可关）：SVG / CSS 这类文本资源
+/// 未压缩时动辄几十 KB，远端打开控制台时白等；png/jpg 本身已是压缩格式，
+/// 交给 `compress::is_compressible` 判掉，不做"越压越大"的无用功。
+async fn api_branding(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(kind): AxumPath<String>,
+) -> Response {
+    let cfg = st.snapshot().await;
+    let (bytes, mime) = if kind == "css" {
+        match crate::appearance::read_css(&st.paths.data_dir) {
+            Some(b) => (b, "text/css; charset=utf-8".to_string()),
+            None => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    } else {
+        match crate::appearance::read_asset(&st.paths.data_dir, &kind) {
+            Some(v) => v,
+            None => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        }
+    };
+
+    let mut body = bytes;
+    let mut compressed = false;
+    if cfg.appearance.gzip && crate::compress::is_compressible(&mime) && body.len() >= 256 {
+        let accept = headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        // 只协商 gzip：临时配置关掉 brotli，免得这边答应 br 却只标 gzip
+        let cc = crate::config::CompressionConfig {
+            enabled: true,
+            gzip: true,
+            brotli: false,
+            ..Default::default()
+        };
+        if matches!(
+            crate::compress::negotiate(accept, &cc),
+            Some(crate::compress::Enc::Gzip)
+        ) {
+            if let Ok(z) = crate::compress::encode(crate::compress::Enc::Gzip, &body, 6) {
+                if z.len() < body.len() {
+                    body = z;
+                    compressed = true;
+                }
+            }
+        }
     }
+
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    // 地址带 mtime 版本号，内容变了地址就变，可以放心长期缓存
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    if compressed {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    if kind != "css" {
+        // SVG 能带脚本。这里只当图片用，但直接打开这个地址也是一条路，
+        // 加个 sandbox 把脚本和同源权限一起掐掉。
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'; style-src 'unsafe-inline'"),
+        );
+    }
+    (h, body).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2302,6 +2391,9 @@ struct AppearanceReq {
     login_url: Option<String>,
     #[serde(default)]
     rail_url: Option<String>,
+    /// 个性化资源 gzip 开关（None = 不动）
+    #[serde(default)]
+    gzip: Option<bool>,
 }
 
 async fn api_set_appearance(
@@ -2335,6 +2427,9 @@ async fn api_set_appearance(
     }
     if let Some(v) = req.rail_url {
         cfg.appearance.rail_url = v;
+    }
+    if let Some(v) = req.gzip {
+        cfg.appearance.gzip = v;
     }
     cfg.appearance.normalize();
     let accent = cfg.appearance.accent.clone();
@@ -2403,6 +2498,77 @@ async fn api_appearance_drop(
         return Json(json!({ "ok": false, "error": format!("不认识的图片类型: {kind}") }));
     }
     let removed = crate::appearance::delete_asset(&st.paths.data_dir, &kind);
+    Json(json!({ "ok": true, "removed": removed }))
+}
+
+/// 上传/保存自定义 CSS。支持两种请求体：
+/// - `{ "css": "...." }`：编辑框直接提交的文本；
+/// - `{ "data": "data:text/css;base64,...." }`：文件选择器读出来的 data URL。
+#[derive(Deserialize)]
+struct CssUploadReq {
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    css: Option<String>,
+}
+
+async fn api_appearance_css_upload(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<CssUploadReq>,
+) -> Json<Value> {
+    use base64::Engine;
+    let text = if let Some(css) = req.css {
+        css
+    } else if let Some(data) = req.data {
+        let raw = data.trim();
+        let b64 = match raw.split_once(',') {
+            Some((head, body)) if head.starts_with("data:") => {
+                let mime = head
+                    .trim_start_matches("data:")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !mime.is_empty() && mime != "text/css" && mime != "text/plain" && !mime.contains("css") {
+                    return Json(json!({ "ok": false, "error": format!("不是 CSS 文件（{mime}）") }));
+                }
+                body
+            }
+            _ => raw,
+        };
+        match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            Ok(b) => match String::from_utf8(b) {
+                Ok(t) => t,
+                Err(_) => return Json(json!({ "ok": false, "error": "CSS 文件不是合法 UTF-8 文本" })),
+            },
+            Err(e) => return Json(json!({ "ok": false, "error": format!("解码失败: {e}") })),
+        }
+    } else {
+        return Json(json!({ "ok": false, "error": "缺少 css 内容" }));
+    };
+
+    match crate::appearance::save_css(&st.paths.data_dir, &text) {
+        Ok(a) => {
+            let cfg = st.snapshot().await;
+            st.audit.push(
+                &cfg.storage,
+                crate::storage::AuditEntry {
+                    ts_ms: crate::storage::now_ms(),
+                    kind: "appearance.css".into(),
+                    detail: format!("更新自定义 CSS（{} KB）", a.bytes / 1024),
+                    identity: String::new(),
+                    path: "/api/appearance/css".into(),
+                    rule: "appearance".into(),
+                },
+            );
+            Json(json!({ "ok": true, "css": a }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": format!("{e:#}") })),
+    }
+}
+
+async fn api_appearance_css_drop(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let removed = crate::appearance::delete_css(&st.paths.data_dir);
     Json(json!({ "ok": true, "removed": removed }))
 }
 

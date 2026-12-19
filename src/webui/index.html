@@ -351,6 +351,8 @@
     background:var(--bg);border:1px solid var(--line);font:11.5px/1.55 ui-monospace,Menlo,monospace;
     color:var(--ink-2);white-space:pre-wrap;word-break:break-all}
   .rule-card.off{opacity:.62}
+  /* 有未保存改动时点启停：把「保存」按钮圈出来，别让用户对着提示猜点哪儿 */
+  .btn.need-save{outline:2px solid var(--amber);outline-offset:1px;box-shadow:0 0 0 4px var(--amber-soft)}
   .rule-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
   /* 头部里的 root 路径曾经把整行撑爆（1280 宽下"保存站点"被挤出视口）：
      给它一个可收缩的槽位，路径超长就省略，别再顶开容器 */
@@ -629,9 +631,9 @@
 <div id="login">
   <form class="loginbox" id="loginform">
     <div class="logo"><i role="img" aria-label="Optical"></i><div><h1>Optical</h1><p class="sub" data-i18n="login.sub">网关控制台</p></div></div>
-    <div class="field"><label data-i18n="login.user">用户名</label><input type="text" id="lg-user" autocomplete="username" value="admin"></div>
-    <div class="field"><label data-i18n="login.pass">口令</label><input type="password" id="lg-pass" autocomplete="current-password"></div>
-    <div class="field" id="lg-totp-wrap" style="display:none"><label data-i18n="login.totp">动态验证码</label><input type="text" id="lg-totp" autocomplete="one-time-code" inputmode="numeric" maxlength="6"></div>
+    <div class="field"><label data-i18n="login.user">用户名</label><input type="text" id="lg-user" autocomplete="username" value="admin" placeholder="admin"></div>
+    <div class="field"><label data-i18n="login.pass">口令</label><input type="password" id="lg-pass" autocomplete="current-password" data-i18n-ph="ph.login.pass" placeholder="输入管理口令"></div>
+    <div class="field" id="lg-totp-wrap" style="display:none"><label data-i18n="login.totp">动态验证码</label><input type="text" id="lg-totp" autocomplete="one-time-code" inputmode="numeric" maxlength="6" data-i18n-ph="ph.login.totp" placeholder="6 位验证码"></div>
     <button class="btn btn-primary" type="submit" data-i18n="login.submit">登录</button>
     <div class="loginerr" id="lg-err"></div>
   </form>
@@ -826,6 +828,10 @@
                 <option value="all" data-i18n="ov.rank.all">全部</option>
               </select>
               <span class="sec-hint" id="rank-window">—</span>
+              <select id="rank-export-scope" title="导出内容">
+                <option value="detail" data-i18n="ov.rank.exp.detail">详细数据</option>
+                <option value="list" data-i18n="ov.rank.exp.list">仅列表（一行一个）</option>
+              </select>
               <button class="btn btn-sm" id="btn-rank-csv" data-i18n="ov.rank.csv">导出 CSV</button>
               <button class="btn btn-sm" id="btn-rank-txt" data-i18n="ov.rank.txt">导出 TXT</button>
             </div>
@@ -879,6 +885,34 @@
           <div class="toolbar" style="border-bottom:0;border-top:1px solid var(--line)">
             <span class="sec-hint" id="route-count">0</span>
             <span class="toolbar-right sec-hint"><code>optical route add --name api --prefix /api --backend-group app</code></span>
+          </div>
+        </div>
+
+        <!-- ============ L4 端口转发（TCP/UDP 反向代理） ============ -->
+        <div class="card" style="margin-top:12px">
+          <div class="card-head">
+            <h3 data-i18n="fw4.title">端口转发（L4 反代）</h3>
+            <span class="sec-hint" data-i18n="fw4.hint">TCP / UDP 端口 → 目标 host:port：只搬字节，不解析 HTTP，不经过 WAF / 规则 / 缓存；用于数据库、SSH、游戏服等非 HTTP 服务</span>
+            <span class="grow"></span>
+            <button class="btn btn-primary btn-sm" id="btn-fwd-add" data-i18n="fw4.add">+ 新增转发</button>
+            <button class="btn btn-sm" id="btn-fwd-save" data-i18n="fw4.save">保存转发</button>
+          </div>
+          <div class="tblwrap"><table class="tbl min">
+            <colgroup><col style="width:64px"><col style="width:14%"><col style="width:11%"><col style="width:21%"><col style="width:21%"><col><col style="width:44px"></colgroup>
+            <thead><tr>
+              <th class="c" data-i18n="th.enabled">启用</th>
+              <th data-i18n="th.name">名称</th>
+              <th data-i18n="fw4.th.proto">协议</th>
+              <th data-i18n="fw4.th.listen">监听地址</th>
+              <th data-i18n="fw4.th.target">目标地址</th>
+              <th data-i18n="fw4.th.status">状态</th>
+              <th></th>
+            </tr></thead>
+            <tbody id="fwd-body"></tbody>
+          </table></div>
+          <div class="toolbar" style="border-bottom:0;border-top:1px solid var(--line)">
+            <span class="sec-hint" id="fwd-count">0</span>
+            <span class="toolbar-right sec-hint" data-i18n="fw4.note">保存后 2 秒内生效；监听失败原因会显示在状态列，每 3 秒自动重试</span>
           </div>
         </div>
       </section>
@@ -987,9 +1021,9 @@
             <div><div class="field" style="width:120px"><label>mode<i class="q" data-i18n-tip="waf.tip.mode">?</i></label>
               <select id="waf-mode"><option value="block">block</option><option value="monitor">monitor</option></select></div></div>
             <div><div class="field" style="width:120px"><label>score_threshold<i class="q" data-i18n-tip="waf.tip.threshold">?</i></label>
-              <input type="number" id="waf-threshold" min="1" max="100"></div></div>
+              <input type="number" id="waf-threshold" min="1" max="100" placeholder="4"></div></div>
             <div><div class="field" style="width:140px"><label>max_inspect_bytes<i class="q" data-i18n-tip="waf.tip.inspect">?</i></label>
-              <input type="number" id="waf-inspect" min="0" step="1024"></div></div>
+              <input type="number" id="waf-inspect" min="0" step="1024" placeholder="8192"></div></div>
             <span class="sec-hint" style="max-width:420px" data-i18n="waf.note">请求体只在 Content-Length ≤ 检查上限时缓冲检查；超出则跳过并计数。</span>
             <span style="flex:1"></span>
             <button class="btn btn-sm" id="btn-frame-deny" data-i18n="waf.frame.deny">一键 DENY 帧</button>
@@ -1036,7 +1070,7 @@
               <div class="field"><label data-i18n="acl.ts.enabled">启用</label>
                 <select id="f-ts-enabled"><option value="0">false</option><option value="1">true</option></select></div>
               <div class="field"><label data-i18n="cf.ts.ttl">Cookie 有效期（秒）</label>
-                <input type="number" id="f-ts-ttl" min="60" step="60"></div>
+                <input type="number" id="f-ts-ttl" min="60" step="60" placeholder="3600"></div>
             </div>
             <div style="margin-top:10px">
               <div class="rule-label">密钥组（一组密钥最多绑 10 个 host）</div>
@@ -1287,11 +1321,11 @@
             <div class="card-head"><h3 data-i18n="cf.server">服务 / 传输</h3></div>
             <div class="card-body">
               <div class="fields">
-                <div class="field"><label data-i18n="cfg.listen">网关监听地址</label><input type="text" id="f-listen"></div>
-                <div class="field"><label data-i18n="cfg.admin_listen">管理面监听地址</label><input type="text" id="f-admin"></div>
+                <div class="field"><label data-i18n="cfg.listen">网关监听地址</label><input type="text" id="f-listen" placeholder="0.0.0.0:8080"></div>
+                <div class="field"><label data-i18n="cfg.admin_listen">管理面监听地址</label><input type="text" id="f-admin" placeholder="0.0.0.0:9100"></div>
                 <div class="field"><label data-i18n="cfg.server.listen_v6">网关 IPv6</label><input type="text" id="f-listen-v6" data-i18n-ph="ph.v6" placeholder="留空 = 不监听 IPv6"></div>
                 <div class="field"><label data-i18n="cfg.server.admin_listen_v6">管理面 IPv6</label><input type="text" id="f-admin-v6" data-i18n-ph="ph.v6" placeholder="留空 = 不监听 IPv6"></div>
-                <div class="field wide"><label data-i18n="cfg.default_upstream">默认上游</label><input type="text" id="f-upstream"></div>
+                <div class="field wide"><label data-i18n="cfg.default_upstream">默认上游</label><input type="text" id="f-upstream" placeholder="http://127.0.0.1:8081"></div>
                 <div class="field wide"><label data-i18n="cfg.server.server_header">Server 头</label><input type="text" id="f-server-header" data-i18n-ph="ph.serverheader" placeholder="留空 = 不发送 Server 头"></div>
                 <div class="field wide"><label>server.mask_debug_headers<i class="q" data-i18n-tip="tip.maskdebug">?</i></label>
                   <select id="f-mask-debug"><option value="false">false</option><option value="true">true</option></select></div>
@@ -1304,15 +1338,15 @@
                   <select id="f-delivery-webui"><option value="true">true</option><option value="false">false</option></select></div>
                 <div class="field"><label>delivery.websocket<i class="q" data-i18n-tip="tip.delivery">?</i></label>
                   <select id="f-delivery-ws"><option value="true">true</option><option value="false">false</option></select></div>
-                <div class="field"><label data-i18n="cfg.request_timeout_ms">请求超时（毫秒）</label><input type="number" id="f-timeout" min="1"></div>
-                <div class="field"><label data-i18n="cfg.server.upstream_keepalive_secs">上游保活秒数</label><input type="number" id="f-keepalive" min="1" step="5"></div>
-                <div class="field"><label data-i18n="cfg.server.upstream_pool_idle_secs">连接池空闲秒数</label><input type="number" id="f-poolidle" min="1" step="5"></div>
-                <div class="field"><label data-i18n="cfg.server.upstream_pool_max_idle">连接池空闲上限</label><input type="number" id="f-poolmax" min="1" step="8"></div>
+                <div class="field"><label data-i18n="cfg.request_timeout_ms">请求超时（毫秒）</label><input type="number" id="f-timeout" min="1" placeholder="30000"></div>
+                <div class="field"><label data-i18n="cfg.server.upstream_keepalive_secs">上游保活秒数</label><input type="number" id="f-keepalive" min="1" step="5" placeholder="30"></div>
+                <div class="field"><label data-i18n="cfg.server.upstream_pool_idle_secs">连接池空闲秒数</label><input type="number" id="f-poolidle" min="1" step="5" placeholder="30"></div>
+                <div class="field"><label data-i18n="cfg.server.upstream_pool_max_idle">连接池空闲上限</label><input type="number" id="f-poolmax" min="1" step="8" placeholder="32"></div>
                 <div class="field"><label data-i18n="cfg.log_level">日志级别</label>
                   <select id="f-loglevel"><option>trace</option><option>debug</option><option>info</option><option>warn</option><option>error</option></select></div>
                 <div class="field"><label data-i18n="cfg.tls.enabled">启用 TLS</label>
                   <select id="f-tls-enabled"><option value="false">false</option><option value="true">true</option></select></div>
-                <div class="field"><label data-i18n="cfg.tls.listen">TLS 监听地址</label><input type="text" id="f-tls-listen"></div>
+                <div class="field"><label data-i18n="cfg.tls.listen">TLS 监听地址</label><input type="text" id="f-tls-listen" placeholder="0.0.0.0:8443"></div>
                 <div class="field"><label data-i18n="cfg.tls.listen_v6">TLS IPv6</label><input type="text" id="f-tls-listen-v6" data-i18n-ph="ph.v6" placeholder="留空 = 不监听 IPv6"></div>
                 <div class="field"><label data-i18n="cfg.tls.min_version">最低 TLS 版本</label>
                   <select id="f-tls-min"><option value="1.2">1.2</option><option value="1.3">1.3</option></select></div>
@@ -1320,16 +1354,16 @@
                 <div class="field wide"><label data-i18n="cfg.tls.key">私钥文件</label><input type="text" id="f-tls-key" data-i18n-ph="ph.selfsigned" placeholder="留空自动生成自签"></div>
                 <div class="field"><label data-i18n="cfg.cache.enabled">响应缓存</label>
                   <select id="f-cache-enabled"><option value="true">true</option><option value="false">false</option></select></div>
-                <div class="field"><label data-i18n="cfg.cache.ttl_secs">缓存 TTL（秒）</label><input type="number" id="f-cache-ttl" min="1"></div>
-                <div class="field"><label data-i18n="cfg.cache.max_bytes">缓存字节上限</label><input type="number" id="f-cache-bytes" min="1024" step="1024"></div>
-                <div class="field"><label data-i18n="cfg.cache.max_entries">缓存条目上限</label><input type="number" id="f-cache-entries" min="1"></div>
+                <div class="field"><label data-i18n="cfg.cache.ttl_secs">缓存 TTL（秒）</label><input type="number" id="f-cache-ttl" min="1" placeholder="30"></div>
+                <div class="field"><label data-i18n="cfg.cache.max_bytes">缓存字节上限</label><input type="number" id="f-cache-bytes" min="1024" step="1024" placeholder="8388608"></div>
+                <div class="field"><label data-i18n="cfg.cache.max_entries">缓存条目上限</label><input type="number" id="f-cache-entries" min="1" placeholder="512"></div>
                 <div class="field"><label>tls.degrade<i class="q" data-i18n-tip="tip.tlsdegrade">?</i></label>
                   <select id="f-tls-degrade">
                     <option value="self-signed" data-i18n="cf.degrade.self">self-signed（证书坏了退回自签继续服务）</option>
                     <option value="strict" data-i18n="cf.degrade.strict">strict（证书不可用就不开 HTTPS）</option>
                   </select></div>
                 <div class="field"><label>tls.session_cache_size<i class="q" data-i18n-tip="tip.tlssession">?</i></label>
-                  <input type="number" id="f-tls-session" min="0" step="64"></div>
+                  <input type="number" id="f-tls-session" min="0" step="64" placeholder="1024"></div>
                 <div class="field"><label>tls.session_tickets<i class="q" data-i18n-tip="tip.tlsticket">?</i></label>
                   <select id="f-tls-tickets"><option value="true">true</option><option value="false">false</option></select></div>
                 <div class="field"><label data-i18n="cfg.compression.enabled">响应压缩</label>
@@ -1338,21 +1372,21 @@
                   <select id="f-cmp-gzip"><option value="true">true</option><option value="false">false</option></select></div>
                 <div class="field"><label data-i18n="cfg.compression.brotli">brotli 压缩</label>
                   <select id="f-cmp-br"><option value="true">true</option><option value="false">false</option></select></div>
-                <div class="field"><label data-i18n="cfg.compression.level">压缩级别</label><input type="number" id="f-cmp-level" min="1" max="9"></div>
-                <div class="field"><label data-i18n="cfg.compression.min_bytes">压缩下限字节</label><input type="number" id="f-cmp-min" min="0" step="128"></div>
-                <div class="field"><label data-i18n="cfg.compression.max_bytes">压缩上限字节</label><input type="number" id="f-cmp-max" min="1024" step="1024"></div>
+                <div class="field"><label data-i18n="cfg.compression.level">压缩级别</label><input type="number" id="f-cmp-level" min="1" max="9" placeholder="5"></div>
+                <div class="field"><label data-i18n="cfg.compression.min_bytes">压缩下限字节</label><input type="number" id="f-cmp-min" min="0" step="128" placeholder="512"></div>
+                <div class="field"><label data-i18n="cfg.compression.max_bytes">压缩上限字节</label><input type="number" id="f-cmp-max" min="1024" step="1024" placeholder="1048576"></div>
                 <div class="field"><label>backpressure.enabled<i class="q" data-i18n-tip="tip.bp">?</i></label>
                   <select id="f-bp-enabled"><option value="true">true</option><option value="false">false</option></select></div>
-                <div class="field"><label data-i18n="cfg.backpressure.max_in_flight">全局在途上限</label><input type="number" id="f-bp-total" min="0" step="64"></div>
-                <div class="field"><label data-i18n="cfg.backpressure.max_in_flight_per_ip">单 IP 在途上限</label><input type="number" id="f-bp-ip" min="0" step="8"></div>
-                <div class="field"><label data-i18n="cfg.backpressure.conn_per_ip">每 IP 连接上限</label><input type="number" id="f-bp-conn" min="0"></div>
-                <div class="field"><label data-i18n="cfg.backpressure.conn_burst_per_sec">每 IP 连接突发</label><input type="number" id="f-bp-burst" min="0"></div>
-                <div class="field"><label data-i18n="cfg.backpressure.retry_after_secs">拒绝后重试秒数</label><input type="number" id="f-bp-retry" min="1" max="60"></div>
+                <div class="field"><label data-i18n="cfg.backpressure.max_in_flight">全局在途上限</label><input type="number" id="f-bp-total" min="0" step="64" placeholder="2048"></div>
+                <div class="field"><label data-i18n="cfg.backpressure.max_in_flight_per_ip">单 IP 在途上限</label><input type="number" id="f-bp-ip" min="0" step="8" placeholder="128"></div>
+                <div class="field"><label data-i18n="cfg.backpressure.conn_per_ip">每 IP 连接上限</label><input type="number" id="f-bp-conn" min="0" placeholder="512"></div>
+                <div class="field"><label data-i18n="cfg.backpressure.conn_burst_per_sec">每 IP 连接突发</label><input type="number" id="f-bp-burst" min="0" placeholder="128"></div>
+                <div class="field"><label data-i18n="cfg.backpressure.retry_after_secs">拒绝后重试秒数</label><input type="number" id="f-bp-retry" min="1" max="60" placeholder="3"></div>
                 <div class="field"><label data-i18n="cfg.maintenance.enabled">定期维护</label>
                   <select id="f-mt-enabled"><option value="true">true</option><option value="false">false</option></select></div>
-                <div class="field"><label data-i18n="cfg.maintenance.interval_secs">维护间隔（秒）</label><input type="number" id="f-mt-interval" min="0" step="5"></div>
-                <div class="field"><label data-i18n="cfg.maintenance.cache_high_pct">缓存高水位 %</label><input type="number" id="f-mt-high" min="1" max="100"></div>
-                <div class="field"><label data-i18n="cfg.maintenance.cache_low_pct">缓存低水位 %</label><input type="number" id="f-mt-low" min="1" max="100"></div>
+                <div class="field"><label data-i18n="cfg.maintenance.interval_secs">维护间隔（秒）</label><input type="number" id="f-mt-interval" min="0" step="5" placeholder="300"></div>
+                <div class="field"><label data-i18n="cfg.maintenance.cache_high_pct">缓存高水位 %</label><input type="number" id="f-mt-high" min="1" max="100" placeholder="85"></div>
+                <div class="field"><label data-i18n="cfg.maintenance.cache_low_pct">缓存低水位 %</label><input type="number" id="f-mt-low" min="1" max="100" placeholder="70"></div>
                 <div class="field"><label data-i18n="cfg.maintenance.cache_auto_purge">缓存自动清理</label>
                   <select id="f-mt-auto"><option value="true">true</option><option value="false">false</option></select></div>
               </div>
@@ -1372,17 +1406,17 @@
             <div class="card-head"><h3 data-i18n="cf.storage">存储配额与路径</h3></div>
             <div class="card-body">
               <div class="fields">
-                <div class="field"><label data-i18n="cfg.config_history_keep">配置快照保留份数</label><input type="number" id="f-sh-keep" min="0"></div>
-                <div class="field"><label data-i18n="cfg.config_history_max_bytes">配置快照字节上限</label><input type="number" id="f-sh-bytes" min="0" step="1024"></div>
-                <div class="field"><label data-i18n="cfg.config_history_keep_days">配置快照保留天数</label><input type="number" id="f-sh-days" min="0"></div>
-                <div class="field"><label data-i18n="cfg.audit_keep">审计日志保留条数</label><input type="number" id="f-au-keep" min="0"></div>
-                <div class="field"><label data-i18n="cfg.audit_max_bytes">审计日志字节上限</label><input type="number" id="f-au-bytes" min="0" step="1024"></div>
+                <div class="field"><label data-i18n="cfg.config_history_keep">配置快照保留份数</label><input type="number" id="f-sh-keep" min="0" placeholder="20"></div>
+                <div class="field"><label data-i18n="cfg.config_history_max_bytes">配置快照字节上限</label><input type="number" id="f-sh-bytes" min="0" step="1024" placeholder="1048576"></div>
+                <div class="field"><label data-i18n="cfg.config_history_keep_days">配置快照保留天数</label><input type="number" id="f-sh-days" min="0" placeholder="30"></div>
+                <div class="field"><label data-i18n="cfg.audit_keep">审计日志保留条数</label><input type="number" id="f-au-keep" min="0" placeholder="1000"></div>
+                <div class="field"><label data-i18n="cfg.audit_max_bytes">审计日志字节上限</label><input type="number" id="f-au-bytes" min="0" step="1024" placeholder="1048576"></div>
                 <div class="field"><label data-i18n="cfg.audit_enabled">审计日志</label>
                   <select id="f-au-enabled"><option value="true">true</option><option value="false">false</option></select></div>
                 <div class="field"><label data-i18n="cfg.metrics.enabled">启用统计与分析</label><select id="f-metrics-enabled"><option value="true">true</option><option value="false">false</option></select></div>
-                <div class="field"><label data-i18n="cfg.metrics.top_n">Top N</label><input type="number" id="f-top-n" min="1"></div>
-                <div class="field"><label>metrics.history_points<i class="q" data-i18n-tip="tip.histpoints">?</i></label><input type="number" id="f-hist" min="240" max="20000" step="120"></div>
-                <div class="field"><label data-i18n="cfg.metrics.sample_interval_ms">采样间隔（毫秒）</label><input type="number" id="f-sample-ms" min="15000" max="2592000000" step="1000"></div>
+                <div class="field"><label data-i18n="cfg.metrics.top_n">Top N</label><input type="number" id="f-top-n" min="1" placeholder="10"></div>
+                <div class="field"><label>metrics.history_points<i class="q" data-i18n-tip="tip.histpoints">?</i></label><input type="number" id="f-hist" min="240" max="20000" step="120" placeholder="720"></div>
+                <div class="field"><label data-i18n="cfg.metrics.sample_interval_ms">采样间隔（毫秒）</label><input type="number" id="f-sample-ms" min="15000" max="2592000000" step="1000" placeholder="15000"></div>
                 <div class="field wide"><label data-i18n="cfg.paths.data_dir">数据目录</label><input type="text" id="f-data-dir" data-i18n-ph="ph.autodir" placeholder="留空 = 配置文件所在目录"></div>
                 <div class="field"><label data-i18n="cfg.paths.config_history_dir">快照目录</label><input type="text" id="f-hist-dir" data-i18n-ph="ph.subdir" placeholder="留空 = &lt;data_dir&gt;/conf-history"></div>
                 <div class="field"><label data-i18n="cfg.paths.audit_file">审计日志文件</label><input type="text" id="f-audit-file" data-i18n-ph="ph.subfile" placeholder="留空 = &lt;data_dir&gt;/optical.audit.jsonl"></div>
@@ -1412,9 +1446,9 @@
             <div class="fields">
               <div class="field"><label data-i18n="cfg.error_pages.enabled">自定义错误页</label>
                 <select id="f-err-enabled"><option value="true">true</option><option value="false">false</option></select></div>
-              <div class="field"><label data-i18n="cfg.error_pages.content_type">错误页 Content-Type</label><input type="text" id="f-err-ctype"></div>
+              <div class="field"><label data-i18n="cfg.error_pages.content_type">错误页 Content-Type</label><input type="text" id="f-err-ctype" placeholder="text/html; charset=utf-8"></div>
               <div class="field"><label data-i18n="cfg.error_pages.dir">错误页目录</label><input type="text" id="f-err-override" data-i18n-ph="ph.errdir" placeholder="留空 = paths.error_pages_dir"></div>
-              <div class="field"><label data-i18n="cfg.error_pages.footer">错误页页脚</label><input type="text" id="f-err-footer"></div>
+              <div class="field"><label data-i18n="cfg.error_pages.footer">错误页页脚</label><input type="text" id="f-err-footer" data-i18n-ph="ph.errfooter" placeholder="© 2026 Optical"></div>
             </div>
             <div class="tblwrap" style="margin-top:10px"><table class="tbl">
               <colgroup><col style="width:110px"><col><col style="width:46px"></colgroup>
@@ -1435,7 +1469,7 @@
               <button class="btn btn-primary btn-sm" id="btn-toml-save" data-i18n="btn.write">写入</button>
             </div>
           </div>
-          <div class="card-body"><textarea class="code" id="toml" spellcheck="false"></textarea></div>
+          <div class="card-body"><textarea class="code" id="toml" spellcheck="false" data-i18n-ph="ph.toml" placeholder="# 这里显示完整的 optical.toml；点「重新载入」拉取当前配置"></textarea></div>
         </div>
       </section>
 
@@ -1487,7 +1521,7 @@
                 <div style="display:flex;gap:8px;align-items:center">
                   <input type="color" id="f-look-accent" value="#0052d9"
                     style="width:40px;height:28px;padding:0;border:1px solid var(--line-2);border-radius:var(--r);background:var(--panel);cursor:pointer">
-                  <input type="text" id="f-look-hex" class="mono" maxlength="7" value="#0052d9" style="width:110px">
+                  <input type="text" id="f-look-hex" class="mono" maxlength="7" value="#0052d9" style="width:110px" placeholder="#0052d9">
                 </div>
                 <div class="swatches" id="look-swatches"></div>
               </div>
@@ -1496,6 +1530,9 @@
                   <button type="button" data-style="line" data-i18n="look.chart.line">折线</button>
                   <button type="button" data-style="bar" data-i18n="look.chart.bar">柱状</button>
                 </div>
+              </div>
+              <div class="field"><label data-i18n="look.gzip">资源 Gzip 压缩<i class="q" data-i18n-tip="tip.lookgzip">?</i></label>
+                <select id="f-look-gzip"><option value="true">true</option><option value="false">false</option></select>
               </div>
               <!-- 数值必须放在 data-i18n 元素外面：切语言时那个元素会被整段替换掉，
                    塞在里面的 <b> 会连同百分号一起消失 -->
@@ -1526,6 +1563,23 @@
             <p class="note" data-i18n="look.img.note">图标建议 64×64 左右的透明 PNG；背景图会铺满并压一层浅色蒙版，保证文字仍然看得清。单张上限 4 MB。</p>
           </div>
         </div>
+
+        <div class="card" style="margin-top:12px">
+          <div class="card-head"><h3 data-i18n="look.css">自定义 CSS</h3>
+            <span class="sec-hint" id="look-css-stat" data-i18n="look.css.hint">上传或粘贴 CSS 覆盖控制台内置样式；保存后立即生效</span></div>
+          <div class="card-body">
+            <textarea class="code" id="f-look-css" spellcheck="false" style="min-height:160px"
+              data-i18n-ph="look.css.ph" placeholder=".rail{width:220px;flex-basis:220px} /* 示例：把侧栏加宽 */"></textarea>
+            <input type="file" id="look-css-file" accept=".css,text/css" style="display:none">
+            <div class="formfoot">
+              <button class="btn btn-sm" id="btn-look-css-pick" data-i18n="look.css.pick">选择 CSS 文件</button>
+              <button class="btn btn-sm danger-btn" id="btn-look-css-del" data-i18n="look.css.del">删除自定义 CSS</button>
+              <span class="note" id="look-css-note"></span>
+              <span class="spacer"></span>
+              <button class="btn btn-primary btn-sm" id="btn-look-css-save" data-i18n="look.css.save">保存并启用</button>
+            </div>
+          </div>
+        </div>
       </section>
 
       <section class="page" id="p-security">
@@ -1540,9 +1594,9 @@
               <div class="fields">
                 <div class="field"><label data-i18n="cfg.admin.enabled">管理面认证</label>
                   <select id="f-admin-enabled"><option value="true">true</option><option value="false">false</option></select></div>
-                <div class="field"><label data-i18n="cfg.admin.username">管理员用户名</label><input type="text" id="f-admin-user"></div>
-                <div class="field"><label data-i18n="cfg.session_ttl_secs">会话有效期（秒）</label><input type="number" id="f-admin-ttl" min="60"></div>
-                <div class="field"><label data-i18n="cfg.max_failed_attempts">最大失败次数</label><input type="number" id="f-admin-max" min="1"></div>
+                <div class="field"><label data-i18n="cfg.admin.username">管理员用户名</label><input type="text" id="f-admin-user" placeholder="admin"></div>
+                <div class="field"><label data-i18n="cfg.session_ttl_secs">会话有效期（秒）</label><input type="number" id="f-admin-ttl" min="60" placeholder="3600"></div>
+                <div class="field"><label data-i18n="cfg.max_failed_attempts">最大失败次数</label><input type="number" id="f-admin-max" min="1" placeholder="5"></div>
               </div>
               <div class="formfoot">
                 <span class="spacer"></span>
@@ -1550,7 +1604,7 @@
               </div>
               <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
               <div class="fields">
-                <div class="field wide"><label data-i18n="sc.newpass">新口令（≥8 位）</label><input type="password" id="f-newpass" autocomplete="new-password"></div>
+                <div class="field wide"><label data-i18n="sc.newpass">新口令（≥8 位）</label><input type="password" id="f-newpass" autocomplete="new-password" data-i18n-ph="ph.newpass" placeholder="至少 8 位新口令"></div>
               </div>
               <div class="formfoot">
                 <span class="note" data-i18n="sc.newpass.note">落盘只存 argon2 哈希，明文不落任何地方。</span>
@@ -1568,8 +1622,8 @@
                   <select id="f-totp-enabled"><option value="false">false</option><option value="true">true</option></select></div>
                 <div class="field"><label data-i18n="cfg.totp_algorithm">TOTP 算法</label>
                   <select id="f-totp-alg"><option value="sha1">sha1</option><option value="sha256">sha256</option><option value="sha512">sha512</option></select></div>
-                <div class="field wide"><label data-i18n="cfg.totp_secret_Base32">TOTP 密钥（Base32）</label><input type="text" id="f-totp-secret"></div>
-                <div class="field wide"><label data-i18n="cfg.otpauth_URI">otpauth 链接</label><input type="text" id="f-totp-uri" readonly></div>
+                <div class="field wide"><label data-i18n="cfg.totp_secret_Base32">TOTP 密钥（Base32）</label><input type="text" id="f-totp-secret" placeholder="JBSWY3DPEHPK3PXP"></div>
+                <div class="field wide"><label data-i18n="cfg.otpauth_URI">otpauth 链接</label><input type="text" id="f-totp-uri" readonly placeholder="otpauth://totp/Optical:admin?secret=..."></div>
                 <div class="wide totp-qr" id="totp-qr-wrap" style="display:none">
                   <img id="totp-qr" alt="TOTP QR" width="180" height="180">
                   <span class="note" data-i18n="sc.totp.qr">扫码导入验证器；二维码由网关本地渲染，不走任何外部服务。</span>
@@ -1723,6 +1777,13 @@
       "look.saved":"外观已保存","look.save.failed":"保存失败","look.badhex":"主题色要写成 #rrggbb",
       "look.reset.ok":"已恢复默认外观","look.toobig":"图片超过 4 MB",
       "look.up.ok":"图片已更新","look.up.failed":"上传失败","look.up.readerr":"读取文件失败",
+      "look.gzip":"资源 Gzip 压缩","tip.lookgzip":"外观里的品牌图（SVG 等文本资源）与自定义 CSS 默认用 gzip 压缩传输；png/jpg 本身已是压缩格式，不会再压。关掉则原样直出。",
+      "look.css":"自定义 CSS","look.css.hint":"上传或粘贴 CSS 覆盖控制台内置样式；保存后立即生效",
+      "look.css.ph":".rail{width:220px;flex-basis:220px} /* 示例：把侧栏加宽 */",
+      "look.css.pick":"选择 CSS 文件","look.css.del":"删除自定义 CSS","look.css.save":"保存并启用",
+      "look.css.saved":"自定义 CSS 已保存并生效","look.css.deleted":"自定义 CSS 已删除","look.css.failed":"保存 CSS 失败",
+      "look.css.empty":"CSS 内容为空","look.css.toobig":"CSS 太大（上限 {kb} KB）",
+      "look.css.size":"已保存 · {kb} KB","look.css.none":"尚未上传自定义 CSS","look.css.needon":"（外观总开关未开，暂未生效）",
       "look.dropped":"已移除，回到内置图标","look.drop.failed":"移除失败",
 
       "btn.reload":"热重载","btn.logout":"退出","btn.save":"保存","btn.write":"写入",
@@ -1782,6 +1843,8 @@
       "rel.none":"这条规则没和别的规则/站点/应用重叠，删掉只影响它自己",
       "rel.unnamed":"第 {n} 条规则（未命名）",
       "ph.ttl0":"0 = 不缓存","ph.maint":"维护中",
+      "ph.login.pass":"输入管理口令","ph.login.totp":"6 位验证码","ph.errfooter":"© 2026 Optical",
+      "ph.newpass":"至少 8 位新口令","ph.toml":"# 这里显示完整的 optical.toml；点「重新载入」拉取当前配置",
       "ap.cmd.ph":"留空按 kind 推断，例：uvicorn app:app --host 127.0.0.1",
       "ap.health.ph":"/healthz（可空）",
       "rel.delete":"删之前想一下：有 {n} 条规则和它条件重叠，删了可能让剩下的变成半套",
@@ -1795,6 +1858,9 @@
       "ap.logs.live":"输出 · 最近 40 行 · 有新输出自动跟到底部",
       "err.failed":"失败","pt.fw.off":"未启用 · ","pt.resign.err":"重签失败",
       "ap.done.start":"已启动","ap.done.stop":"已停止","ap.done.restart":"已重启",
+      "ap.save.first":"有未保存的改动：先点「保存应用」，再启动 / 停止",
+      "dm.noname":"先给守护起个名字再启动",
+      "dm.save.first":"有未保存的改动：先点「保存守护」，再启动 / 停止",
       "ap.f.kind":"运行环境","ap.f.port":"监听端口","ap.f.hosts":"绑定域名","ap.f.path_prefix":"路径前缀",
       "ap.f.cwd":"运行目录","ap.f.entry":"入口文件","ap.f.command":"启动命令","ap.f.args":"附加参数",
       "ap.f.health_path":"健康检查路径","ap.f.enabled":"启用映射","ap.f.autostart":"随网关自启",
@@ -1852,6 +1918,7 @@
       "ov.rank.csv":"导出 CSV","ov.rank.txt":"导出 TXT","ov.rank.exported":"已导出 {n} 条",
       "ov.rank.exp.title":"Optical 排行榜导出","ov.rank.exp.dim":"维度","ov.rank.exp.range":"时间范围",
       "ov.rank.exp.filters":"筛选条件","ov.rank.exp.total":"总请求","ov.rank.exp.at":"导出时间","ov.rank.exp.nofilters":"（无）",
+      "ov.rank.exp.detail":"详细数据","ov.rank.exp.list":"仅列表（一行一个）",
       "cf.remote.changed":"其他会话刚改了配置，你这边先不覆盖（保存后自动同步）",
       "ov.pie.status":"状态码分布","ov.pie.nodata":"暂无数据（该范围内没有对应请求）","ov.pie.status.hint":"按响应状态码归类",
       "ov.pie.cache":"缓存命中","ov.sys":"系统占用","ov.sys.hint":"本进程",
@@ -1909,6 +1976,16 @@
       "rt.empty.none":"还没有路由","rt.empty.nomatch":"没有匹配项",
       "rt.need.target":"每行都需要 name 和 upstream / backend / backend_group",
       "rt.saved":"路由表已保存","rt.opt.direct":"（直连 URL）","rt.opt.group":"分组",
+      "th.enabled":"启用",
+      "fw4.title":"端口转发（L4 反代）",
+      "fw4.hint":"TCP / UDP 端口 → 目标 host:port：只搬字节，不解析 HTTP，不经过 WAF / 规则 / 缓存；用于数据库、SSH、游戏服等非 HTTP 服务",
+      "fw4.add":"+ 新增转发","fw4.save":"保存转发","fw4.saved":"端口转发已保存",
+      "fw4.th.proto":"协议","fw4.th.listen":"监听地址","fw4.th.target":"目标地址","fw4.th.status":"状态",
+      "fw4.empty":"还没有端口转发。点「新增转发」，填监听地址与目标地址即可（例：0.0.0.0:3306 → 127.0.0.1:3306）",
+      "fw4.note":"保存后 2 秒内生效；监听失败原因会显示在状态列，每 3 秒自动重试",
+      "fw4.disabled":"已禁用","fw4.error":"失败","fw4.running":"转发中","fw4.binding":"绑定中…",
+      "fw4.tcp.stat":"TCP {n} 次连接 / {a} 活跃","fw4.udp.stat":"UDP {n} 会话 / {p} 包","fw4.bytes":"↑{up} ↓{down}",
+      "fw4.name.ph":"名称，如 mysql",
       "waf.title":"WAF 策略","waf.hint":"评分制：单请求累计 severity 达到阈值即处置",
       "waf.note":"请求体只在 Content-Length ≤ 检查上限时缓冲检查；超出则跳过并计数。",
       "waf.frame.deny":"一键 DENY 帧","waf.headers":"响应/请求头改写","waf.hr.add":"+ 规则",
@@ -1989,6 +2066,7 @@
       "waf.fam.dos.desc":"按 header / cookie / URL / body 体积与单 IP 连接行为拦截放大与慢速攻击。",
       "waf.fam.xml.desc":"检查 DOCTYPE、外部实体、XInclude 与嵌套深度，拦截 XXE 与实体炸弹。",
       "waf.fam.jwt.desc":"解析 token 的 header/claims，检查 alg、kid、exp；不做签名验签（网关没有签发方密钥）。",
+      "waf.list.ph":"每行一个值，如 example.com 或 /admin",
       "waf.fam.sql.desc":"对 query 与 body 做 SQL 特征评分：关键字、注释、联合查询、盲注、文件读写。",
       "waf.fam.ssrf.desc":"命中指定参数名且目标是内网/回环/云元数据地址时拦截。",
       "waf.fam.bola.desc":"同一身份在时间窗内遍历过多不同对象 ID，判定为越权枚举。",
@@ -2134,6 +2212,13 @@
       "look.saved":"Appearance saved","look.save.failed":"Save failed","look.badhex":"Accent must be #rrggbb",
       "look.reset.ok":"Reverted to the built-in appearance","look.toobig":"Image exceeds 4 MB",
       "look.up.ok":"Image updated","look.up.failed":"Upload failed","look.up.readerr":"Could not read the file",
+      "look.gzip":"Asset Gzip compression","tip.lookgzip":"Brand images (text assets such as SVG) and custom CSS are gzip-compressed by default; png/jpg are already compressed and left alone. Turn off to serve raw.",
+      "look.css":"Custom CSS","look.css.hint":"Upload or paste CSS to override the console styles; applies immediately after saving",
+      "look.css.ph":".rail{width:220px;flex-basis:220px} /* example: widen the sidebar */",
+      "look.css.pick":"Pick CSS file","look.css.del":"Delete custom CSS","look.css.save":"Save & enable",
+      "look.css.saved":"Custom CSS saved and applied","look.css.deleted":"Custom CSS deleted","look.css.failed":"Could not save CSS",
+      "look.css.empty":"CSS is empty","look.css.toobig":"CSS is too large (limit {kb} KB)",
+      "look.css.size":"Saved · {kb} KB","look.css.none":"No custom CSS yet","look.css.needon":"(appearance is off, not applied yet)",
       "look.dropped":"Removed, back to the built-in icon","look.drop.failed":"Remove failed",
 
       "btn.reload":"Reload","btn.logout":"Sign out","btn.save":"Save","btn.write":"Write",
@@ -2193,6 +2278,8 @@
       "rel.none":"No overlap with other rules, sites or apps — deleting it only affects itself",
       "rel.unnamed":"rule #{n} (unnamed)",
       "ph.ttl0":"0 = no cache","ph.maint":"Under maintenance",
+      "ph.login.pass":"Enter admin password","ph.login.totp":"6-digit code","ph.errfooter":"© 2026 Optical",
+      "ph.newpass":"At least 8 characters","ph.toml":"# Full optical.toml appears here; click Reload to fetch it",
       "ap.cmd.ph":"Leave empty to infer from kind, e.g. uvicorn app:app --host 127.0.0.1",
       "ap.health.ph":"/healthz (optional)",
       "rel.delete":"Heads-up: {n} rule(s) overlap; deleting this may leave the rest half-wired",
@@ -2206,6 +2293,9 @@
       "ap.logs.live":"Output · last 40 lines · follows new output",
       "err.failed":"failed","pt.fw.off":"off · ","pt.resign.err":"Re-sign failed",
       "ap.done.start":"Started","ap.done.stop":"Stopped","ap.done.restart":"Restarted",
+      "ap.save.first":"Unsaved changes — click \"Save apps\" first, then start/stop",
+      "dm.noname":"Give the daemon a name before starting",
+      "dm.save.first":"Unsaved changes — click \"Save daemons\" first, then start/stop",
       "ap.f.kind":"Runtime","ap.f.port":"Port","ap.f.hosts":"Hosts","ap.f.path_prefix":"Path prefix",
       "ap.f.cwd":"Working dir","ap.f.entry":"Entry file","ap.f.command":"Command","ap.f.args":"Extra args",
       "ap.f.health_path":"Health path","ap.f.enabled":"Enabled","ap.f.autostart":"Autostart",
@@ -2263,6 +2353,7 @@
       "ov.rank.csv":"Export CSV","ov.rank.txt":"Export TXT","ov.rank.exported":"Exported {n} rows",
       "ov.rank.exp.title":"Optical leaderboard export","ov.rank.exp.dim":"Dimension","ov.rank.exp.range":"Range",
       "ov.rank.exp.filters":"Filters","ov.rank.exp.total":"Total requests","ov.rank.exp.at":"Exported at","ov.rank.exp.nofilters":"(none)",
+      "ov.rank.exp.detail":"Detailed data","ov.rank.exp.list":"List only (one per line)",
       "cf.remote.changed":"Another session changed the config; kept your edits — saves will sync",
       "ov.pie.status":"Status codes","ov.pie.nodata":"No data in this range","ov.pie.status.hint":"grouped by class",
       "ov.pie.cache":"Cache","ov.sys":"Process","ov.sys.hint":"this process",
@@ -2320,6 +2411,16 @@
       "rt.empty.none":"No routes yet","rt.empty.nomatch":"No match",
       "rt.need.target":"Each row needs a name and an upstream / backend / backend_group",
       "rt.saved":"Routes saved","rt.opt.direct":"(direct URL)","rt.opt.group":"group",
+      "th.enabled":"On",
+      "fw4.title":"Port forwarding (L4)",
+      "fw4.hint":"TCP / UDP port → target host:port: raw byte forwarding, no HTTP parsing, bypasses WAF / rules / cache. For databases, SSH, game servers…",
+      "fw4.add":"+ New forward","fw4.save":"Save forwards","fw4.saved":"Port forwards saved",
+      "fw4.th.proto":"Protocol","fw4.th.listen":"Listen","fw4.th.target":"Target","fw4.th.status":"Status",
+      "fw4.empty":"No port forwards yet. Click \"New forward\" and fill listen + target (e.g. 0.0.0.0:3306 → 127.0.0.1:3306).",
+      "fw4.note":"Takes effect within 2s after saving; bind failures show in the status column and retry every 3s",
+      "fw4.disabled":"disabled","fw4.error":"failed","fw4.running":"forwarding","fw4.binding":"binding…",
+      "fw4.tcp.stat":"TCP {n} conns / {a} active","fw4.udp.stat":"UDP {n} sessions / {p} pkts","fw4.bytes":"↑{up} ↓{down}",
+      "fw4.name.ph":"name, e.g. mysql",
       "waf.title":"WAF Policy","waf.hint":"Score based: severity accumulates until threshold",
       "waf.note":"Request body is inspected only when Content-Length ≤ inspect limit; otherwise skipped and counted.",
       "waf.frame.deny":"Apply DENY frames","waf.headers":"Header Rewrite","waf.hr.add":"+ Rule",
@@ -2400,6 +2501,7 @@
       "waf.fam.dos.desc":"Header / cookie / URL / body size gates plus per-IP connection behavior.",
       "waf.fam.xml.desc":"DOCTYPES, external entities, XInclude and nesting depth: blocks XXE and entity bombs.",
       "waf.fam.jwt.desc":"Parses header/claims (alg, kid, exp); it does NOT verify signatures — the gateway has no issuer key.",
+      "waf.list.ph":"One value per line, e.g. example.com or /admin",
       "waf.fam.sql.desc":"Scores SQL patterns in query and body: keywords, comments, UNION, blind and file access.",
       "waf.fam.ssrf.desc":"Blocks listed parameters that point at private, loopback or cloud metadata addresses.",
       "waf.fam.bola.desc":"Flags one identity enumerating too many distinct object IDs inside a window.",
@@ -2506,6 +2608,7 @@
     filters:[], rank:null, rules:null, cards:null, sites:null, fw:null, tls:null,
     appsDraft:null, appStatus:null,
     daemonsDraft:null, daemonStatus:null, openDaemonLogs:{},
+    forwardsDraft:null, forwardStatus:null,
     pending:{}, cmdSeq:0, gsHits:[], relOpen:-1, openLogs:{}, chartStyle:"line", look:null,
     editing:false, editTimer:null, pendingRev:null, remoteToastShown:false,
     maskTimer:null, maskShown:false, maskGuard:null
@@ -2615,7 +2718,7 @@
   // 只读接口全部走同一条 WebSocket：路径 → 服务端查询动作
   var WS_QUERY = {
     "/api/status":"status", "/api/metrics":"metrics", "/api/config":"config",
-    "/api/backends":"backends", "/api/apps":"apps", "/api/daemons":"daemons", "/api/firewall":"firewall",
+    "/api/backends":"backends", "/api/apps":"apps", "/api/daemons":"daemons", "/api/forwards":"forwards", "/api/firewall":"firewall",
     "/api/tls":"tls", "/api/snapshots":"snapshots", "/api/audit":"audit",
     "/api/ipfilter":"ipfilter", "/api/sessions":"sessions"
   };
@@ -3355,6 +3458,13 @@
   function exportRankCsv(){
     var x = rankExportData();
     if (!x){ toast(t("ov.rank.empty"), "warn"); return; }
+    // 「仅列表」：一行一个 key，无表头、无 BOM——直接喂给 IP 黑名单 / 白名单导入
+    if (rankExportListMode()){
+      var plain = x.rows.map(function(r){ return csvCell(r.key); }).join("\r\n") + "\r\n";
+      downloadText("optical-rank-" + x.dim + "-list-" + rankStamp() + ".csv", plain, "text/csv;charset=utf-8");
+      toast(t("ov.rank.exported", {n: x.rows.length}), "ok");
+      return;
+    }
     // 表头保持英文机器可读（pandas 直接按列名取用），数据原样输出
     var lines = ["rank,key,requests,errors,share_pct,avg_ms,p50_ms,p999_ms"];
     x.rows.forEach(function(r, i){
@@ -3368,6 +3478,10 @@
     downloadText("optical-rank-" + x.dim + "-" + rankStamp() + ".csv",
       "\ufeff" + lines.join("\r\n") + "\r\n", "text/csv;charset=utf-8");
     toast(t("ov.rank.exported", {n: x.rows.length}), "ok");
+  }
+  function rankExportListMode(){
+    var el = $("rank-export-scope");
+    return !!(el && el.value === "list");
   }
   // 等宽对齐的纯文本表：中文按两格宽算，粘到聊天 / 工单里也不会歪
   function dispWidth(str){
@@ -3389,6 +3503,13 @@
   function exportRankTxt(){
     var x = rankExportData();
     if (!x){ toast(t("ov.rank.empty"), "warn"); return; }
+    // 「仅列表」：纯文本一行一个 key，不带标题/表头/统计，粘进黑名单导入框即可用
+    if (rankExportListMode()){
+      var keys = x.rows.map(function(r){ return String(r.key == null ? "" : r.key); }).join("\r\n") + "\r\n";
+      downloadText("optical-rank-" + x.dim + "-list-" + rankStamp() + ".txt", keys, "text/plain;charset=utf-8");
+      toast(t("ov.rank.exported", {n: x.rows.length}), "ok");
+      return;
+    }
     var filt = x.filters.length
       ? x.filters.map(function(f){ return dimLabel(f.field) + " " + opLabel(f.op) + " " + f.value; }).join("; ")
       : t("ov.rank.exp.nofilters");
@@ -3889,7 +4010,7 @@
   }
 
   // ---------- 动态项目 ----------
-  var APP_KINDS = ["go","php","java","python","dotnet","node","custom"];
+  var APP_KINDS = ["go","rust","php","java","python","dotnet","node","custom"];
 
   function blankApp(){
     return {
@@ -3930,19 +4051,19 @@
         '<input class="rname" data-ai="'+i+'" data-ak="name" value="'+esc(app.name||"")+'" placeholder="'+esc(t("ap.name.ph"))+'">'+
         '<span class="sec-hint">'+badge+'</span>'+
         '<span class="grow"></span>'+
-        '<button class="btn btn-sm" data-aact="start" data-an="'+esc(app.name)+'"'+(running?" disabled":"")+'>'+esc(t("ap.start"))+'</button>'+
-        '<button class="btn btn-sm" data-aact="stop" data-an="'+esc(app.name)+'"'+(!running?" disabled":"")+'>'+esc(t("ap.stop"))+'</button>'+
-        '<button class="btn btn-sm" data-aact="restart" data-an="'+esc(app.name)+'">'+esc(t("ap.restart"))+'</button>'+
+        '<button class="btn btn-sm" data-aact="start" data-ai="'+i+'"'+(running?" disabled":"")+'>'+esc(t("ap.start"))+'</button>'+
+        '<button class="btn btn-sm" data-aact="stop" data-ai="'+i+'"'+(!running?" disabled":"")+'>'+esc(t("ap.stop"))+'</button>'+
+        '<button class="btn btn-sm" data-aact="restart" data-ai="'+i+'">'+esc(t("ap.restart"))+'</button>'+
         '<button class="btn btn-sm" data-aact="logs" data-ai="'+i+'">'+esc(t("ap.logs"))+'</button>'+
         '<button class="btn btn-sm danger-btn" data-aact="del" data-ai="'+i+'">'+esc(t("rl.remove"))+'</button>'+
       '</div>'+
       '<div class="rule-sec"><div class="agrid">'+
         '<label class="af"><span>'+esc(t("ap.f.kind"))+'</span><select data-ai="'+i+'" data-ak="kind">'+opts(APP_KINDS, app.kind||"custom")+'</select></label>'+
-        '<label class="af"><span>'+esc(t("ap.f.port"))+'</span><input type="number" min="1" max="65535" data-ai="'+i+'" data-ak="port" value="'+Number(app.port||0)+'"></label>'+
-        '<label class="af"><span>'+esc(t("ap.f.hosts"))+'</span><input type="text" data-ai="'+i+'" data-ak="hosts" value="'+esc((app.hosts||[]).join(", "))+'" placeholder="api.example.com, *"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.port"))+'</span><input type="number" min="1" max="65535" data-ai="'+i+'" data-ak="port" value="'+Number(app.port||0)+'" placeholder="3000"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.hosts"))+'</span><input type="text" data-ai="'+i+'" data-ak="hosts" value="'+esc((app.hosts||[]).join(", "))+'" placeholder="api.example.com, www.example.com, *"></label>'+
         '<label class="af"><span>'+esc(t("ap.f.path_prefix"))+'</span><input type="text" data-ai="'+i+'" data-ak="path_prefix" value="'+esc(app.path_prefix||"/")+'" placeholder="/"></label>'+
         '<label class="af"><span>'+esc(t("ap.f.cwd"))+'</span><input type="text" data-ai="'+i+'" data-ak="cwd" value="'+esc(app.cwd||"")+'" placeholder="/srv/app/myapp"></label>'+
-        '<label class="af"><span>'+esc(t("ap.f.entry"))+'</span><input type="text" data-ai="'+i+'" data-ak="entry" value="'+esc(app.entry||"")+'" placeholder="main.py / app.jar"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.entry"))+'</span><input type="text" data-ai="'+i+'" data-ak="entry" value="'+esc(app.entry||"")+'" placeholder="main.py / app.jar / target/release/app"></label>'+
         '<label class="af" style="grid-column:span 2"><span>'+esc(t("ap.f.command"))+'</span><input type="text" data-ai="'+i+'" data-ak="command" value="'+esc(app.command||"")+'" placeholder="'+esc(t("ap.cmd.ph"))+'"></label>'+
         '<label class="af"><span>'+esc(t("ap.f.args"))+'</span><input type="text" data-ai="'+i+'" data-ak="args" value="'+esc((app.args||[]).join(" "))+'" placeholder="--workers 2"></label>'+
         '<label class="af"><span>'+esc(t("ap.f.health_path"))+'</span><input type="text" data-ai="'+i+'" data-ak="health_path" value="'+esc(app.health_path||"")+'" placeholder="'+esc(t("ap.health.ph"))+'"></label>'+
@@ -4009,6 +4130,23 @@
     }).catch(function(){});
   }
 
+  // 草稿是否已经原样落进服务端配置：启停操作只能针对保存过的应用/守护——
+  // 后端根本不知道这个还没保存的草稿，拿旧名字去调只会报"先起个名字"。
+  function draftSaved(kind, draft){
+    var list = (clone()[kind]) || [];
+    for (var i = 0; i < list.length; i++){
+      if (list[i].name === draft.name) return JSON.stringify(list[i]) === JSON.stringify(draft);
+    }
+    return false;
+  }
+  function flashSave(btnId){
+    var b = $(btnId);
+    if (!b) return;
+    b.classList.add("need-save");
+    clearTimeout(b._needTimer);
+    b._needTimer = setTimeout(function(){ b.classList.remove("need-save"); }, 4000);
+  }
+
   // 两个保存按钮写的是同一份配置（apps + daemons）：一次只保存一个草稿，
   // 另一个未保存的改动就会被服务端回推冲掉——所以统一从这里走。
   function saveAppsPage(btn, msg){
@@ -4036,6 +4174,7 @@
       markEditing();
     });
     $("btn-app-save").addEventListener("click", function(){
+      this.classList.remove("need-save");
       saveAppsPage(this, t("ap.saved"));
     });
     var box = $("app-list");
@@ -4100,8 +4239,21 @@
         if (pre && state.openLogs[i]) pre.scrollTop = pre.scrollHeight;
         return;
       }
-      var name = btn.getAttribute("data-an") || "";
-      if (!name){ toast(t("ap.noname"), "err"); return; }
+      // 从草稿里取最新名字：按钮上的 data-* 是渲染那一刻的快照，刚打完字没保存时
+      // 它还是空的/旧名字。再确认草稿已保存——未保存的改动服务端看不见，不能直接启停。
+      var ad = appDraft()[Number(btn.getAttribute("data-ai"))];
+      var name = ad ? String(ad.name || "").trim() : "";
+      if (!name){
+        toast(t("ap.noname"), "err");
+        var ninp = box.querySelector('[data-ai="'+btn.getAttribute("data-ai")+'"][data-ak="name"]');
+        if (ninp) ninp.focus();
+        return;
+      }
+      if (!draftSaved("apps", ad)){
+        toast(t("ap.save.first"), "warn");
+        flashSave("btn-app-save");
+        return;
+      }
       setBusy(btn, true);
       call("app." + act, {
         payload: {name: name},
@@ -4163,16 +4315,16 @@
         '<input class="rname" data-di="'+i+'" data-dk="name" value="'+esc(d.name||"")+'" placeholder="'+esc(t("dm.name.ph"))+'">'+
         '<span class="sec-hint">'+badge+'</span>'+
         '<span class="grow"></span>'+
-        '<button class="btn btn-sm" data-dact="start" data-dn="'+esc(d.name)+'"'+(running?" disabled":"")+'>'+esc(t("ap.start"))+'</button>'+
-        '<button class="btn btn-sm" data-dact="stop" data-dn="'+esc(d.name)+'"'+(!running?" disabled":"")+'>'+esc(t("ap.stop"))+'</button>'+
-        '<button class="btn btn-sm" data-dact="restart" data-dn="'+esc(d.name)+'">'+esc(t("ap.restart"))+'</button>'+
+        '<button class="btn btn-sm" data-dact="start" data-di="'+i+'"'+(running?" disabled":"")+'>'+esc(t("ap.start"))+'</button>'+
+        '<button class="btn btn-sm" data-dact="stop" data-di="'+i+'"'+(!running?" disabled":"")+'>'+esc(t("ap.stop"))+'</button>'+
+        '<button class="btn btn-sm" data-dact="restart" data-di="'+i+'">'+esc(t("ap.restart"))+'</button>'+
         '<button class="btn btn-sm" data-dact="logs" data-di="'+i+'">'+esc(t("ap.logs"))+'</button>'+
         '<button class="btn btn-sm danger-btn" data-dact="del" data-di="'+i+'">'+esc(t("rl.remove"))+'</button>'+
       '</div>'+
       '<div class="rule-sec"><div class="agrid">'+
         '<label class="af"><span>'+esc(t("dm.f.user"))+'<i class="q" data-tip="'+esc(t("dm.tip.user"))+'">?</i></span><input type="text" data-di="'+i+'" data-dk="user" value="'+esc(d.user||"")+'" placeholder="'+esc(t("dm.ph.user"))+'"></label>'+
         '<label class="af"><span>'+esc(t("dm.f.cwd"))+'</span><input type="text" data-di="'+i+'" data-dk="cwd" value="'+esc(d.cwd||"")+'" placeholder="/opt/app"></label>'+
-        '<label class="af"><span>'+esc(t("dm.f.numprocs"))+'</span><input type="number" min="1" max="64" data-di="'+i+'" data-dk="numprocs" value="'+Number(d.numprocs||1)+'"></label>'+
+        '<label class="af"><span>'+esc(t("dm.f.numprocs"))+'</span><input type="number" min="1" max="64" data-di="'+i+'" data-dk="numprocs" value="'+Number(d.numprocs||1)+'" placeholder="1"></label>'+
         '<label class="af"><span>'+esc(t("dm.f.command"))+'</span><input type="text" data-di="'+i+'" data-dk="command" value="'+esc(d.command||"")+'" placeholder="/opt/app/server --port 8080"></label>'+
         '<label class="af" style="grid-column:1/-1"><span>'+esc(t("dm.f.env"))+'<i class="q" data-tip="'+esc(t("dm.tip.env"))+'">?</i></span><textarea data-di="'+i+'" data-dk="env" rows="2" placeholder="KEY=VALUE">'+esc(envToText(d.env))+'</textarea></label>'+
       '</div>'+
@@ -4226,6 +4378,7 @@
       markEditing();
     });
     $("btn-daemon-save").addEventListener("click", function(){
+      this.classList.remove("need-save");
       saveAppsPage(this, t("dm.saved"));
     });
     var box = $("daemon-list");
@@ -4270,8 +4423,19 @@
         if (pre && state.openDaemonLogs[i]) pre.scrollTop = pre.scrollHeight;
         return;
       }
-      var name = btn.getAttribute("data-dn") || "";
-      if (!name){ toast(t("ap.noname"), "err"); return; }
+      var dd = daemonDraft()[Number(btn.getAttribute("data-di"))];
+      var name = dd ? String(dd.name || "").trim() : "";
+      if (!name){
+        toast(t("dm.noname"), "err");
+        var dn = box.querySelector('[data-di="'+btn.getAttribute("data-di")+'"][data-dk="name"]');
+        if (dn) dn.focus();
+        return;
+      }
+      if (!draftSaved("daemons", dd)){
+        toast(t("dm.save.first"), "warn");
+        flashSave("btn-daemon-save");
+        return;
+      }
       setBusy(btn, true);
       call("daemon." + act, {
         payload: {name: name},
@@ -4284,6 +4448,126 @@
         })
         .catch(function(e){ toast(e.message, "err"); })
         .finally(function(){ setBusy(btn, false); });
+    });
+  }
+
+  // ---------- L4 端口转发（TCP / UDP 反向代理） ----------
+  function fwdDraft(){
+    if (!state.forwardsDraft) state.forwardsDraft = (clone().forwards || []).map(function(x){ return JSON.parse(JSON.stringify(x)); });
+    return state.forwardsDraft;
+  }
+  function fwdStatus(name){
+    var list = (state.forwardStatus && state.forwardStatus.forwards) || [];
+    return list.filter(function(f){ return f.name === name; })[0] || null;
+  }
+  function fwdCell(f, i){
+    var st0 = fwdStatus(f.name) || {};
+    var status;
+    if (f.enabled === false){
+      status = '<span class="sec-hint">'+esc(t("fw4.disabled"))+'</span>';
+    } else if (st0.error){
+      status = '<span style="color:var(--red)" title="'+esc(st0.error)+'">'+esc(t("fw4.error"))+' · '+esc(st0.error)+'</span>';
+    } else if (st0.running){
+      var bits = [];
+      if (st0.tcp) bits.push(t("fw4.tcp.stat", {n: st0.tcp_conns || 0, a: st0.tcp_active || 0}));
+      if (st0.udp) bits.push(t("fw4.udp.stat", {n: st0.udp_sessions || 0, p: st0.udp_packets || 0}));
+      var total = (st0.bytes_up || 0) + (st0.bytes_down || 0);
+      bits.push(t("fw4.bytes", {up: fmtBytes(st0.bytes_up || 0), down: fmtBytes(st0.bytes_down || 0)}));
+      status = '<span class="app-dot on"></span><b style="color:var(--green)">'+esc(t("fw4.running"))+'</b> '+
+        '<span class="sec-hint">'+esc(bits.join(" · "))+'</span>';
+    } else {
+      status = '<span class="app-dot"></span><span class="sec-hint">'+esc(t("fw4.binding"))+'</span>';
+    }
+    var protos = ["tcp","udp","both"];
+    var cur = String(f.protocol || "tcp").toLowerCase();
+    if (protos.indexOf(cur) < 0) cur = "tcp";
+    return '<tr data-fi="'+i+'">'+
+      '<td class="c"><input type="checkbox" data-fk="enabled"'+(f.enabled !== false ? " checked" : "")+'></td>'+
+      '<td><input type="text" data-fk="name" value="'+esc(f.name||"")+'" placeholder="'+esc(t("fw4.name.ph"))+'"></td>'+
+      '<td><select data-fk="protocol">'+protos.map(function(p){
+        return '<option value="'+p+'"'+(cur===p?" selected":"")+'>'+p.toUpperCase()+'</option>';
+      }).join("")+'</select></td>'+
+      '<td><input type="text" data-fk="listen" value="'+esc(f.listen||"")+'" placeholder="0.0.0.0:3306"></td>'+
+      '<td><input type="text" data-fk="target" value="'+esc(f.target||"")+'" placeholder="127.0.0.1:3306"></td>'+
+      '<td>'+status+'</td>'+
+      '<td><button class="link danger" data-fwdel="'+i+'">×</button></td>'+
+    '</tr>';
+  }
+  function renderForwards(){
+    var body = $("fwd-body");
+    if (!body) return;
+    var list = fwdDraft();
+    var savedN = (clone().forwards || []).length;
+    if (!list.length){
+      body.innerHTML = '<tr class="empty-row"><td colspan="7">'+esc(t("fw4.empty"))+'</td></tr>';
+    } else {
+      body.innerHTML = list.map(fwdCell).join("");
+    }
+    $("fwd-count").textContent = list.length + " / " + savedN;
+  }
+  function loadForwards(){
+    return api("/api/forwards").then(function(d){
+      state.forwardStatus = d;
+      var page = document.getElementById("p-routes");
+      if (page && page.classList.contains("active")) renderForwards();
+      return d;
+    }).catch(function(){});
+  }
+  function fwdBusy(){
+    var body = $("fwd-body");
+    if (!body) return false;
+    var a = document.activeElement;
+    return !!(a && body.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName));
+  }
+  function bindForwards(){
+    if (!$("fwd-body")) return;
+    var body = $("fwd-body");
+    var apply = function(el){
+      var tr = el.closest("tr");
+      if (!tr) return;
+      var i = Number(tr.getAttribute("data-fi"));
+      var f = fwdDraft()[i];
+      if (!f) return;
+      var k = el.getAttribute("data-fk");
+      if (!k) return;
+      if (k === "enabled") f.enabled = el.checked;
+      else f[k] = el.value;
+      markEditing();
+    };
+    body.addEventListener("input", function(ev){
+      var el = ev.target.closest("[data-fk]");
+      if (el) apply(el);
+    });
+    body.addEventListener("change", function(ev){
+      var el = ev.target.closest("[data-fk]");
+      if (!el) return;
+      apply(el);
+      if (el.tagName === "SELECT" || el.type === "checkbox") renderForwards();
+    });
+    body.addEventListener("click", function(ev){
+      var btn = ev.target.closest("[data-fwdel]");
+      if (!btn) return;
+      fwdDraft().splice(Number(btn.getAttribute("data-fwdel")), 1);
+      renderForwards();
+      markEditing();
+    });
+    $("btn-fwd-add").addEventListener("click", function(){
+      fwdDraft().push({name:"", enabled:true, protocol:"tcp", listen:"", target:""});
+      renderForwards();
+      markEditing();
+      var last = body.querySelector('tr:last-child input[data-fk="name"]');
+      if (last) last.focus();
+    });
+    $("btn-fwd-save").addEventListener("click", function(){
+      var cfg = clone();
+      cfg.forwards = fwdDraft().map(function(x){ return JSON.parse(JSON.stringify(x)); });
+      var btn = this;
+      setBusy(btn, true);
+      save(cfg, t("fw4.saved"), btn).then(function(){
+        state.forwardsDraft = null;
+        renderForwards();
+        setTimeout(loadForwards, 600);
+      }).catch(function(){}).finally(function(){ setBusy(btn, false); });
     });
   }
 
@@ -4867,6 +5151,21 @@
     put("--loading", d && d.loading);
     put("--bg-img", d && d.bg);
 
+    // 自定义 CSS：用外链 <link> 而不是内联 <style>，地址带 mtime 版本，
+    // 换 CSS 后按新 URL 拉取；总开关关掉或没有 CSS 就把 link 摘掉。
+    var cssLink = document.getElementById("optical-custom-css");
+    if (on && d && d.custom_css){
+      if (!cssLink){
+        cssLink = document.createElement("link");
+        cssLink.id = "optical-custom-css";
+        cssLink.rel = "stylesheet";
+        document.head.appendChild(cssLink);
+      }
+      if (cssLink.getAttribute("href") !== d.custom_css) cssLink.setAttribute("href", d.custom_css);
+    } else if (cssLink){
+      cssLink.remove();
+    }
+
     // 面板不透明度：只在启用自定义外观时生效，关掉就回到 1
     var alpha = on && d && d.panel_alpha ? Number(d.panel_alpha) : 100;
     alpha = Math.max(1, Math.min(100, alpha || 100));
@@ -4932,6 +5231,7 @@
     if ($("look-alpha-v")) $("look-alpha-v").textContent = (d.panel_alpha || 100) + "%";
     if ($("f-look-mask")) $("f-look-mask").value = String(d.mask_alpha == null ? 35 : d.mask_alpha);
     if ($("look-mask-v")) $("look-mask-v").textContent = (d.mask_alpha == null ? 35 : d.mask_alpha) + "%";
+    if ($("f-look-gzip")) $("f-look-gzip").value = (d.gzip === false) ? "false" : "true";
     var seg = $("look-seg");
     if (seg){
       var style = (d.enabled && d.chart_style === "bar") ? "bar" : "line";
@@ -4944,6 +5244,35 @@
   function renderLook(d){
     renderLookAssets(d);
     fillLookForm(d);
+    renderLookCssInfo(d);
+  }
+
+  function renderLookCssInfo(d){
+    d = d || state.look || {};
+    var note = $("look-css-note");
+    if (!note) return;
+    if (d.has_custom_css){
+      note.textContent = t("look.css.size", {kb: Math.max(1, Math.round((d.css_bytes || 0) / 1024))}) +
+        (d.enabled ? "" : " · " + t("look.css.needon"));
+    } else {
+      note.textContent = t("look.css.none");
+    }
+  }
+
+  // 编辑框回填：从公开接口直接读原文（cache no-store 绕过 immutable 缓存）；
+  // 正在编辑时不要覆盖用户敲到一半的内容。
+  function loadLookCssText(force){
+    var ta = $("f-look-css");
+    if (!ta) return;
+    if (!force && document.activeElement === ta) return;
+    if (!(state.look && state.look.has_custom_css)){
+      ta.value = "";
+      return;
+    }
+    fetch("/api/branding/css", {credentials: "same-origin", cache: "no-store"})
+      .then(function(r){ return r.ok ? r.text() : ""; })
+      .then(function(txt){ if (force || document.activeElement !== ta) ta.value = txt; })
+      .catch(function(){});
   }
 
   function renderSwatches(cur){
@@ -4959,12 +5288,65 @@
     // 不用 api()：这个接口是公开的，登录页就要用，走 WS 通道反而在登录前不可用
     return fetch("/api/appearance", {credentials: "same-origin"})
       .then(function(r){ return r.json(); })
-      .then(function(d){ state.look = d; applyLook(d); renderLook(d); return d; })
+      .then(function(d){ state.look = d; applyLook(d); renderLook(d); loadLookCssText(false); return d; })
       .catch(function(){});
+  }
+
+  function saveLookCss(btn, css){
+    if (!css || !css.trim()){ toast(t("look.css.empty"), "err"); return; }
+    setBusy(btn, true);
+    api("/api/appearance/css", {
+      method: "POST", headers: {"content-type": "application/json"},
+      body: JSON.stringify({css: css})
+    }).then(function(d){
+      if (!d.ok) throw new Error(d.error || t("look.css.failed"));
+      // 传了 CSS 但外观总开关没开：顺手启用，否则"保存了却没效果"
+      var p = (state.look && state.look.enabled) ? Promise.resolve()
+        : api("/api/appearance", {method: "PUT", headers: {"content-type": "application/json"}, body: JSON.stringify({enabled: true})});
+      return p.then(function(){ return loadAppearance(); }).then(function(){
+        toast(t("look.css.saved"), "ok");
+      });
+    }).catch(function(e){ toast(e.message, "err"); })
+      .finally(function(){ setBusy(btn, false); });
   }
 
   function bindLook(){
     if (!$("look-assets")) return;
+
+    // ---------- 自定义 CSS ----------
+    if ($("btn-look-css-save")){
+      $("btn-look-css-save").addEventListener("click", function(){
+        saveLookCss(this, $("f-look-css").value);
+      });
+      $("btn-look-css-pick").addEventListener("click", function(){ $("look-css-file").click(); });
+      $("look-css-file").addEventListener("change", function(){
+        var f = this.files && this.files[0];
+        this.value = "";
+        if (!f) return;
+        var maxKb = (state.look && state.look.max_css_kb) || 512;
+        if (f.size > maxKb * 1024){ toast(t("look.css.toobig", {kb: maxKb}), "err"); return; }
+        var r = new FileReader();
+        r.onload = function(){
+          var txt = String(r.result || "");
+          $("f-look-css").value = txt;
+          saveLookCss($("btn-look-css-pick"), txt);
+        };
+        r.onerror = function(){ toast(t("look.up.readerr"), "err"); };
+        r.readAsText(f);
+      });
+      $("btn-look-css-del").addEventListener("click", function(){
+        var btn = this;
+        setBusy(btn, true);
+        api("/api/appearance/css", {method: "DELETE"})
+          .then(function(d){
+            if (!d.ok) throw new Error(d.error || t("look.css.failed"));
+            if ($("f-look-css")) $("f-look-css").value = "";
+            toast(t("look.css.deleted"), "ok");
+            return loadAppearance();
+          }).catch(function(e){ toast(e.message, "err"); })
+          .finally(function(){ setBusy(btn, false); });
+      });
+    }
 
     $("look-assets").addEventListener("click", function(ev){
       var pick = ev.target.closest("[data-look-pick]");
@@ -5118,7 +5500,8 @@
     var body = {
       enabled: true, accent: accent, chart_style: style,
       panel_alpha: Number($("f-look-alpha").value) || 100,
-      mask_alpha: Number($("f-look-mask").value)
+      mask_alpha: Number($("f-look-mask").value),
+      gzip: $("f-look-gzip") ? $("f-look-gzip").value === "true" : true
     };
     LOOK_KINDS.forEach(function(m){
       var el = document.querySelector('[data-look-url="'+m.k+'"]');
@@ -6003,12 +6386,12 @@
         }).join("");
         return '<tr data-i="'+i+'">'+
           '<td class="idx">'+(i+1)+'</td>'+
-          '<td><input type="text" data-f="name" value="'+esc(r.name)+'"></td>'+
-          '<td><input type="text" data-f="host" value="'+esc(r.host)+'"></td>'+
-          '<td><input type="text" data-f="path_prefix" value="'+esc(r.path_prefix)+'"></td>'+
+          '<td><input type="text" data-f="name" value="'+esc(r.name)+'" placeholder="api"></td>'+
+          '<td><input type="text" data-f="host" value="'+esc(r.host)+'" placeholder="api.example.com 或 *"></td>'+
+          '<td><input type="text" data-f="path_prefix" value="'+esc(r.path_prefix)+'" placeholder="/api"></td>'+
           '<td>'+(usingTarget
               ? '<select data-f="target">'+beOpts+'</select>'
-              : '<input type="text" data-f="upstream" value="'+esc(r.upstream)+'">')+'</td>'+
+              : '<input type="text" data-f="upstream" value="'+esc(r.upstream)+'" placeholder="http://127.0.0.1:8081">')+'</td>'+
           '<td class="c"><input type="checkbox" data-f="strip_prefix"'+(r.strip_prefix?" checked":"")+'></td>'+
           '<td class="c"><input type="checkbox" data-f="rewrite_host"'+(r.rewrite_host?" checked":"")+'></td>'+
           '<td><input type="number" data-f="timeout_ms" value="'+esc(r.timeout_ms)+'" placeholder="—"></td>'+
@@ -6108,7 +6491,7 @@
       var f = w[spec.k] || {};
       var fields = (spec.fields||[]).map(function(fd){
         return '<div class="field">'+labelWithTip(fd[0], "waf.tip."+spec.k+"."+fd[0])+
-          '<input type="'+fd[1]+'" data-k="'+esc(spec.k)+'" data-f="'+esc(fd[0])+'" value="'+esc(f[fd[0]])+'"></div>';
+          '<input type="'+fd[1]+'" data-k="'+esc(spec.k)+'" data-f="'+esc(fd[0])+'" value="'+esc(f[fd[0]])+'" placeholder="'+(fd[1]==="number"?"0":"")+'"></div>';
       }).join("");
       (spec.selects||[]).forEach(function(sl){
         fields += '<div class="field">'+labelWithTip(sl[0], "waf.tip."+spec.k+"."+sl[0])+
@@ -6124,7 +6507,7 @@
       (spec.lists||[]).forEach(function(l){
         var v = Array.isArray(f[l]) ? f[l].join(", ") : "";
         fields += '<div class="field wide">'+labelWithTip(l+" (comma)", "waf.tip."+spec.k+"."+l)+
-          '<input type="text" data-k="'+esc(spec.k)+'" data-f="'+esc(l)+'" data-list="1" value="'+esc(v)+'"></div>';
+          '<input type="text" data-k="'+esc(spec.k)+'" data-f="'+esc(l)+'" data-list="1" value="'+esc(v)+'" placeholder="'+esc(t("waf.list.ph"))+'"></div>';
       });
       return '<div class="fam"><div class="fam-head">'+
         '<label class="switch"><input type="checkbox" data-k="'+esc(spec.k)+'" data-en="1"'+(f.enabled?" checked":"")+'><span></span></label>'+
@@ -6165,10 +6548,10 @@
           '<option value="response"'+(r.phase==="response"?" selected":"")+'>response</option></select></td>'+
         '<td><select data-f="action">'+["set","add","remove"].map(function(a){
             return '<option value="'+a+'"'+(r.action===a?" selected":"")+'>'+a+'</option>'; }).join("")+'</select></td>'+
-        '<td><input type="text" data-f="name" value="'+esc(r.name)+'"></td>'+
-        '<td><input type="text" data-f="value" value="'+esc(r.value)+'"></td>'+
-        '<td><input type="text" data-f="match_path" value="'+esc(r.match_path)+'"></td>'+
-        '<td><input type="number" data-f="when_status" value="'+esc(r.when_status)+'"></td>'+
+        '<td><input type="text" data-f="name" value="'+esc(r.name)+'" placeholder="x-frame-options"></td>'+
+        '<td><input type="text" data-f="value" value="'+esc(r.value)+'" placeholder="SAMEORIGIN"></td>'+
+        '<td><input type="text" data-f="match_path" value="'+esc(r.match_path)+'" placeholder="/admin/*"></td>'+
+        '<td><input type="number" data-f="when_status" value="'+esc(r.when_status)+'" placeholder="502"></td>'+
         '<td><button class="link danger" data-del="'+i+'">×</button></td></tr>';
     }).join("");
   }
@@ -6241,7 +6624,7 @@
         }).join("");
       return '<tr data-i="'+i+'" data-group="'+esc(g.name)+'">'+
         '<td><input type="text" data-f="name" value="'+esc(g.name)+'" placeholder="app"></td>'+
-        '<td><input type="text" data-f="note" value="'+esc(g.note||"")+'"></td>'+
+        '<td><input type="text" data-f="note" value="'+esc(g.note||"")+'" placeholder="备注，如 主站后端"></td>'+
         '<td><select data-f="strategy">'+opts+'</select></td>'+
         '<td><input type="number" data-f="cache_ttl_secs" value="'+(g.cache_ttl_secs==null?"":g.cache_ttl_secs)+'" placeholder="全局"></td>'+
         '<td class="num grp-members" style="color:var(--ink-2)">'+esc(t("be.members",{h:st.healthy||0,n:st.members||0}))+'</td>'+
@@ -6312,13 +6695,13 @@
       var st = live[b.name] || {};
       return '<tr data-i="'+i+'" data-name="'+esc(b.name)+'">'+
         '<td class="c"><input type="checkbox" data-f="enabled"'+(b.enabled?" checked":"")+'></td>'+
-        '<td><input type="text" data-f="name" value="'+esc(b.name)+'"></td>'+
+        '<td><input type="text" data-f="name" value="'+esc(b.name)+'" placeholder="app-1"></td>'+
         '<td><input type="text" data-f="group" value="'+esc(b.group||"")+'" placeholder="—"></td>'+
-        '<td><input type="text" data-f="url" value="'+esc(b.url)+'"></td>'+
-        '<td><input type="number" data-f="weight" value="'+esc(b.weight)+'"></td>'+
-        '<td><input type="text" data-f="note" value="'+esc(b.note||"")+'"></td>'+
-        '<td><input type="text" data-f="health_path" value="'+esc(b.health_path)+'"></td>'+
-        '<td><input type="number" data-f="health_interval_secs" value="'+esc(b.health_interval_secs)+'"></td>'+
+        '<td><input type="text" data-f="url" value="'+esc(b.url)+'" placeholder="http://127.0.0.1:8081"></td>'+
+        '<td><input type="number" data-f="weight" value="'+esc(b.weight)+'" placeholder="1"></td>'+
+        '<td><input type="text" data-f="note" value="'+esc(b.note||"")+'" placeholder="备注，如 主力节点"></td>'+
+        '<td><input type="text" data-f="health_path" value="'+esc(b.health_path)+'" placeholder="/healthz"></td>'+
+        '<td><input type="number" data-f="health_interval_secs" value="'+esc(b.health_interval_secs)+'" placeholder="10"></td>'+
         '<td class="c be-state">'+backendBadge(st)+'</td>'+
         '<td><button class="link danger" data-del="'+i+'">×</button></td></tr>';
     }).join("");
@@ -6389,8 +6772,8 @@
     if (!rows.length){ $("error-bodies").innerHTML = emptyRow(3, "empty.generic"); return; }
     $("error-bodies").innerHTML = rows.map(function(r,i){
       return '<tr data-i="'+i+'">'+
-        '<td><input type="number" data-f="code" min="400" max="599" value="'+esc(r.code)+'"></td>'+
-        '<td><textarea data-f="body" spellcheck="false">'+esc(r.body||"")+'</textarea></td>'+
+        '<td><input type="number" data-f="code" min="400" max="599" value="'+esc(r.code)+'" placeholder="404"></td>'+
+        '<td><textarea data-f="body" spellcheck="false" placeholder="&lt;h1&gt;{{status}} {{reason}}&lt;/h1&gt;">'+esc(r.body||"")+'</textarea></td>'+
         '<td><button class="link danger" data-del="'+i+'">×</button></td></tr>';
     }).join("");
   }
@@ -6903,6 +7286,7 @@
     renderSites();
     renderApps();
     renderDaemons();
+    renderForwards();
     renderSearch($("gs-input") ? $("gs-input").value : "");
     renderFirewallForm();
   }
@@ -7041,6 +7425,11 @@
       state.daemonStatus = { daemons: s.daemons };
       refreshAppsLive();
     }
+    if (s.forwards){
+      state.forwardStatus = { forwards: s.forwards };
+      var rp = document.getElementById("p-routes");
+      if (rp && rp.classList.contains("active") && !fwdBusy()) renderForwards();
+    }
     state.metrics = s.metrics || {};
     state.metrics.top = s.top || {ua:[],ip:[],rules:[]};
     state.metrics.backends = s.backend_list || [];
@@ -7122,6 +7511,8 @@
   document.addEventListener("click", function(ev){
     var item = ev.target.closest && ev.target.closest('.rail-item[data-page="p-ports"]');
     if (item){ loadFirewall(); loadTls(); }
+    var routeItem = ev.target.closest && ev.target.closest('.rail-item[data-page="p-routes"]');
+    if (routeItem) loadForwards();
     var appItem = ev.target.closest && ev.target.closest('.rail-item[data-page="p-apps"]');
     // 有推送就不为一次翻页再发一轮 HTTP；没连上时才现取
     if (appItem && !state.ws){ loadAppStatus(); loadDaemonStatus(); }
@@ -7181,7 +7572,7 @@
       // 失败的那个会以 [boot] 前缀打到控制台，方便一眼定位。
       [["bindCopy",bindCopy],["fillViewSelects",fillViewSelects],["bindRank",bindRank],
        ["bindRules",bindRules],["bindAnTiles",bindAnTiles],["bindSites",bindSites],
-       ["bindApps",bindApps],["bindDaemons",bindDaemons],["bindSearch",bindSearch],["bindPorts",bindPorts],
+       ["bindApps",bindApps],["bindDaemons",bindDaemons],["bindForwards",bindForwards],["bindSearch",bindSearch],["bindPorts",bindPorts],
        ["bindAcl",bindAcl],["bindLook",bindLook]].forEach(function(p){
         try { p[1](); } catch(e) { console.error("[boot] " + p[0] + " 绑定失败", e); }
       });

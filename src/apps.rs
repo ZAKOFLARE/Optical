@@ -163,6 +163,15 @@ impl AppConfig {
                         format!("./{entry}")
                     }
                 }
+                // Rust：没写入口就当 Cargo 项目跑 release；写了 entry 就按二进制路径执行
+                // （和 go 一致：./app 或 ./target/release/app）。
+                "rust" | "rs" => {
+                    if entry.is_empty() {
+                        "cargo run --release".to_string()
+                    } else {
+                        format!("./{entry}")
+                    }
+                }
                 _ => entry.to_string(),
             }
         };
@@ -1396,6 +1405,12 @@ mod tests {
         a.kind = "node".into();
         a.entry = "server.js".into();
         assert_eq!(a.command_line(), "node server.js");
+        // Rust：空入口跑 cargo，写了入口按二进制路径
+        a.kind = "rust".into();
+        a.entry = "".into();
+        assert_eq!(a.command_line(), "cargo run --release");
+        a.entry = "target/release/bot".into();
+        assert_eq!(a.command_line(), "./target/release/bot");
     }
 
     #[test]

@@ -1,9 +1,10 @@
-//! 外观自定义：主题色、图表样式、背景与图标。
+//! 外观自定义：主题色、图表样式、背景、图标、自定义 CSS 与资源压缩。
 //!
-//! 设计取舍：**只有标量进配置文件，图片不进**。
-//! 图片落在 `data_dir/branding/<kind>.<ext>`，URL 由文件本身现算（mtime 做版本号）。
-//! 把路径或 URL 写进配置，迟早会和磁盘对不上——删了文件、迁了目录、换了实例，
-//! 配置里那条 URL 依然指着不存在的名字，界面上就是一片空白。让文件当唯一事实。
+//! 设计取舍：**只有标量进配置文件，图片/CSS 不进**。
+//! 资源落在 `data_dir/branding/<kind>.<ext>` 与 `branding/custom.css`，
+//! URL 由文件本身现算（mtime 做版本号）。把路径或 URL 写进配置，迟早会和磁盘对不上——
+//! 删了文件、迁了目录、换了实例，配置里那条 URL 依然指着不存在的名字，
+//! 界面上就是一片空白。让文件当唯一事实。
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,10 @@ pub const KINDS: [&str; 4] = ["bg", "loading", "login", "rail"];
 
 /// 单张图上限。背景图会被浏览器解码成位图，太大只会拖慢首屏。
 pub const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
+/// 自定义 CSS 上限：够写几百条覆盖规则，又不至于把控制台加载拖垮。
+pub const MAX_CSS_BYTES: usize = 512 * 1024;
+/// 自定义 CSS 的文件名（放在 branding 目录里，和图片资源同处）
+pub const CSS_FILE: &str = "custom.css";
 
 fn default_accent() -> String {
     "#0052d9".to_string()
@@ -48,6 +53,15 @@ pub struct AppearanceConfig {
     pub login_url: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub rail_url: String,
+    /// 个性化资源（品牌图、自定义 CSS、SVG 等文本资源）是否启用 gzip 压缩。
+    /// 默认开：控制台在弱网/远端打开时，一个未压缩的 SVG/CSS 也要几十 KB。
+    /// 已压缩的位图（png/jpg/webp…）不会再压——gzip 只会让它更大。
+    #[serde(default = "default_true")]
+    pub gzip: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppearanceConfig {
@@ -62,6 +76,7 @@ impl Default for AppearanceConfig {
             loading_url: String::new(),
             login_url: String::new(),
             rail_url: String::new(),
+            gzip: true,
         }
     }
 }
@@ -234,6 +249,78 @@ pub fn delete_asset(data_dir: &Path, kind: &str) -> bool {
     }
 }
 
+/// 自定义 CSS 的落盘信息（给前端回显「已上传 / 大小 / 版本地址」）。
+#[derive(Debug, Clone, Serialize)]
+pub struct CssAsset {
+    pub url: String,
+    pub bytes: u64,
+    pub uploaded_ms: i64,
+}
+
+fn css_path(data_dir: &Path) -> PathBuf {
+    branding_dir(data_dir).join(CSS_FILE)
+}
+
+/// 保存自定义 CSS（整段覆盖）。空内容视为清除，由调用方决定怎么处理，这里直接拒绝。
+pub fn save_css(data_dir: &Path, raw: &str) -> Result<CssAsset> {
+    // 去掉 UTF-8 BOM：浏览器外链 CSS 对 BOM 宽容，但没必要把它写进磁盘
+    let text = raw.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        bail!("CSS 内容为空");
+    }
+    if text.len() > MAX_CSS_BYTES {
+        bail!(
+            "CSS 太大（{} KB），上限 {} KB",
+            text.len() / 1024,
+            MAX_CSS_BYTES / 1024
+        );
+    }
+    let dir = branding_dir(data_dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    let p = css_path(data_dir);
+    std::fs::write(&p, text.as_bytes()).with_context(|| format!("写入失败: {}", p.display()))?;
+    let _ = std::fs::set_permissions(&p, perms(0o644));
+    css_asset(data_dir).with_context(|| "写入后读不到 CSS 文件".to_string())
+}
+
+fn css_asset(data_dir: &Path) -> Option<CssAsset> {
+    let p = css_path(data_dir);
+    let meta = std::fs::metadata(&p).ok()?;
+    let ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some(CssAsset {
+        url: format!("/api/branding/css?v={ms}"),
+        bytes: meta.len(),
+        uploaded_ms: ms,
+    })
+}
+
+/// 读自定义 CSS 原文（给编辑框回填 / 接口返回）。
+pub fn read_css_text(data_dir: &Path) -> Option<String> {
+    let p = css_path(data_dir);
+    if !p.is_file() {
+        return None;
+    }
+    std::fs::read_to_string(p).ok()
+}
+
+/// 读自定义 CSS 字节（给 HTTP 响应，保留原始字节避免重复转码）。
+pub fn read_css(data_dir: &Path) -> Option<Vec<u8>> {
+    let p = css_path(data_dir);
+    if !p.is_file() {
+        return None;
+    }
+    std::fs::read(p).ok()
+}
+
+pub fn delete_css(data_dir: &Path) -> bool {
+    std::fs::remove_file(css_path(data_dir)).is_ok()
+}
+
 #[cfg(unix)]
 fn perms(mode: u32) -> std::fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
@@ -305,6 +392,16 @@ pub fn payload(cfg: &AppearanceConfig, data_dir: &Path) -> serde_json::Value {
         "rail_url": cfg.rail_url,
         "assets": assets,
         "max_asset_mb": MAX_ASSET_BYTES / 1024 / 1024,
+        // 自定义 CSS：只在总开关打开时生效；文件还在但关掉开关时 URL 置空
+        "custom_css": if cfg.enabled {
+            css_asset(data_dir).map(|c| c.url).unwrap_or_default()
+        } else {
+            String::new()
+        },
+        "has_custom_css": css_asset(data_dir).is_some(),
+        "css_bytes": css_asset(data_dir).map(|c| c.bytes).unwrap_or(0),
+        "max_css_kb": MAX_CSS_BYTES / 1024,
+        "gzip": cfg.gzip,
     })
 }
 
@@ -435,6 +532,41 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["rail.jpg".to_string()], "{names:?}");
+    }
+
+    #[test]
+    fn custom_css_roundtrip_and_limits() {
+        let dir = tmp();
+        assert!(read_css(&dir).is_none());
+        let a = save_css(&dir, "\u{feff}.app{color:red}").unwrap();
+        assert!(a.url.starts_with("/api/branding/css?v="));
+        assert_eq!(read_css_text(&dir).unwrap(), ".app{color:red}");
+        // 空内容/超限都要拒绝，且不破坏原文件
+        assert!(save_css(&dir, "   ").is_err());
+        let too_big = "a".repeat(MAX_CSS_BYTES + 1);
+        assert!(save_css(&dir, &too_big).is_err());
+        assert_eq!(read_css_text(&dir).unwrap(), ".app{color:red}");
+        assert!(delete_css(&dir));
+        assert!(read_css(&dir).is_none());
+        assert!(!delete_css(&dir));
+    }
+
+    #[test]
+    fn gzip_defaults_on_and_payload_exposes_css() {
+        let dir = tmp();
+        let mut c = AppearanceConfig::default();
+        c.enabled = true;
+        assert!(c.gzip, "个性化资源默认开 gzip");
+        save_css(&dir, ".x{}").unwrap();
+        let v = payload(&c, &dir);
+        assert!(v["custom_css"].as_str().unwrap().starts_with("/api/branding/css"));
+        assert_eq!(v["has_custom_css"], true);
+        assert_eq!(v["gzip"], true);
+        // 关掉外观总开关后不再注入 CSS（文件保留）
+        c.enabled = false;
+        let v = payload(&c, &dir);
+        assert_eq!(v["custom_css"], "");
+        assert_eq!(v["has_custom_css"], true);
     }
 
     #[test]

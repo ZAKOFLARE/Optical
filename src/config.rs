@@ -56,6 +56,9 @@ pub struct Config {
     /// 进程守护：Supervisor 式托管单一二进制（不映射端口，只管把进程跑稳）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub daemons: Vec<crate::apps::DaemonConfig>,
+    /// L4 端口转发（TCP / UDP 反向代理）：只搬字节，不经过 HTTP 管线
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<crate::forward::ForwardConfig>,
     /// 系统防火墙联动（端口放行），和 rules 刻意分开
     pub firewall: crate::firewall::FirewallConfig,
     /// IP 黑白名单：数据面入口的第一道闸
@@ -1639,7 +1642,9 @@ impl Config {
             };
             if r.name.trim().is_empty() {
                 errs.push(format!("{tag}: name 不能为空"));
-            } else if !seen.insert(r.name.clone()) {
+            } else if !r.synthetic && !seen.insert(r.name.clone()) {
+                // `[[apps]]` 一个应用绑多个 host 时会展开成多条同名合成路由（app:<name>），
+                // 它们共用同一个上游、只是 host 不同，不算重名。用户手写的路由照旧查重。
                 errs.push(format!("{tag}: name 重复"));
             }
             if !r.path_prefix.starts_with('/') {
@@ -1830,6 +1835,78 @@ impl Config {
                         d.name, k
                     ));
                 }
+            }
+        }
+
+        // ---- L4 端口转发 ----
+        let mut seen_forward = std::collections::HashSet::new();
+        let mut seen_fwd_listen: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        // 和 HTTP 监听撞同一地址端口必挂：保存时就报，别等运行时 bind 失败
+        let reserved: Vec<(String, std::net::SocketAddr)> = [
+            ("server.listen", self.server.listen.as_str()),
+            ("server.admin_listen", self.server.admin_listen.as_str()),
+            ("tls.listen", self.tls.listen.as_str()),
+        ]
+        .iter()
+        .filter_map(|(n, a)| a.parse::<std::net::SocketAddr>().ok().map(|sa| (n.to_string(), sa)))
+        .collect();
+        for (i, f) in self.forwards.iter().enumerate() {
+            let tag = if f.name.trim().is_empty() {
+                format!("forwards[{i}]")
+            } else {
+                format!("forwards[{i}]({})", f.name)
+            };
+            if f.name.trim().is_empty() {
+                errs.push(format!("{tag}: name 不能为空"));
+            } else if !seen_forward.insert(f.name.clone()) {
+                errs.push(format!("{tag}: name 重复"));
+            }
+            let proto = f.protocol.trim().to_ascii_lowercase();
+            if !matches!(
+                proto.as_str(),
+                "tcp" | "udp" | "both" | "tcp+udp" | "tcp/udp" | "tcp,udp" | "all"
+            ) {
+                errs.push(format!(
+                    "{tag}: protocol 只能是 tcp / udp / both，实际是 {:?}",
+                    f.protocol
+                ));
+            }
+            match f.listen.trim().parse::<std::net::SocketAddr>() {
+                Ok(sa) => {
+                    if let Some((who, _)) = reserved.iter().find(|(_, r)| *r == sa) {
+                        errs.push(format!(
+                            "{tag}: listen {} 与 {who} 冲突（HTTP 网关/管理面/TLS 已占用）",
+                            f.listen.trim()
+                        ));
+                    }
+                    let (tcp, udp) = f.protos();
+                    if f.enabled {
+                        if tcp
+                            && !seen_fwd_listen.insert(("tcp".into(), sa.to_string()))
+                        {
+                            errs.push(format!("{tag}: TCP 监听 {} 和其它转发重复", f.listen.trim()));
+                        }
+                        if udp
+                            && !seen_fwd_listen.insert(("udp".into(), sa.to_string()))
+                        {
+                            errs.push(format!("{tag}: UDP 监听 {} 和其它转发重复", f.listen.trim()));
+                        }
+                    }
+                }
+                Err(_) => errs.push(format!(
+                    "{tag}: listen 必须是 IP:端口（如 0.0.0.0:3306），实际是 {:?}",
+                    f.listen
+                )),
+            }
+            let t = f.target.trim();
+            match t.rsplit_once(':') {
+                Some((host, port)) if !host.is_empty() && !host.contains(char::is_whitespace)
+                    && port.parse::<u16>().map(|p| p > 0).unwrap_or(false) => {}
+                _ => errs.push(format!(
+                    "{tag}: target 必须是 host:端口（如 127.0.0.1:3306），实际是 {:?}",
+                    f.target
+                )),
             }
         }
 
@@ -2326,6 +2403,34 @@ mod tests {
         let n = back.routes.iter().filter(|r| r.name == "app:demo").count();
         assert_eq!(n, 1, "重复展开不该产生两条同名路由");
         assert!(back.validate().is_empty(), "{:?}", back.validate());
+    }
+
+    #[test]
+    fn app_with_multiple_hosts_expands_and_validates() {
+        // 回归：一个应用绑定多个域名时，展开出的多条合成路由同名；
+        // 校验层以前把重名一律当错，导致"多 hostname 保存就报 name 重复"。
+        let mut c = Config::default();
+        c.apps.push(crate::apps::AppConfig {
+            name: "multi".into(),
+            port: 18100,
+            hosts: vec!["a.example.com".into(), "b.example.com".into(), "*.c.example.com".into()],
+            command: "python3 app.py".into(),
+            ..Default::default()
+        });
+        c.expand_apps();
+        let n = c.routes.iter().filter(|r| r.name == "app:multi").count();
+        assert_eq!(n, 3, "三个 host 应展开出三条合成路由");
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+
+        // 用户手写的两条同名路由仍然要被拦下
+        let mut bad = Config::default();
+        bad.routes.push(RouteConfig::new("dup", "*", "/a", "http://127.0.0.1:1"));
+        bad.routes.push(RouteConfig::new("dup", "*", "/b", "http://127.0.0.1:1"));
+        assert!(
+            bad.validate().iter().any(|e| e.contains("name 重复")),
+            "{:?}",
+            bad.validate()
+        );
     }
 
     #[test]

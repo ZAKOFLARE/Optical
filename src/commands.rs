@@ -433,6 +433,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             if daemons > 0 {
                 tracing::info!(daemons, "守护进程已随网关停止");
             }
+            state.forwards.shutdown_all().await;
         }
         // 文件式停止请求：`optical stop` 落一个文件，这里轮询到就走同一条排空链。
         // 为什么不用信号：Windows 上 SIGTERM 根本不存在，terminate 是硬杀，
@@ -461,6 +462,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             if daemons > 0 {
                 tracing::info!(daemons, "守护进程已随网关停止");
             }
+            state.forwards.shutdown_all().await;
         }
     }
     let _ = std::fs::remove_file(&token_path);

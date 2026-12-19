@@ -176,6 +176,8 @@ pub struct AppState {
     pub apps: Arc<crate::apps::AppManager>,
     /// 单一二进制进程守护（Supervisor 式：用户 / 份数 / 环境变量 / 自启）
     pub daemons: Arc<crate::apps::DaemonManager>,
+    /// L4 端口转发（TCP / UDP）
+    pub forwards: Arc<crate::forward::ForwardManager>,
     last_sample: Mutex<LastSample>,
     pub cache: ResponseCache,
     pub backends: Arc<BackendRegistry>,
@@ -269,6 +271,7 @@ impl AppState {
             sys_prev: Mutex::new(None),
             apps: Arc::new(crate::apps::AppManager::default()),
             daemons: Arc::new(crate::apps::DaemonManager::default()),
+            forwards: Arc::new(crate::forward::ForwardManager::default()),
             last_sample: Mutex::new(LastSample::default()),
             cache: ResponseCache::default(),
             backends: Arc::new(BackendRegistry::default()),
@@ -998,25 +1001,28 @@ pub fn spawn_apps_supervisor(state: Arc<AppState>) {
     tokio::spawn(async move {
         // 启动时先按 autostart 拉一轮（动态项目 + 进程守护共用同一个 2 秒节拍：
         // 进程管理是同一件事的两种形态，没必要开两条巡检循环）
-        let (apps, daemons, base) = {
+        let (apps, daemons, forwards, base) = {
             let cfg = state.request_config().await;
             (
                 cfg.apps.clone(),
                 cfg.daemons.clone(),
+                cfg.forwards.clone(),
                 state.base_dir().to_path_buf(),
             )
         };
         state.apps.supervise(&apps, &base).await;
         state.daemons.supervise(&daemons, &base).await;
+        state.forwards.reconcile(&forwards).await;
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let (apps, daemons, base) = {
+            let (apps, daemons, forwards, base) = {
                 let cfg = state.request_config().await;
                 (
                     cfg.apps.clone(),
                     cfg.daemons.clone(),
+                    cfg.forwards.clone(),
                     state.base_dir().to_path_buf(),
                 )
             };
@@ -1024,6 +1030,7 @@ pub fn spawn_apps_supervisor(state: Arc<AppState>) {
             state.apps.reap_removed(&apps).await;
             state.daemons.tick(&daemons, &base).await;
             state.daemons.reap_removed(&daemons).await;
+            state.forwards.reconcile(&forwards).await;
         }
     });
 }
@@ -1091,6 +1098,10 @@ pub fn spawn_watcher(state: Arc<AppState>) {
                     Ok(()) => {
                         let mut cfg = cfg;
                         state.overrides.read().await.apply(&mut cfg);
+                        // 必须在展开 `[[apps]]` **之后**再比较与入内存：
+                        // 磁盘上只有用户路由，不展开的话每次保存 1 秒后都会被热重载，
+                        // 把动态项目的合成路由整批冲掉（路由表回到 routes=0，全部走默认上游）。
+                        cfg.expand_apps();
                         // 自己写盘也会触发 mtime 变化。如果读出来跟内存里一模一样，
                         // 就只是"回声"：**不能**动版本号，否则页面刚保存完、
                         // 下一次保存就会撞乐观锁，表现就是"必须刷新页面才能再存一次"。
@@ -1241,6 +1252,53 @@ mod tests {
         let top = s.top_rules(5);
         assert!(top.iter().any(|(k, c)| k == "sql-union-select" && *c == 2));
         assert!(top.iter().any(|(k, c)| k == "family:sql" && *c == 2));
+    }
+
+    #[tokio::test]
+    async fn watcher_reload_keeps_synthetic_app_routes() {
+        // 回归：watcher 读盘后漏了 expand_apps，保存 1 秒后热重载会把 `[[apps]]`
+        // 展开出来的合成路由整批冲掉（多 hostname / 单 host 一样中招）。
+        let dir = std::env::temp_dir().join(format!(
+            "optical-state-apps-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("optical.toml");
+        let mut c = Config::default();
+        c.apps.push(crate::apps::AppConfig {
+            name: "demo".into(),
+            port: 18100,
+            hosts: vec!["a.example.com".into(), "b.example.com".into()],
+            command: "python3 app.py".into(),
+            ..Default::default()
+        });
+        let st = Arc::new(AppState::new(c.clone(), path.clone(), Overrides::default()));
+        st.apply(c).await.unwrap();
+
+        // 模拟 watcher：从磁盘重新读 → 展开 → 与内存比较
+        let mut loaded = Config::load(&path).unwrap();
+        loaded.expand_apps();
+        let mem = st.snapshot().await;
+        assert_eq!(
+            mem.to_toml(),
+            loaded.to_toml(),
+            "两边都展开后应判定为回声，不能触发重载"
+        );
+        let n = loaded
+            .routes
+            .iter()
+            .filter(|r| r.name == "app:demo")
+            .count();
+        assert_eq!(n, 2, "两个 host 展开两条合成路由");
+        assert!(loaded
+            .routes
+            .iter()
+            .any(|r| r.name == "app:demo" && r.host == "b.example.com"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
