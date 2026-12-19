@@ -54,6 +54,8 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 39 | 端口转发（L4 反代） | `[[forwards]]`：TCP / UDP / both 原始字节转发（监听 IP:端口 → 目标 host:端口），不经过 HTTP 管线/WAF/规则/缓存；独立任务按配置指纹热对齐（2 秒内生效、删除即停、绑定失败显示原因并每 3 秒重试）；每项统计连接数/活跃数/上下行字节；`/api/forwards`、WS 查询、快照推送、`/api/health` 不受影响；WebUI 在「路由」页下方 | ✅ |
 | 40 | 外观增强 | 个性化资源默认 gzip（`appearance.gzip` 可关，SVG/CSS 等文本资源生效，已压缩位图不再二次压）；支持上传/编辑**自定义 CSS**（`branding/custom.css`，≤512 KB，`/api/branding/css` 外链注入，保存即生效、自动启用外观） | ✅ |
 | 41 | 排行榜导出扩展 | 导出 CSV / TXT 可选「详细数据」或「仅列表（一行一个 key，无表头无 BOM）」——列表可直接粘进 IP 黑白名单导入框 | ✅ |
+| 42 | CLI 与实例定位修复 | `optical install` 写 `optical.conf` 指针（PATH 副本不再把 `passwd` 写进 cwd 影子配置 → 改了密码仍 401）；配置解析顺序加指针与 `/opt/Optical/optical.toml` 兜底；pid 文件在 bind 成功后才写、退出只删自己的；systemd 托管实例的 `stop/start/restart` 自动走 `systemctl` 并等健康；pid 文件失效时按 `--config`/cwd 在 `/proc` 精确找回同配置实例 | ✅ |
+| 43 | 全局检索对齐 | 输入框与「跳过去」按钮统一 34px 高、左右内边距与卡片头对齐（14px，移动端 12px），计数区固定宽度防跳动；空查询不再重复右上角提示 | ✅ |
 | 38 | 进程守护（Supervisor 式） | `[[daemons]]`：单一二进制托管，不映射端口；启动用户（Unix getpwnam_r + uid/gid，连同 HOME/USER）、运行目录、启动命令、进程数量（1..64，每份注入 PROCESS_NUM/PROCESS_COUNT）、环境变量（KEY=VALUE）、自动重启、自动启动；独立进程组 SIGTERM→SIGKILL 收尾；`/api/daemons` 与 `/api/daemons/{name}/{start,stop,restart}`、WS `daemon.*`、快照推送与日志尾巴；WebUI 在「应用」页下半部分，开关样式向 Supervisor 看齐 | ✅ |
 
 > **关于 QUIC**：HTTP/3 已落地（`tls.quic = true`）：quinn 传输 + h3 帧层 + TLS1.3，
@@ -174,7 +176,7 @@ Windows 和 Linux 上都交叉不出来。这是所有带 ring 的 Rust 项目�
 optical run [--listen --admin-listen --upstream --timeout-ms --log-level]
 optical config show | path | init [--force] | validate | set <key> <value>
 optical route list | add [--backend NAME | --backend-group GROUP] | remove
-optical passwd <明文口令> [--write]      # 生成 argon2 哈希；--write 直接写进配置
+optical passwd <明文口令> [--print]      # 生成 argon2 哈希并写入配置（默认写入；--print 只打印）
 optical status [--json] [--admin ADDR]
 optical                                  # 没有实例就启动；已有实例时 = optical logs
 optical logs [-n 40] [-f] [--json]        # 看日志（自动识别 out.log / *.log / data_dir）
@@ -195,6 +197,19 @@ optical totp status | off                           # 离线看/关 2FA（忘密
 Windows 上根本没有 SIGTERM，`TerminateProcess` 是硬杀——硬杀就等于丢在途请求、
 留孤儿进程。网关每 250ms 轮询这个文件，命中后走和 SIGINT/SIGTERM 完全相同的排空链
 （停止接入 → 等在途连接 → 收托管应用）。`--force` 只在超时后补 SIGKILL / `taskkill /F`。
+
+`install` 复制二进制时会在安装目录写一个 `optical.conf` 指针，记下当前实例的配置绝对路径。
+之后在任何目录敲 `optical`（PATH 里那份副本）都会顺着指针找到真实配置，不会再把口令写进
+`cwd/optical.toml` 这种影子配置；旧安装没有指针时兜底探测 `/opt/Optical/optical.toml`。
+配置查找顺序：`-c/--config` > `OPTICAL_CONFIG` > 可执行文件同目录 `optical.toml` > 安装指针
+> `/opt/Optical/optical.toml` > 当前目录 `optical.toml`。
+
+若实例由 systemd 单元托管（进程在 `.service` cgroup 里，或 unit 的 `ExecStart` 用的正是
+这份配置），`stop/start/restart` 自动改用 `systemctl stop/start/restart <unit>` 并等健康检查——
+否则 `Restart=always` 会在两秒后把进程重新拉起，看起来就是"stop 不生效"。pid 文件在必需监听
+真正绑定成功后才写入，退出时只清理属于自己的 pid；端口冲突的短命进程不会再覆盖/删掉正在
+运行实例的 pid 文件。pid 文件失效时，`stop/start/restart/status` 还会按命令行里的 `--config`
+（或 cwd）在 `/proc` 里精确找回同一份配置的实例。
 
 `start` 是后台拉起（Unix `setsid`、Windows `DETACHED_PROCESS`），日志写到
 `<配置名>.out.log`；`--wait N` 会等到 `/api/health` 通过才算成功——spawn 成功不等于

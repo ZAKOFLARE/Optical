@@ -273,13 +273,20 @@
   /* 自定义规则编辑器 */
   .rule-card{padding:14px 16px;margin-bottom:12px}
   .gs-card{margin-top:12px}
-  .gs-box{display:flex;align-items:center;gap:10px;padding:0 18px 10px}
-  .gs-box input{flex:1;height:34px;border:1px solid var(--line-2);border-radius:var(--r);
-    background:var(--panel);color:var(--ink);padding:0 10px;font-family:inherit;font-size:13px}
+  /* 左右内边距和 .card-head 的 14px 对齐；输入框与按钮同高 34px（以前按钮是 .btn-sm 26px，
+     比输入框矮一截，视觉上永远"没对齐"）。count 留固定最小宽度，出结果时输入框不跳。 */
+  .gs-box{display:flex;align-items:center;gap:8px;padding:12px 14px}
+  .gs-box input{flex:1;min-width:0;height:34px;border:1px solid var(--line-2);border-radius:var(--r);
+    background:var(--panel);color:var(--ink);padding:0 10px;font-family:inherit;font-size:13px;
+    box-sizing:border-box}
   .gs-box input:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-soft)}
-  .gs-count{font-size:11.5px;color:var(--ink-3)}
+  .gs-box .btn{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;
+    height:34px;padding:0 14px;font-size:13px;line-height:1;white-space:nowrap;box-sizing:border-box}
+  .gs-count{flex:0 0 auto;min-width:22px;text-align:right;font-size:11.5px;color:var(--ink-3);
+    font-variant-numeric:tabular-nums}
   .gs-list{display:flex;flex-direction:column;padding:0 0 6px}
-  .gs-row{display:flex;align-items:center;gap:10px;padding:7px 18px;cursor:pointer;
+  .gs-list:empty{display:none}
+  .gs-row{display:flex;align-items:center;gap:10px;padding:7px 14px;cursor:pointer;
     border-top:1px solid var(--line);font-size:12.5px}
   .gs-row:hover{background:var(--bg)}
   .gs-row .k{flex:0 0 46px;font-size:10.5px;letter-spacing:.04em;color:var(--ink-3);text-transform:uppercase}
@@ -607,6 +614,8 @@
     .card-head{padding:9px 12px;flex-wrap:wrap;row-gap:6px}
     .card-head h3{white-space:nowrap;flex:0 0 auto}
     .card-body{padding:10px 12px}
+    .gs-box{padding:10px 12px}
+    .gs-row{padding:7px 12px}
     /* 会话列表：5 列固定 grid（最小 596px）在手机上必溢出。
        改成两行 flex：设备名独占一行，IP/最近/到期一行，下线按钮靠右。 */
     .dev-head{display:none}
@@ -5906,8 +5915,8 @@
     if (!box) return;
     q = (q || "").trim().toLowerCase();
     if (!q){
-      var hint = '<div class="gs-row"><span class="s">'+esc(t("gs.hint"))+'</span></div>';
-      if (box.dataset.html !== hint){ box.dataset.html = hint; box.innerHTML = hint; }
+      // 空态不再重复右上角那句提示（card-head 已经有 gs.hint），列表直接收起
+      if (box.dataset.html !== ""){ box.dataset.html = ""; box.innerHTML = ""; }
       $("gs-count").textContent = "";
       state.gsHits = [];
       return;
