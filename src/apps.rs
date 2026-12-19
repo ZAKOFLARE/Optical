@@ -364,6 +364,13 @@ impl AppManager {
         }
         // 应用自己也要能拿到端口，省得配置里写两遍
         cmd.env("PORT", app.port.to_string());
+        #[cfg(unix)]
+        {
+            // 独立进程组：停止时按组发信号，sh -c 包着的子命令不会变孤儿
+            // （与 DaemonManager::spawn_one 对齐；少了这一句，stop 只杀 sh，
+            // 真正在跑的 node/python/java 会 PPID=1 逃逸并继续占端口）
+            cmd.process_group(0);
+        }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.kill_on_drop(false);
 
@@ -416,25 +423,48 @@ impl AppManager {
         });
     }
 
-    /// 停止：先 SIGKILL（子进程常常忽略 SIGTERM，且这里没有进程组），再回收。
+    /// 停止：按进程组发信号（先 SIGTERM、再 SIGKILL），连同 `sh -c` 拉起的业务进程一起收掉。
     pub async fn stop(&self, name: &str) -> anyhow::Result<bool> {
-        let mut g = self.inner.lock().await;
-        let Some(rt) = g.get_mut(name) else {
-            return Ok(false);
+        let child = {
+            let mut g = self.inner.lock().await;
+            let Some(rt) = g.get_mut(name) else {
+                return Ok(false);
+            };
+            rt.want_running = false;
+            rt.stopped_by_user = true;
+            let Some(child) = rt.child.take() else {
+                return Ok(false);
+            };
+            rt.pid = 0;
+            rt.logs
+                .push_back(format!("[{}] 已停止", short_time(now_ms())));
+            trim_logs(&mut rt.logs);
+            child
         };
-        rt.want_running = false;
-        rt.stopped_by_user = true;
-        let Some(mut child) = rt.child.take() else {
-            return Ok(false);
-        };
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
-        rt.pid = 0;
-        rt.logs
-            .push_back(format!("[{}] 已停止", short_time(now_ms())));
-        trim_logs(&mut rt.logs);
-        drop(g);
+        // 等进程退出期间不持锁：否则一次 stop 会把 status/tick 一起卡 5 秒
+        reap_group(child).await;
         Ok(true)
+    }
+
+    /// 配置里把应用停用（enabled=false）时收掉进程，但**不**记成用户手动停止：
+    /// 这样重新启用后 autostart 还能按配置把它拉起来。
+    async fn stop_for_disable(&self, name: &str) {
+        let child = {
+            let mut g = self.inner.lock().await;
+            let Some(rt) = g.get_mut(name) else {
+                return;
+            };
+            rt.want_running = false;
+            let Some(child) = rt.child.take() else {
+                return;
+            };
+            rt.pid = 0;
+            rt.logs
+                .push_back(format!("[{}] 已停用，停止进程", short_time(now_ms())));
+            trim_logs(&mut rt.logs);
+            child
+        };
+        reap_group(child).await;
     }
 
     /// 网关退出前把所有托管应用一起收掉（issue #9 之一）。
@@ -446,15 +476,14 @@ impl AppManager {
     /// 最坏 N×5 秒，而 docker stop 默认只给 10 秒宽限——第二个应用还没轮到主进程
     /// 就被 SIGKILL，子进程反而全成孤儿，等于把这层修复抵消掉。
     pub async fn shutdown_all(&self) -> usize {
-        // 阶段一：持锁只做"摘句柄 + 发终止信号"，不做任何等待。
+        // 阶段一：持锁只做"摘句柄 + 标记状态"，不做任何等待。
         let mut pending: Vec<(String, tokio::process::Child)> = Vec::new();
         {
             let mut g = self.inner.lock().await;
             for (name, rt) in g.iter_mut() {
-                let Some(mut child) = rt.child.take() else {
+                let Some(child) = rt.child.take() else {
                     continue;
                 };
-                let _ = child.start_kill();
                 rt.pid = 0;
                 rt.want_running = false;
                 rt.stopped_by_user = true;
@@ -471,21 +500,12 @@ impl AppManager {
             return 0;
         }
 
-        // 阶段二：不持锁并发等待，总耗时取决于最慢的那个而不是总和。
-        // 超时的那个再补一刀 SIGKILL，然后**再等一次**——不 wait 的话，
-        // 进程成了僵尸还占着端口，下一次启动照样 bind 失败。
-        let results = futures_util::future::join_all(pending.into_iter().map(|(name, mut child)| async move {
-            let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-                .await
-                .is_ok();
-            if reaped {
-                return (name, true);
-            }
-            let _ = child.start_kill();
-            let killed = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
-                .await
-                .is_ok();
-            (name, killed)
+        // 阶段二：不持锁并发收尾（按进程组，SIGTERM→5 秒→SIGKILL）。
+        // 总耗时取决于最慢的那个而不是总和；必须连组一起收，
+        // 否则 sh 退了但业务进程还占着端口，下次启动照样 bind 失败。
+        let results = futures_util::future::join_all(pending.into_iter().map(|(name, child)| async move {
+            let reaped = reap_group(child).await;
+            (name, reaped)
         }))
         .await;
         for (name, reaped) in results {
@@ -570,12 +590,22 @@ impl AppManager {
     /// 每个 supervisor tick 调一次：回收已退出的子进程，并按策略重启。
     pub async fn tick(self: &Arc<Self>, apps: &[AppConfig], base_dir: &std::path::Path) {
         let mut to_restart: Vec<String> = Vec::new();
+        let mut to_stop: Vec<String> = Vec::new();
         {
             let mut g = self.inner.lock().await;
             for app in apps {
                 let Some(rt) = g.get_mut(&app.name) else {
                     continue;
                 };
+                // 配置里停用的应用：把还在跑的进程收掉，而不是继续跑着占端口；
+                // 同时清掉 want_running，避免它崩溃后被后面的 restart 分支再拉起来。
+                if !app.enabled {
+                    if rt.child.is_some() {
+                        to_stop.push(app.name.clone());
+                    }
+                    rt.want_running = false;
+                    continue;
+                }
                 let Some(child) = rt.child.as_mut() else {
                     // 没在跑有两种成因，处理方式不同：
                     //   1) 崩了 → 只有 restart=true 才拉；
@@ -607,7 +637,7 @@ impl AppManager {
                             st.code()
                         ));
                         trim_logs(&mut rt.logs);
-                        if rt.want_running && app.restart {
+                        if rt.want_running && app.enabled && app.restart {
                             // 退避：短时间内反复崩溃就多等一会儿，别把机器烧了
                             let too_fast = rt
                                 .last_spawn
@@ -629,6 +659,9 @@ impl AppManager {
                     Err(_) => {}
                 }
             }
+        }
+        for name in to_stop {
+            self.stop_for_disable(&name).await;
         }
         for name in to_restart {
             if let Some(app) = apps.iter().find(|a| a.name == name) {
@@ -788,40 +821,77 @@ fn validate_user(_user: &str) -> anyhow::Result<Option<UserIdent>> {
     Ok(None)
 }
 
-/// 终止一个子进程（Unix 上按进程组发信号）。
+/// 终止一个子进程（Unix 上按进程组发信号），返回是否确认收干净。
 ///
 /// 为什么按组：命令是交给 `sh -c` 执行的，`cd x && ./bin` 这种复合命令里
 /// 直接子进程是 sh，只杀 sh 会把真正的业务进程留成孤儿、继续占着端口。
-/// 每份守护进程在 spawn 时都进了自己的进程组（pgid = 子进程 pid），
+/// 每份进程在 spawn 时都进了自己的进程组（pgid = 子进程 pid），
 /// 这里先 SIGTERM 给 5 秒体面退出，再 SIGKILL 兜底。
-async fn reap_group(mut child: tokio::process::Child) {
+///
+/// 判据必须看**整个进程组是否消失**而不是 `child.wait()`：sh 可能先退出，
+/// 组里的业务进程还活着（甚至忽略 SIGTERM），此时直接返回就把它留成了 PPID=1
+/// 的孤儿——这正是"停用/删除动态项目后进程还在跑"的根因。
+async fn reap_group(mut child: tokio::process::Child) -> bool {
     #[cfg(unix)]
     let pid = child.id().unwrap_or(0);
     #[cfg(not(unix))]
     let pid = 0u32;
     let _ = pid;
+
     #[cfg(unix)]
     if pid > 0 {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGTERM);
         }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            // 先收掉直接子进程（僵尸留在组里会让 kill(-pgid, 0) 一直命中）
+            let _ = child.try_wait();
+            if !group_alive(pid) {
+                let _ = child.try_wait();
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        let kill_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let _ = child.try_wait();
+            if !group_alive(pid) {
+                let _ = child.try_wait();
+                return true;
+            }
+            if tokio::time::Instant::now() >= kill_deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
-    #[cfg(not(unix))]
+
+    // 非 Unix 或拿不到 pid：退回只杀直接子进程
     let _ = child.start_kill();
     let exited = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
         .await
         .is_ok();
     if exited {
-        return;
-    }
-    #[cfg(unix)]
-    if pid > 0 {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+        return true;
     }
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+        .await
+        .is_ok()
+}
+
+/// 进程组里是否还有进程。`kill(-pgid, 0)` 返回 0 表示有；EPERM 也说明存在（只是无权限）。
+#[cfg(unix)]
+fn group_alive(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(-(pid as i32), 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 struct DaemonRuntime {
@@ -1470,6 +1540,53 @@ mod tests {
             DaemonConfig { numprocs: 999, ..Default::default() }.procs(),
             MAX_DAEMON_PROCS as usize
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn app_stop_kills_whole_process_group() {
+        let base = std::env::temp_dir();
+        let app = AppConfig {
+            name: "optical-test-app-pg".into(),
+            // `sleep 30; true` 让 sh 不会 exec 优化掉自己：sh 是父、sleep 是孙进程。
+            // 只杀 sh 时 sleep 会变成 PPID=1 的孤儿继续活着（用户反馈的那个 bug）。
+            command: "sleep 30; true".into(),
+            autostart: false,
+            ..Default::default()
+        };
+        let m = Arc::new(AppManager::default());
+        let pid = m.start(&app, &base).await.expect("app should start");
+        assert!(pid > 0);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(m.stop(&app.name).await.unwrap());
+        assert!(
+            !group_alive(pid),
+            "stop 后整个进程组都应消失（含 sh 拉起的孙进程）"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabled_app_is_stopped_and_not_restarted() {
+        let base = std::env::temp_dir();
+        let mut app = AppConfig {
+            name: "optical-test-app-disable".into(),
+            command: "sleep 30; true".into(),
+            autostart: false,
+            restart: true,
+            ..Default::default()
+        };
+        let m = Arc::new(AppManager::default());
+        let pid = m.start(&app, &base).await.expect("app should start");
+        app.enabled = false;
+        m.tick(&[app.clone()], &base).await;
+        let st = m.status(&[app.clone()]).await;
+        assert!(!st[0].running, "停用后进程应被收掉");
+        assert!(!group_alive(pid), "停用后进程组不应残留");
+        // 再 tick 一轮也不该被 restart 分支拉起来
+        m.tick(&[app.clone()], &base).await;
+        let st = m.status(&[app.clone()]).await;
+        assert!(!st[0].running, "停用的应用不应被自动拉起");
     }
 
     #[tokio::test]
