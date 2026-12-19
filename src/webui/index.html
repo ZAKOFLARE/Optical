@@ -4,6 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#0052d9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1116" media="(prefers-color-scheme: dark)">
+<!-- PWA：可安装到桌面/手机主屏（Android Chrome / Edge / iOS Safari） -->
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Optical">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
 <title id="doc-title">Optical · 网关控制台</title>
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAABIFBMVEVh2vtNm+wjb+IjX99KaNsdoPyb3v+YqOsfp/0irvwkOdoAtLQAf38AAH8PY992U7oYwv8dsfn//wC2SNoJYN+/P/8///87wPs/f7///38AAAACXOEVqv0RmP0FY+sYtf4Af/8A//8AAP8Aqf8NZeYmtP0ttfwUaOQAVf8td+YYm/wcsf0Ya+X///8vqP0otf0RZuUcrPwAv/8CW94crPwZauQjs/0kp/wmpf4lceQ0pvsAVaoanP0ksv06uvxMi+w3eutOtvYAP78iqfxMx/wdsfwVZt0cm/wcm/wpnfkAf78mnvxqm+wAZswdcucla+M2w/88yv8satlwqPNRqPq///87h+crmPhMw/0QY94drPsyaNVvmdUgqfwhs/5wt/8jurqyAAAAYHRSTlMQGl8gDl8FBpfsCgMCArcH/ysBB/kEBE0EAgD+/Pz6/QIBAQPRbC+SAy7Qz3ECLFCw0AT8sVaubU9KGAOxjxAUFA8EixCzUI9zMgRUDAVMNioZKwoMBBMZLouVFwixywdBi14TAAAFaUlEQVR42o2X+UPaShDHA7Vq7f3uN+bYDTkIAQKoICiXR+vVevV6tbX//3/xZnaTTSIE3F8UZT47O/Od2VkN5i5e6bDs58qIz/8iaHP+Zlcq9OPoKnJpRZ6nCSZ/HICT9VE0DHXdipceHrse+WE/AoDmjWgozNIlIO6R+O9iAOcwdcOccQbi/pol5AEYuAJzibiPgPFiAG7vhUXWMWIINi8CoHdusrsK3wyi+5lxPhfwHAZdK7bV2+1tXO22jF+eAB3gcwAdaJL7lhV2XU/99fNVdNjW8xkZQgnYDGAEHpmHQ8o3XP39DbM5DoJgQt9xu3oGYXnNHkweACrQRF9DFz+O3O6zrqb1fccUq1UOALxhirDacNjDHbMARvahuwoQda0391e/18l6kxYxnPpr8LopIaoY54kiNKneaWgNB2iOIrAi2Emspb35h+mU/4RIpQhd0E+hmgIYbFu7AE3cxAqvV1qJNZo7fjkYX9xObkpMRlkQ3jb12lRKShMBcJ81pQisY7jM7O4HjTRhHfh1LAmWC4a+Lg+h0f7e/QjWhpSFQ3iXMf+CXzg4YC8458ymjX5IAmphX4/DQIAO5u7XNtl/h7q5uYXWW5umg8Gvsnyp2VNxCgzCe92ojYiqoaq+laDxk+y3MXxid7T3/4UNPlvrngDocKIbeo/0pEkvDoWK/rpU9jvwcm9O/+lAzxKAp7ph1D5xWwA47IqjeRMnsS/DB3t+r9TaVgLQz9EFigEbCL96kOTP7MOHgh7awWQpwL4EVGA7F4BNs15ojz3jCGurTTHANQCmqcB4K3EATL/YnlxYtzCN7wmg70JHSxz4Dv+ZMgDOxR4vBlRsz7Kewj45QGfQUEZCG6MnaQCqxfYYcTyDBzUCGLWGrYmokAN+XH2thfZECK3Vr4ZcA9A4tK1MBDbNwN5bCOjA8TGc6xLQxCyM6AA/kxSYr2CxPQKGLqxLAEZRwzKnFgGvYkDfPoMlR3BHDRkCCSBt6tpdcoJbsGHJmkLTyANSEaEGDpbZ4w4ncQhEDLCOrB5PcrADbCmAJSdIAR44MeByOaBinyb2xhQBJINrlcQvwJcCqB0ZSomUhTYoGa4tjSHjiYqopWAteFRcSSd0GssBspDiEHCNpN1WleysLgMwPlARqOGXsZiOMYuJB2ZpKSB1AFVQAiqmNxlAsCQLFTjNOFAakwdeeoStJbUMNgOlAaM5KTNObT3U0yzUF3vQSUWovwd/B86oI0XWtQI4C2Nwlh4ANfDE+WLb1JV/CyNwxIWEhMkCFyqgMqDXBnfo7pnsytF60o8WnuE5fKql9qj+C5zYNJEZV1Mt3bxgdtH+t0rDta94idSpcuXNNP32RF3KRS4w3F/VwOe1lumM5eUa9whfEeZGgTM4je11owc3OAJ9FBnX4hYBgQI4jZl7AdMP58nxt5vwEeceXyomGfOq8b0iu1K+MePuMIgFrNeewmufBq/bKs8CbDYx40wioQEqkpxeH6u92PkajlI4wW2lmlczaTUdbvBywenkQDGmJ3R6tD7ESWrHoRnKfJdIPp2VD9JDYDLrY4Kys39KvZ/PaJjYP8EZdlIX5psYQDYzbNvVhprvttIJ7Wh3d7d5Tb8GavrMtt7MuM9f/kgnRDEjtur94GZj4+6mXJeDr6zYzP75B8cLKGUJ8ZhqJj9UmnM9Q8uLreHnCHOW6ZdyDyftwSAIZVOlc56504e8UB8++6qw4ptFXmByfkDVXvxuxPQGrXkImvrHMNPx5rxcCeE7pmnmo9nqr8HD7QvezgwroRHUW04cf8yn3ydhHfDHPb4RIe54fDRd9vtBMBaK2qvaj329C13uscxp8UPRnfs/HWvs544HXBEAAAAASUVORK5CYII=">
 <style>
@@ -139,7 +148,8 @@
   .card:hover{border-color:var(--line-2)}
   .page.active{animation:pagein .18s ease-out}
   @keyframes pagein{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
-  .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line)}
+  .card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-bottom:1px solid var(--line);
+    flex-wrap:wrap;row-gap:6px}
   .card-head h3{margin:0;font-size:13px;font-weight:600}
   .card-body{padding:12px 14px}
 
@@ -185,17 +195,23 @@
   .gran select:focus{border-color:var(--blue)}
   /* 概览小表：单元格可选中、可点击复制。别让"看得到复制不了"再发生 */
   .tbl td.mono{user-select:text;cursor:copy}
-  /* 排行榜：维度和筛选条 */
-  .rank-tools{display:flex;align-items:center;gap:8px}
+  /* 排行榜：维度和筛选条。
+     工具栏（维度/条数/窗口/导出范围/两个导出按钮）在窄屏必然放不下一行：
+     必须允许换行，否则整组按钮会把卡片撑出屏幕。 */
+  .rank-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;
+    min-width:0;max-width:100%}
   .rank-tools select{height:26px;border:1px solid var(--line-2);background:var(--panel);
-    color:var(--ink-2);border-radius:var(--r);font-family:inherit;font-size:11.5px;padding:0 6px}
-  .filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;
+    color:var(--ink-2);border-radius:var(--r);font-family:inherit;font-size:11.5px;padding:0 6px;
+    max-width:100%;min-width:0}
+  .rank-tools .sec-hint{white-space:nowrap}
+  .filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;
     padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
   .f-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 4px 3px 6px;
-    border:1px solid var(--line-2);border-radius:var(--r);background:var(--bg)}
+    border:1px solid var(--line-2);border-radius:var(--r);background:var(--bg);
+    max-width:100%;min-width:0;flex-wrap:wrap}
   .f-chip select,.f-chip input{height:24px;border:1px solid var(--line-2);background:var(--panel);
     color:var(--ink);border-radius:4px;font-family:inherit;font-size:11.5px;padding:0 5px}
-  .f-chip input{width:150px}
+  .f-chip input{width:150px;max-width:100%;min-width:0}
   .f-del{border:none;background:none;color:var(--ink-3);cursor:pointer;font-size:14px;line-height:1;padding:0 2px}
   .f-del:hover{color:var(--red)}
   .f-warn{font-size:11.5px;color:var(--amber)}
@@ -205,7 +221,7 @@
   .rank-tbl .pct-n{margin-left:8px;font-size:11.5px;color:var(--ink-2)}
   .rank-tbl .muted{color:var(--ink-3)}
   /* 全部 = 真的全部，所以表格得自己滚。表头 sticky，滚的时候还知道哪列是哪列 */
-  .rank-scroll{max-height:min(52vh,380px);overflow:auto}
+  .rank-scroll{max-height:min(52vh,380px);overflow:auto;max-width:100%}
   .rank-tbl thead th{position:sticky;top:0;z-index:2;background:var(--panel)}
   .rank-scroll::-webkit-scrollbar{width:8px;height:8px}
   .rank-scroll::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:4px}
@@ -357,6 +373,11 @@
   .app-logs{margin:6px 0 0;padding:10px 12px;max-height:220px;overflow:auto;border-radius:var(--r);
     background:var(--bg);border:1px solid var(--line);font:11.5px/1.55 ui-monospace,Menlo,monospace;
     color:var(--ink-2);white-space:pre-wrap;word-break:break-all}
+  .app-logs .log-err{color:var(--red)}
+  .app-logs .log-warn{color:var(--amber)}
+  .app-logs .log-dbg{color:var(--ink-3)}
+  .app-logs .log-sys{color:var(--ink-3)}
+  .app-logbar + .app-logs .log-out{color:var(--ink-2)}
   .rule-card.off{opacity:.62}
   /* 有未保存改动时点启停：把「保存」按钮圈出来，别让用户对着提示猜点哪儿 */
   .btn.need-save{outline:2px solid var(--amber);outline-offset:1px;box-shadow:0 0 0 4px var(--amber-soft)}
@@ -580,6 +601,10 @@
     /* 表格 fixed + 100% 会把列挤到文字重叠；改 auto 让内容撑开，配合横滚 */
     .rank-tbl{table-layout:auto;width:max-content;min-width:100%}
     .rank-tbl th,.rank-tbl td{white-space:nowrap}
+    /* 排行榜工具栏/维度切换条在手机上占满一行，按钮自动折行而不是顶出视口 */
+    .rank-tools{justify-content:flex-start;width:100%}
+    .rank-tools .sec-hint{flex-basis:100%;order:9}
+    .filter-bar{padding:8px 12px}
     .tabs{gap:14px}
   }
   @media (max-width:680px){
@@ -719,6 +744,7 @@
         <span class="live"><i id="dot"></i><span id="conn">—</span></span>
         <button class="iconbtn" id="btn-lang" title="中 / EN">EN</button>
         <button class="iconbtn" id="btn-theme" title="light / dark">◐</button>
+        <button class="btn btn-sm" id="btn-install" style="display:none" data-i18n="btn.install">安装应用</button>
         <button class="btn btn-sm" id="btn-reload" data-i18n="btn.reload">热重载</button>
         <button class="btn btn-sm" id="btn-logout" data-i18n="btn.logout">退出</button>
       </div>
@@ -1796,6 +1822,7 @@
       "look.dropped":"已移除，回到内置图标","look.drop.failed":"移除失败",
 
       "btn.reload":"热重载","btn.logout":"退出","btn.save":"保存","btn.write":"写入",
+      "btn.install":"安装应用","btn.installed":"已安装到主屏",
       "btn.restore":"恢复","btn.preview":"预览","btn.cancel":"取消","btn.saving":"保存中",
       "status.live":"在线","status.offline":"离线",
       "lock.prefix":"启动参数锁定：",
@@ -2231,6 +2258,7 @@
       "look.dropped":"Removed, back to the built-in icon","look.drop.failed":"Remove failed",
 
       "btn.reload":"Reload","btn.logout":"Sign out","btn.save":"Save","btn.write":"Write",
+      "btn.install":"Install app","btn.installed":"Installed to home screen",
       "btn.restore":"Restore","btn.preview":"Preview","btn.cancel":"Cancel","btn.saving":"Saving",
       "status.live":"Live","status.offline":"Offline",
       "lock.prefix":"Locked by CLI flags: ",
@@ -4041,6 +4069,18 @@
     return list.filter(function(a){ return a.name === name; })[0] || null;
   }
 
+  // 日志行已经是统一格式 `[HH:MM:SS] out|warn|dbg|err ...`，按级别着色。
+  // 网关自己的系统行（启动/停止/退出）没有级别标签，统一走 sys 灰色。
+  function logHtml(lines){
+    var list = (lines || []).slice(-40);
+    if (!list.length) return "";
+    return list.map(function(l){
+      var m = /^(\[\d\d:\d\d:\d\d\]) (out|err|warn|dbg)(#\d+)? /.exec(l);
+      if (!m) return '<span class="log-sys">' + esc(l) + '</span>';
+      return '<span class="log-' + m[2] + '">' + esc(l) + '</span>';
+    }).join("\n");
+  }
+
   function appCard(app, i){
     var st0 = appStatus(app.name) || {};
     var running = !!st0.running;
@@ -4048,7 +4088,7 @@
       (running
         ? '<b style="color:var(--green)">'+esc(t("ap.running"))+'</b> pid '+st0.pid
         : '<b style="color:var(--ink-3)">'+esc(t("ap.stopped"))+'</b>');
-    var logs = (st0.logs || []).slice(-40).join("\n");
+    var logs = logHtml(st0.logs);
     var c = app.cors || {};
     var opts = function(list, cur){
       return list.map(function(x){ return '<option value="'+x+'"'+(x===cur?' selected':'')+'>'+x+'</option>'; }).join("");
@@ -4089,7 +4129,7 @@
         esc(t("ap.logs.live"))+
       '</div>'+
       '<pre class="app-logs" id="app-logs-'+i+'"'+(state.openLogs[i]?"":" style=\"display:none\"")+'>'+
-        esc(logs || t("ap.nolog"))+
+        (logs || esc(t("ap.nolog")))+
       '</pre>'+
     '</div>';
   }
@@ -4318,7 +4358,7 @@
           ' · pid ' + esc((st0.pids || [st0.pid]).filter(Boolean).join(", "))
         : '<b style="color:var(--ink-3)">'+esc(t("ap.stopped"))+'</b>');
     if (st0.restarts) badge += ' · ' + esc(t("dm.restarts", {n: st0.restarts}));
-    var logs = (st0.logs || []).slice(-40).join("\n");
+    var logs = logHtml(st0.logs);
     return '<div class="card rule-card" data-card="daemon-'+i+'">'+
       '<div class="rule-head">'+
         '<input class="rname" data-di="'+i+'" data-dk="name" value="'+esc(d.name||"")+'" placeholder="'+esc(t("dm.name.ph"))+'">'+
@@ -4344,7 +4384,7 @@
           '<span class="dswitch-text"><span class="dswitch-k">'+esc(t("dm.f.autostart"))+'</span><span class="dswitch-d">'+esc(t("dm.f.autostart.d"))+'</span></span></label>'+
       '</div></div>'+
       '<div class="app-logbar" id="daemon-logbar-'+i+'"'+(state.openDaemonLogs[i]?"":" style=\"display:none\"")+'>'+esc(t("ap.logs.live"))+'</div>'+
-      '<pre class="app-logs" id="daemon-logs-'+i+'"'+(state.openDaemonLogs[i]?"":" style=\"display:none\"")+'>'+esc(logs || t("ap.nolog"))+'</pre>'+
+      '<pre class="app-logs" id="daemon-logs-'+i+'"'+(state.openDaemonLogs[i]?"":" style=\"display:none\"")+'>'+(logs || esc(t("ap.nolog")))+'</pre>'+
     '</div>';
   }
 
@@ -7564,6 +7604,39 @@
     stopLive();
     api("/api/auth/logout", {method:"POST"}).then(function(){ showLogin(); }).catch(function(){ showLogin(); });
   });
+
+  // ---------- PWA：安装到主屏 / 桌面 ----------
+  var deferredInstall = null;
+  window.addEventListener("beforeinstallprompt", function(ev){
+    ev.preventDefault();
+    deferredInstall = ev;
+    var b = $("btn-install");
+    if (b) b.style.display = "";
+  });
+  window.addEventListener("appinstalled", function(){
+    deferredInstall = null;
+    var b = $("btn-install");
+    if (b) b.style.display = "none";
+    toast(t("btn.installed"), "ok");
+  });
+  $("btn-install").addEventListener("click", function(){
+    if (!deferredInstall) return;
+    var ev = deferredInstall;
+    deferredInstall = null;
+    ev.prompt();
+    if (ev.userChoice && ev.userChoice.then) {
+      ev.userChoice.then(function(){ var b = $("btn-install"); if (b) b.style.display = "none"; });
+    }
+  });
+  // Service Worker 只在安全上下文可用（HTTPS 或 localhost）；
+  // 明文 IP 访问时注册会失败，静默忽略，不影响控制台正常使用。
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", function(){
+      navigator.serviceWorker.register("/sw.js").catch(function(e){
+        console.warn("[pwa] Service Worker 注册失败", e);
+      });
+    });
+  }
   $("chart-tabs").addEventListener("click", function(ev){
     var b = ev.target.closest(".tab"); if (!b) return;
     document.querySelectorAll("#chart-tabs .tab").forEach(function(x){ x.classList.toggle("active", x===b); });

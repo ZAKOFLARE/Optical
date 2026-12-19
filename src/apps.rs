@@ -413,10 +413,11 @@ impl AppManager {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stream).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                let level = classify_log_level(tag, &line);
                 let mut g = me.inner.lock().await;
                 if let Some(rt) = g.get_mut(&name) {
                     rt.logs
-                        .push_back(format!("[{}] {tag} {line}", short_time(now_ms())));
+                        .push_back(format!("[{}] {level} {line}", short_time(now_ms())));
                     trim_logs(&mut rt.logs);
                 }
             }
@@ -1015,10 +1016,17 @@ impl DaemonManager {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stream).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                // 守护标签形如 out / err / out#0 / err#0：级别按内容判定，番号后缀保留
+                let (base, suffix) = match tag.split_once('#') {
+                    Some((b, s)) => (b, format!("#{s}")),
+                    None => (tag.as_str(), String::new()),
+                };
+                let level = classify_log_level(base, &line);
+                let shown = format!("{level}{suffix}");
                 let mut g = me.inner.lock().await;
                 if let Some(rt) = g.get_mut(&name) {
                     rt.logs
-                        .push_back(format!("[{}] {tag} {line}", short_time(now_ms())));
+                        .push_back(format!("[{}] {shown} {line}", short_time(now_ms())));
                     trim_logs(&mut rt.logs);
                 }
             }
@@ -1436,6 +1444,48 @@ fn trim_logs(q: &mut VecDeque<String>) {
     }
 }
 
+/// 推断一行日志的级别标签：`err` / `warn` / `dbg` / `out`。
+///
+/// 之前直接拿"这行是从哪个流读到的"当类型（stdout=out、stderr=err），
+/// 但大量运行时把**正常日志**写在 stderr（Go `log` 默认、Python logging 默认、
+/// 多数 Java 框架），结果界面上几乎每一行都被标成 `err`——这就是用户反馈的
+/// "日志类型默认返回 err"。现在按内容识别显式级别，识别不出来一律 `out`；
+/// 流的来源只作为兜底参考，不再直接当成错误。
+fn classify_log_level(stream: &str, line: &str) -> &'static str {
+    let lower = line.to_ascii_lowercase();
+    // 按空白/标点切词（保留下划线），避免 "error_rate" 之类标识符误伤，
+    // 同时保留 "ERROR:"、"level=error" 这种前缀/键值写法
+    let word = |w: &str| {
+        lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|p| p == w)
+    };
+    if word("fatal")
+        || word("panic")
+        || word("critical")
+        || word("error")
+        || word("exception")
+        || word("failed")
+        || word("failure")
+        || lower.contains("traceback (most recent call last)")
+        || lower.contains("segmentation fault")
+        || lower.contains("permission denied")
+        || lower.contains("connection refused")
+        || lower.contains("no such file")
+    {
+        return "err";
+    }
+    if word("warn") || word("warning") {
+        return "warn";
+    }
+    if word("debug") || word("trace") || word("dbg") {
+        return "dbg";
+    }
+    // 没识别出级别：stdout/stderr 都是普通输出，默认 out 而不是 err
+    let _ = stream;
+    "out"
+}
+
 fn short_time(ms: i64) -> String {
     let secs = (ms / 1000) % 86_400;
     format!(
@@ -1449,6 +1499,24 @@ fn short_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_level_is_inferred_from_content_not_stream() {
+        // 普通输出（哪怕来自 stderr，Go log / Python logging 默认都写 stderr）不能算 err
+        assert_eq!(classify_log_level("err", "2026/12/20 listening on :8080"), "out");
+        assert_eq!(classify_log_level("out", "INFO: Uvicorn running on http://127.0.0.1:8000"), "out");
+        // 显式级别按内容识别
+        assert_eq!(classify_log_level("out", "ERROR: database connection failed"), "err");
+        assert_eq!(classify_log_level("err", "panic: runtime error"), "err");
+        assert_eq!(classify_log_level("out", "WARN slow request 1200ms"), "warn");
+        assert_eq!(classify_log_level("out", "DEBUG cache miss key=x"), "dbg");
+        assert_eq!(
+            classify_log_level("err", "Traceback (most recent call last):"),
+            "err"
+        );
+        // 避免把普通单词里的子串当级别
+        assert_eq!(classify_log_level("out", "error_rate=0.01 report"), "out");
+    }
 
     #[test]
     fn command_line_prefers_explicit_and_quotes_args() {
