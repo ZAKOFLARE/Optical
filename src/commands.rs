@@ -93,10 +93,6 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     // pid 文件：CLI 的 stop/start/restart 靠它认人。放在 data_dir 而不是配置目录，
     // 是因为 data_dir 本来就是"运行时产物"的家，且已被 .gitignore 覆盖。
     let pid_path = state.paths.data_dir.join("optical.pid");
-    if let Some(dir) = pid_path.parent() {
-        std::fs::create_dir_all(dir).ok();
-    }
-    let _ = std::fs::write(&pid_path, std::process::id().to_string());
 
     // CLI 本地会话：启动签发 → 落盘 0600 → 退出删除
     let token_path = abs_path.with_extension("token");
@@ -104,10 +100,20 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     state
         .auth
         .add_session(&cli_token, cfg.admin.session_ttl_secs.max(3600) * 24);
-    write_token(&token_path, &cli_token);
 
     let gw_listener = bind(&cfg.server.listen, "网关").await?;
     let admin_listener = bind(&cfg.server.admin_listen, "管理面").await?;
+
+    // 必需监听真正绑上之后再落 pid / token：以前在 bind 之前写，端口冲突或证书
+    // 炸掉的新进程会先覆盖运行中实例的 pid 文件，退出时又把它删掉——CLI 从此
+    // 拿着一个死 pid 说"实例没在跑"，stop 永远不生效。落盘失败不影响服务。
+    if let Some(dir) = pid_path.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    if let Err(e) = std::fs::write(&pid_path, std::process::id().to_string()) {
+        tracing::warn!(error = %e, path = %pid_path.display(), "pid 文件写入失败");
+    }
+    write_token(&token_path, &cli_token);
 
     // 可选 IPv6：留空即关闭，不猜系统有没有 v6
     let gw_v6 = if cfg.server.listen_v6.trim().is_empty() {
@@ -465,8 +471,15 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             state.forwards.shutdown_all().await;
         }
     }
-    let _ = std::fs::remove_file(&token_path);
-    let _ = std::fs::remove_file(&pid_path);
+    // 只清理自己写的 pid：若 pid 文件里已经是别的进程（后来者），不能替它删
+    let mine = match read_pid(&pid_path) {
+        Some(p) => p == std::process::id(),
+        None => true,
+    };
+    if mine {
+        let _ = std::fs::remove_file(&pid_path);
+        let _ = std::fs::remove_file(&token_path);
+    }
     Ok(())
 }
 
@@ -861,7 +874,7 @@ pub async fn totp_cmd(config_opt: Option<PathBuf>, cmd: crate::cli::TotpCmd) -> 
     Ok(())
 }
 
-pub async fn install_cmd(args: crate::cli::InstallArgs) -> Result<()> {
+pub async fn install_cmd(config_opt: Option<PathBuf>, args: crate::cli::InstallArgs) -> Result<()> {
     let exe = std::env::current_exe().context("拿不到当前可执行文件路径")?;
     let dir = args.dir.clone().unwrap_or_else(default_install_dir);
     std::fs::create_dir_all(&dir)
@@ -905,6 +918,22 @@ pub async fn install_cmd(args: crate::cli::InstallArgs) -> Result<()> {
         println!("  已安装  {}", target.display());
     }
 
+    // 记下这个安装对应的配置：装到 ~/.local/bin 后副本旁边没有 optical.toml，
+    // 不写指针的话，在别的目录一敲 `optical passwd` 就会落到 cwd 的同名影子文件
+    // （改了密码真实实例不知道，登录一直 401；stop 也认错 pid 文件）。
+    let cfg_abs = absolutize(&crate::config::resolve_path(config_opt));
+    let pointer = dir.join(crate::config::INSTALL_CONF_POINTER);
+    if cfg_abs.is_file() {
+        std::fs::write(&pointer, format!("{}\n", cfg_abs.display()))
+            .with_context(|| format!("写入配置指针失败: {}", pointer.display()))?;
+        println!("  配置指针  {} → {}", pointer.display(), cfg_abs.display());
+    } else {
+        println!(
+            "  提示：{} 还没生成配置，暂未写配置指针（先跑一次 optical setup/run 再 install）",
+            cfg_abs.display()
+        );
+    }
+
     if args.no_path {
         println!("  按 --no-path 要求，未改动 PATH");
     } else if dir_in_path(&dir) {
@@ -915,7 +944,7 @@ pub async fn install_cmd(args: crate::cli::InstallArgs) -> Result<()> {
         }
     }
 
-    println!("\n  验证：新开一个终端 → optical --version");
+    println!("\n  验证：新开一个终端 → optical --version / optical config path");
     Ok(())
 }
 
@@ -1161,6 +1190,290 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// 去掉 `.` / 折叠 `..` 的词法清理（文件不存在、canonicalize 不了时也能比较）。
+#[cfg_attr(not(unix), allow(dead_code))]
+fn clean_path(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 两个路径是否指向同一个文件（允许相对路径与符号链接）。
+#[cfg_attr(not(unix), allow(dead_code))]
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b || clean_path(a) == clean_path(b) {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 命令行是否是针对 `cfg_abs` 这份配置的 `optical run`。
+/// 只精确比对配置路径：多实例各用各的 config，不会把别人的进程当成自己。
+#[cfg_attr(not(unix), allow(dead_code))]
+fn cmdline_matches_instance(argv: &[String], cwd: Option<&Path>, cfg_abs: &Path) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !base.starts_with("optical") {
+        return false;
+    }
+    let mut saw_run = false;
+    let mut got_cfg: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < argv.len() {
+        let a = &argv[i];
+        if a == "run" {
+            saw_run = true;
+        }
+        if a == "--config" || a == "-c" {
+            if let Some(v) = argv.get(i + 1) {
+                got_cfg = Some(PathBuf::from(v));
+                i += 2;
+                continue;
+            }
+        } else if let Some(v) = a.strip_prefix("--config=") {
+            got_cfg = Some(PathBuf::from(v));
+        }
+        i += 1;
+    }
+    if !saw_run {
+        return false;
+    }
+    match got_cfg {
+        Some(p) => {
+            let abs = if p.is_absolute() {
+                p
+            } else if let Some(c) = cwd {
+                c.join(p)
+            } else {
+                return false;
+            };
+            same_file_path(&abs, cfg_abs)
+        }
+        // 没带 --config：run 自己按 exe 同目录 / cwd 找；只认最直白的 cwd 情况
+        None => match cwd {
+            Some(c) => same_file_path(&c.join("optical.toml"), cfg_abs),
+            None => false,
+        },
+    }
+}
+
+#[cfg(unix)]
+fn pid_is_optical(pid: u32) -> bool {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    if raw.is_empty() {
+        return false;
+    }
+    raw.split(|b| *b == 0)
+        .filter(|x| !x.is_empty())
+        .map(|x| String::from_utf8_lossy(x))
+        .any(|s| s.to_ascii_lowercase().contains("optical"))
+}
+
+/// 找这份配置对应实例的 pid：
+/// 1. pid 文件里那个活着、且进程名像 optical；
+/// 2. 否则扫 /proc 按命令行里的 `--config`（或 cwd）精确匹配同一份配置。
+///    第 2 步专治"pid 文件被短命进程覆盖/删除后 stop 直接说没实例"。
+#[cfg(unix)]
+fn find_instance_pid(config_path: &Path) -> Option<u32> {
+    let cfg_abs = absolutize(config_path);
+    let (pid_path, _) = runtime_paths(config_path);
+    if let Some(pid) = read_pid(&pid_path) {
+        if pid_alive(pid) && pid_is_optical(pid) {
+            return Some(pid);
+        }
+    }
+    let rd = std::fs::read_dir("/proc").ok()?;
+    let mut found: Vec<u32> = Vec::new();
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let argv: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|x| !x.is_empty())
+            .map(|x| String::from_utf8_lossy(x).into_owned())
+            .collect();
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        if cmdline_matches_instance(&argv, cwd.as_deref(), &cfg_abs) {
+            found.push(pid);
+        }
+    }
+    found.sort_unstable();
+    found.first().copied()
+}
+
+#[cfg(not(unix))]
+fn find_instance_pid(config_path: &Path) -> Option<u32> {
+    let (pid_path, _) = runtime_paths(config_path);
+    let pid = read_pid(&pid_path)?;
+    pid_alive(pid).then_some(pid)
+}
+
+/// 进程是否由 systemd 的某个 `.service` 托管（读 /proc/<pid>/cgroup）。
+/// 托管时 stop/restart 必须走 `systemctl`：直接写停止文件的话，`Restart=always`
+/// 两秒后就会把进程再拉起来，用户看到的就是"stop 不生效"。
+#[cfg(unix)]
+fn systemd_unit_of(pid: u32) -> Option<String> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    for line in raw.lines() {
+        let path = line.rsplit_once(':').map(|(_, p)| p).unwrap_or("");
+        if let Some(unit) = path.rsplit('/').find(|seg| seg.ends_with(".service")) {
+            let out = std::process::Command::new("systemctl")
+                .args(["show", "--property=LoadState", "--value", unit])
+                .output()
+                .ok()?;
+            if String::from_utf8_lossy(&out.stdout).trim() == "loaded" {
+                return Some(unit.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// 从 systemd unit 文件里找 ExecStart 使用 `config_path` 的 `.service`。
+/// 用于 start：unit 存在但当前停着时，让 CLI 走 `systemctl start`，
+/// 而不是在 unit 外再 spawn 一个进程，让 systemd 状态和真实进程对不上。
+#[cfg(unix)]
+fn systemd_unit_for_config(config_path: &Path) -> Option<String> {
+    let cfg_abs = absolutize(config_path);
+    for dir in [
+        "/etc/systemd/system",
+        "/run/systemd/system",
+        "/usr/lib/systemd/system",
+        "/lib/systemd/system",
+    ] {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("service") {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let mut working: Option<PathBuf> = None;
+            let mut exec_lines: Vec<&str> = Vec::new();
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(wd) = line.strip_prefix("WorkingDirectory=") {
+                    working = Some(PathBuf::from(wd.trim().trim_matches('"')));
+                } else if let Some(es) = line.strip_prefix("ExecStart=") {
+                    exec_lines.push(es);
+                }
+            }
+            let mut hit = false;
+            for es in exec_lines {
+                let toks: Vec<&str> = es
+                    .split_whitespace()
+                    .map(|s| s.trim_matches('"'))
+                    .collect();
+                let mut i = 0;
+                while i < toks.len() {
+                    let cand = if toks[i] == "--config" || toks[i] == "-c" {
+                        let v = toks.get(i + 1).copied();
+                        i += 2;
+                        v
+                    } else if let Some(v) = toks[i].strip_prefix("--config=") {
+                        i += 1;
+                        Some(v)
+                    } else {
+                        i += 1;
+                        None
+                    };
+                    if let Some(c) = cand {
+                        let c = PathBuf::from(c);
+                        let abs = if c.is_absolute() {
+                            c
+                        } else if let Some(wd) = &working {
+                            wd.join(c)
+                        } else {
+                            c
+                        };
+                        if same_file_path(&abs, &cfg_abs) {
+                            hit = true;
+                        }
+                    }
+                }
+            }
+            if hit {
+                let out = std::process::Command::new("systemctl")
+                    .args(["show", "--property=LoadState", "--value", name])
+                    .output()
+                    .ok();
+                if let Some(o) = out {
+                    if String::from_utf8_lossy(&o.stdout).trim() == "loaded" {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 等管理面健康检查通过（systemctl start/restart 之后用）。
+#[cfg_attr(not(unix), allow(dead_code))]
+async fn wait_health(path: &Path, admin: &str, timeout_secs: u64) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        if health_ok(path, admin).await {
+            println!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("健康检查通过（{:.1}s）", started.elapsed().as_secs_f64()),
+                    &format!("health check passed ({:.1}s)", started.elapsed().as_secs_f64()),
+                )
+            );
+            return Ok(());
+        }
+        if started.elapsed().as_secs() >= timeout_secs {
+            bail!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("{timeout_secs}s 内健康检查未通过"),
+                    &format!("health check did not pass within {timeout_secs}s"),
+                )
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
 /// 强杀：只在 `--force` 或优雅停止超时后使用
 fn kill_hard(pid: u32) {
     #[cfg(unix)]
@@ -1178,19 +1491,85 @@ fn kill_hard(pid: u32) {
     }
 }
 
+/// systemd 托管的停止：必须走 `systemctl stop`，否则 `Restart=always`
+/// 会在两秒后把进程重新拉起来，用户在 CLI 看来就是"stop 不生效"。
+#[cfg(unix)]
+async fn stop_via_systemd(unit: &str, pid: u32, timeout: u64, force: bool) -> Result<()> {
+    println!(
+        "{}",
+        crate::i18n::tf(
+            &format!("实例由 systemd 托管（{unit}），改用 systemctl stop…"),
+            &format!("instance is managed by systemd ({unit}); using systemctl stop…"),
+        )
+    );
+    let started = std::time::Instant::now();
+    let st = std::process::Command::new("systemctl")
+        .args(["stop", unit])
+        .status()
+        .with_context(|| format!("调用 systemctl stop {unit} 失败"))?;
+    if !st.success() {
+        bail!(
+            "{}",
+            crate::i18n::tf(
+                &format!("systemctl stop {unit} 失败（退出码 {:?}）；请检查 systemctl status {unit}", st.code()),
+                &format!("systemctl stop {unit} failed (exit {:?}); check systemctl status {unit}", st.code()),
+            )
+        );
+    }
+    loop {
+        if !pid_alive(pid) {
+            println!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("已停止（耗时 {:.1}s）", started.elapsed().as_secs_f64()),
+                    &format!("stopped in {:.1}s", started.elapsed().as_secs_f64()),
+                )
+            );
+            return Ok(());
+        }
+        if started.elapsed().as_secs() >= timeout {
+            if force {
+                let _ = std::process::Command::new("systemctl")
+                    .args(["kill", "-s", "SIGKILL", "--kill-who=all", unit])
+                    .status();
+                println!(
+                    "{}",
+                    crate::i18n::tr("已强制停止（systemctl kill）", "force-stopped (systemctl kill)")
+                );
+                return Ok(());
+            }
+            bail!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("{}s 内未退出（在途请求可能还在排空）。确认要硬杀就加 --force", timeout),
+                    &format!("still running after {timeout}s (draining in-flight requests?). Add --force to kill it"),
+                )
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 pub async fn stop_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs) -> Result<()> {
     let path = crate::config::resolve_path(config_opt);
     let (pid_path, stop_path) = runtime_paths(&path);
 
-    let Some(pid) = read_pid(&pid_path) else {
+    let Some(pid) = find_instance_pid(&path) else {
         // 清了残留的停止文件，避免下次启动被"上一次的停止请求"当头一棒
         let _ = std::fs::remove_file(&stop_path);
-        println!("{}", crate::i18n::tf(&format!("没有发现运行中的实例（{} 不存在）", pid_path.display()), &format!("no running instance ({} not found)", pid_path.display())));
+        // pid 文件若指向一个已经死掉的 pid，也顺手清掉，别留着误导下一次排查
+        if let Some(p) = read_pid(&pid_path) {
+            if !pid_alive(p) {
+                let _ = std::fs::remove_file(&pid_path);
+            }
+        }
+        println!("{}", crate::i18n::tf(&format!("没有发现运行中的实例（{} 不存在或 pid 已失效）", pid_path.display()), &format!("no running instance ({} missing or stale)", pid_path.display())));
         return Ok(());
     };
 
-    if !pid_alive(pid) {
-        println!("{}", crate::i18n::tf(&format!("pid {pid} 已不在运行，清理残留文件"), &format!("pid {pid} is not running; cleaning up stale files")));
+    #[cfg(unix)]
+    if let Some(unit) = systemd_unit_of(pid) {
+        stop_via_systemd(&unit, pid, args.timeout, args.force).await?;
         let _ = std::fs::remove_file(&pid_path);
         let _ = std::fs::remove_file(&stop_path);
         return Ok(());
@@ -1236,15 +1615,46 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
     let path = crate::config::resolve_path(config_opt);
     let (pid_path, _) = runtime_paths(&path);
 
-    if let Some(pid) = read_pid(&pid_path) {
-        if pid_alive(pid) {
-            if args.if_not_running {
-                println!("{}", crate::i18n::tf(&format!("已在运行（pid {pid}），按 --if-not-running 直接返回"), &format!("already running (pid {pid}); returning due to --if-not-running")));
-                return Ok(());
-            }
-            bail!("{}", crate::i18n::tf(&format!("已在运行（pid {pid}）。要重启用 `optical restart`"), &format!("already running (pid {pid}). Use `optical restart`")));
+    if let Some(pid) = find_instance_pid(&path) {
+        if args.if_not_running {
+            println!("{}", crate::i18n::tf(&format!("已在运行（pid {pid}），按 --if-not-running 直接返回"), &format!("already running (pid {pid}); returning due to --if-not-running")));
+            return Ok(());
         }
-        let _ = std::fs::remove_file(&pid_path);
+        bail!("{}", crate::i18n::tf(&format!("已在运行（pid {pid}）。要重启用 `optical restart`"), &format!("already running (pid {pid}). Use `optical restart`")));
+    }
+    let _ = std::fs::remove_file(&pid_path);
+
+    // systemd 单元已经存在但当前没跑：走 systemctl start，让进程回到 systemd 管理下；
+    // 直接在 unit 外 spawn 会让 unit 状态仍是 inactive，之后 systemctl start 会抢端口。
+    #[cfg(unix)]
+    if let Some(unit) = systemd_unit_for_config(&path) {
+        println!(
+            "{}",
+            crate::i18n::tf(
+                &format!("实例由 systemd 托管（{unit}），改用 systemctl start…"),
+                &format!("instance is managed by systemd ({unit}); using systemctl start…"),
+            )
+        );
+        let st = std::process::Command::new("systemctl")
+            .args(["start", &unit])
+            .status()
+            .with_context(|| format!("调用 systemctl start {unit} 失败"))?;
+        if !st.success() {
+            bail!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("systemctl start {unit} 失败（退出码 {:?}）；请检查 journalctl -u {unit}", st.code()),
+                    &format!("systemctl start {unit} failed (exit {:?}); check journalctl -u {unit}", st.code()),
+                )
+            );
+        }
+        if args.wait > 0 {
+            let admin = Config::load(&path)
+                .map(|c| c.server.admin_listen)
+                .unwrap_or_else(|_| crate::config::DEFAULT_ADMIN_LISTEN.to_string());
+            wait_health(&path, &admin, args.wait).await?;
+        }
+        return Ok(());
     }
 
     let exe = std::env::current_exe().context("取不到当前可执行文件路径")?;
@@ -1331,6 +1741,41 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
 
 pub async fn restart_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs) -> Result<()> {
     let path = crate::config::resolve_path(config_opt);
+
+    // systemd 托管：走 `systemctl restart`。之前用"写 stop 文件 + start 新进程"，
+    // systemd 的 Restart=always 会在中间把旧进程重新拉起来，两个进程抢端口，
+    // 结果 pid 文件被失败的一方覆盖成死 pid，之后 `optical stop` 直接说没实例。
+    #[cfg(unix)]
+    if let Some(pid) = find_instance_pid(&path) {
+        if let Some(unit) = systemd_unit_of(pid) {
+            println!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("实例由 systemd 托管（{unit}），改用 systemctl restart…"),
+                    &format!("instance is managed by systemd ({unit}); using systemctl restart…"),
+                )
+            );
+            let st = std::process::Command::new("systemctl")
+                .args(["restart", &unit])
+                .status()
+                .with_context(|| format!("调用 systemctl restart {unit} 失败"))?;
+            if !st.success() {
+                bail!(
+                    "{}",
+                    crate::i18n::tf(
+                        &format!("systemctl restart {unit} 失败（退出码 {:?}）；请检查 journalctl -u {unit}", st.code()),
+                        &format!("systemctl restart {unit} failed (exit {:?}); check journalctl -u {unit}", st.code()),
+                    )
+                );
+            }
+            let admin = Config::load(&path)
+                .map(|c| c.server.admin_listen)
+                .unwrap_or_else(|_| crate::config::DEFAULT_ADMIN_LISTEN.to_string());
+            wait_health(&path, &admin, 15).await?;
+            return Ok(());
+        }
+    }
+
     stop_cmd(Some(path.clone()), args).await?;
     // 端口刚释放，给内核一点时间收回 TIME_WAIT/SO_REUSEADDR 之外的残留
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1350,13 +1795,7 @@ pub async fn restart_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs
 /// 一台机器多实例本来就该用不同 config（不同 data_dir）。
 pub fn detect_running(config_opt: &Option<PathBuf>) -> Option<u32> {
     let path = crate::config::resolve_path(config_opt.clone());
-    let (pid_path, _) = runtime_paths(&path);
-    let pid = read_pid(&pid_path)?;
-    if pid_alive(pid) {
-        Some(pid)
-    } else {
-        None
-    }
+    find_instance_pid(&path)
 }
 
 /// 日志候选位置。真实部署里日志出处五花八门：
@@ -2347,6 +2786,58 @@ mod tests {
         assert_eq!(port_of("0.0.0.0:9100"), "9100");
         assert_eq!(port_of("[::1]:19100"), "19100");
         assert_eq!(port_of("127.0.0.1:19100"), "19100");
+    }
+
+    #[test]
+    fn cmdline_matches_only_the_same_config_instance() {
+        let argv = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // 用临时目录拼出平台相关的绝对路径：Windows 上 /opt/... 不是绝对路径
+        let dir = std::env::temp_dir().join(format!("optical-cmdline-{}", std::process::id()));
+        let cfg = dir.join("optical.toml");
+        let cfg_s = cfg.to_string_lossy().to_string();
+        let shadow_s = dir.join("shadow.toml").to_string_lossy().to_string();
+
+        // 标准 systemd ExecStart
+        assert!(cmdline_matches_instance(
+            &argv(&["/opt/Optical/optical", "run", "--config", &cfg_s]),
+            None,
+            &cfg
+        ));
+        // --config= 与相对路径（按进程 cwd 解析）
+        assert!(cmdline_matches_instance(
+            &argv(&["optical", "run", "--config=./optical.toml"]),
+            Some(&dir),
+            &cfg
+        ));
+        // 影子配置（别的目录里的同名 toml）不能认成本实例
+        assert!(!cmdline_matches_instance(
+            &argv(&["/opt/Optical/optical", "run", "--config", &shadow_s]),
+            None,
+            &cfg
+        ));
+        // 不是 run 子命令（passwd / stop 之类）不能认
+        assert!(!cmdline_matches_instance(
+            &argv(&["optical", "passwd", "x", "--config", &cfg_s]),
+            None,
+            &cfg
+        ));
+        // 别的程序即使带同样参数也不能认
+        assert!(!cmdline_matches_instance(
+            &argv(&["/usr/bin/python3", "run", "--config", &cfg_s]),
+            None,
+            &cfg
+        ));
+        // 无 --config 时按 cwd 下的 optical.toml 匹配
+        assert!(cmdline_matches_instance(
+            &argv(&["/root/.local/bin/optical", "run"]),
+            Some(&dir),
+            &cfg
+        ));
+        assert!(!cmdline_matches_instance(
+            &argv(&["/root/.local/bin/optical", "run"]),
+            Some(Path::new("/root")),
+            &cfg
+        ));
     }
 
     #[test]

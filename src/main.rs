@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Start(s) => commands::start_cmd(args.config, s).await,
         Command::Restart(s) => commands::restart_cmd(args.config, s).await,
         Command::Passwd(p) => commands::passwd_cmd(args.config, p).await,
-        Command::Install(i) => commands::install_cmd(i).await,
+        Command::Install(i) => commands::install_cmd(args.config, i).await,
         Command::Totp { cmd } => commands::totp_cmd(args.config, cmd).await,
         Command::UpstreamEcho(e) => {
             commands::init_logging("info");

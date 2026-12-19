@@ -2111,7 +2111,26 @@ pub fn check_upstream(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// 默认配置路径：显式 `-c` > `OPTICAL_CONFIG` > 可执行文件同目录 `optical.toml` > 当前目录。
+/// 安装目录里记录“这个安装属于哪个配置”的指针文件名（`optical install` 写入）。
+///
+/// 二进制被装到 `~/.local/bin/optical` 后，那边没有 `optical.toml`；以前只能兜底到
+/// 当前目录，于是 root 在 `/root` 执行 `optical passwd` 会写进 `/root/optical.toml`
+/// 这份影子配置（真正的实例在 `/opt/Optical`，走 systemd 的 `--config`），改了密码
+/// 登录还是 401，`stop` 也只对着影子 pid 文件说"实例已退出"。指针把安装和配置绑死。
+pub const INSTALL_CONF_POINTER: &str = "optical.conf";
+
+/// 从 `optical.conf` 指针内容里解析配置路径。相对路径按指针所在目录解析；
+/// 只接受已存在的文件，指向不存在的路径当没写（别让一个坏指针把 CLI 带沟里）。
+fn read_conf_pointer(dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(dir.join(INSTALL_CONF_POINTER)).ok()?;
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let p = PathBuf::from(line);
+    let abs = if p.is_absolute() { p } else { dir.join(p) };
+    abs.is_file().then_some(abs)
+}
+
+/// 默认配置路径：显式 `-c` > `OPTICAL_CONFIG` > 可执行文件同目录 `optical.toml`
+/// > 安装指针 `optical.conf` > `/opt/Optical/optical.toml` > 当前目录。
 ///
 /// 为什么优先 exe 同目录而不是 cwd：从 cron / 1Panel / systemd 启动时 cwd 五花八门，
 /// 按 cwd 找配置会读错——甚至读到别的目录里同名的旧文件（这正是"计划任务启动不读
@@ -2131,6 +2150,19 @@ pub fn resolve_path(explicit: Option<PathBuf>) -> PathBuf {
             if p.exists() {
                 return p;
             }
+            // PATH 里那份副本：install 时留下的指针指向真正在跑的配置
+            if let Some(p) = read_conf_pointer(dir) {
+                return p;
+            }
+        }
+    }
+    // 没有指针的旧安装（或手工拷出来的二进制）：默认实例目录兜底，
+    // 仍然排在 cwd 前面——否则 CD 到任意放了一份 toml 的目录就会再次操作错实例
+    #[cfg(unix)]
+    {
+        let p = Path::new("/opt/Optical/optical.toml");
+        if p.is_file() {
+            return p.to_path_buf();
         }
     }
     // 兜底：cwd（开发时 cargo run 配置就在项目根，或用户确实在当前目录放配置）
@@ -2258,6 +2290,39 @@ pub fn encode_base32(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_pointer_roundtrip_and_bad_pointer() {
+        let dir = std::env::temp_dir().join(format!(
+            "optical-ptr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.toml");
+        std::fs::write(&target, "[server]\n").unwrap();
+
+        // 绝对路径指针
+        std::fs::write(dir.join(INSTALL_CONF_POINTER), format!("{}\n", target.display())).unwrap();
+        assert_eq!(read_conf_pointer(&dir), Some(target.clone()));
+
+        // 相对路径按指针所在目录解析；空行/前后空白能容忍
+        std::fs::write(dir.join(INSTALL_CONF_POINTER), "\n  real.toml  \n").unwrap();
+        assert_eq!(read_conf_pointer(&dir), Some(target.clone()));
+
+        // 指向不存在的文件：当没写，不能让坏指针决定配置
+        std::fs::write(dir.join(INSTALL_CONF_POINTER), "missing.toml\n").unwrap();
+        assert_eq!(read_conf_pointer(&dir), None);
+
+        // 没有指针文件
+        std::fs::remove_file(dir.join(INSTALL_CONF_POINTER)).unwrap();
+        assert_eq!(read_conf_pointer(&dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_config_is_valid() {
