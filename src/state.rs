@@ -174,6 +174,8 @@ pub struct AppState {
     sys_prev: Mutex<Option<(f64, std::time::Instant)>>,
     /// 动态项目的进程管理（启停 / 日志 / 自动拉起）
     pub apps: Arc<crate::apps::AppManager>,
+    /// 单一二进制进程守护（Supervisor 式：用户 / 份数 / 环境变量 / 自启）
+    pub daemons: Arc<crate::apps::DaemonManager>,
     last_sample: Mutex<LastSample>,
     pub cache: ResponseCache,
     pub backends: Arc<BackendRegistry>,
@@ -266,6 +268,7 @@ impl AppState {
             listeners: std::sync::Mutex::new(std::collections::HashMap::new()),
             sys_prev: Mutex::new(None),
             apps: Arc::new(crate::apps::AppManager::default()),
+            daemons: Arc::new(crate::apps::DaemonManager::default()),
             last_sample: Mutex::new(LastSample::default()),
             cache: ResponseCache::default(),
             backends: Arc::new(BackendRegistry::default()),
@@ -993,22 +996,34 @@ fn percent_of(total: usize, pct: u8) -> usize {
 /// 又不会因为每 100ms 扫一遍进程表而白烧 CPU。
 pub fn spawn_apps_supervisor(state: Arc<AppState>) {
     tokio::spawn(async move {
-        // 启动时先按 autostart 拉一轮
-        let (apps, base) = {
+        // 启动时先按 autostart 拉一轮（动态项目 + 进程守护共用同一个 2 秒节拍：
+        // 进程管理是同一件事的两种形态，没必要开两条巡检循环）
+        let (apps, daemons, base) = {
             let cfg = state.request_config().await;
-            (cfg.apps.clone(), state.base_dir().to_path_buf())
+            (
+                cfg.apps.clone(),
+                cfg.daemons.clone(),
+                state.base_dir().to_path_buf(),
+            )
         };
         state.apps.supervise(&apps, &base).await;
+        state.daemons.supervise(&daemons, &base).await;
         let mut ticker = tokio::time::interval(Duration::from_secs(2));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let (apps, base) = {
+            let (apps, daemons, base) = {
                 let cfg = state.request_config().await;
-                (cfg.apps.clone(), state.base_dir().to_path_buf())
+                (
+                    cfg.apps.clone(),
+                    cfg.daemons.clone(),
+                    state.base_dir().to_path_buf(),
+                )
             };
             state.apps.tick(&apps, &base).await;
             state.apps.reap_removed(&apps).await;
+            state.daemons.tick(&daemons, &base).await;
+            state.daemons.reap_removed(&daemons).await;
         }
     });
 }

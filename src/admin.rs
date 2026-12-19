@@ -60,6 +60,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/backends", get(api_backends))
         .route("/api/apps", get(api_apps))
         .route("/api/apps/{name}/{action}", post(api_app_action))
+        .route("/api/daemons", get(api_daemons))
+        .route("/api/daemons/{name}/{action}", post(api_daemon_action))
         .route("/api/firewall", get(api_firewall))
         .route("/api/firewall/apply", post(api_firewall_apply))
         .route("/api/tls", get(api_tls_info))
@@ -836,6 +838,7 @@ async fn run_ws_query(st: &Arc<AppState>, action: &str, token: &str) -> (bool, V
         "config" => api_get_config(State(st.clone())).await.0,
         "backends" => api_backends(State(st.clone())).await.0,
         "apps" => api_apps(State(st.clone())).await.0,
+        "daemons" => api_daemons(State(st.clone())).await.0,
         "firewall" => api_firewall(State(st.clone())).await.0,
         "tls" => api_tls_info(State(st.clone())).await.0,
         "ipfilter" => api_ipfilter(State(st.clone())).await.0,
@@ -920,6 +923,34 @@ async fn run_ws_command(st: &Arc<AppState>, action: &str, payload: &Value) -> (b
                 }
             }
         }
+        "daemon.start" | "daemon.stop" | "daemon.restart" => {
+            let name = payload.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let cfg = st.snapshot().await;
+            match cfg.daemons.iter().find(|d| d.name == name).cloned() {
+                None => Err(ApiError::not_found(format!("没有这个守护进程: {name}"))),
+                Some(d) => {
+                    let base = st.base_dir().to_path_buf();
+                    match action {
+                        "daemon.stop" => match st.daemons.stop(&d.name).await {
+                            Ok(v) => Ok(json!({ "ok": true, "stopped": v })),
+                            Err(e) => Err(ApiError::bad(e)),
+                        },
+                        "daemon.restart" => st
+                            .daemons
+                            .restart(&d, &base)
+                            .await
+                            .map(|pid| json!({ "ok": true, "pid": pid }))
+                            .map_err(ApiError::bad),
+                        _ => st
+                            .daemons
+                            .start(&d, &base)
+                            .await
+                            .map(|pid| json!({ "ok": true, "pid": pid }))
+                            .map_err(ApiError::bad),
+                    }
+                }
+            }
+        }
         other => Err(ApiError::bad(anyhow::anyhow!("不认识的命令: {other}"))),
     };
 
@@ -959,6 +990,7 @@ async fn ws_loop(mut socket: WebSocket, st: Arc<AppState>, token: String) {
     // 数据面明明已经有一条常连接，却还要多开一轮 TCP —— 没有任何理由。
     // 每秒读一次是为了及时发现进程退出；内容没变就不附到包里，免得日志没动静也重发。
     let mut sent_apps_fp = u64::MAX;
+    let mut sent_daemons_fp = u64::MAX;
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1076,6 +1108,26 @@ async fn ws_loop(mut socket: WebSocket, st: Arc<AppState>, token: String) {
             if fp != sent_apps_fp {
                 payload["apps"] = json!(apps);
                 sent_apps_fp = fp;
+            }
+        }
+        {
+            // 守护进程状态同理：每秒读一次，内容没变就不塞进推送包
+            use std::hash::{Hash, Hasher};
+            let daemons = st.daemons.status(&cfg.daemons).await;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for d in &daemons {
+                d.name.hash(&mut h);
+                d.running.hash(&mut h);
+                d.pids.hash(&mut h);
+                d.logs.len().hash(&mut h);
+                d.logs.last().hash(&mut h);
+                d.last_exit.hash(&mut h);
+                d.restarts.hash(&mut h);
+            }
+            let fp = h.finish();
+            if fp != sent_daemons_fp {
+                payload["daemons"] = json!(daemons);
+                sent_daemons_fp = fp;
             }
         }
         payload["backend_groups"] = json!(st.backends.groups(&cfg));
@@ -1439,6 +1491,43 @@ async fn api_app_action(
         // 停→等→起 只有一份实现（AppManager::restart）：这里再写一遍，
         // 将来改了等待时长或优雅停止的语义，两条路就会各走各的。
         "restart" => st.apps.restart(&app, &base).await,
+        other => return Err(ApiError::bad(anyhow::anyhow!("不认识的动作: {other}"))),
+    };
+
+    match result {
+        Ok(pid) => Ok(Json(json!({ "ok": true, "pid": pid }))),
+        Err(e) => Err(ApiError::bad(e)),
+    }
+}
+
+/// 进程守护列表：配置 + 运行状态（存活份数 / pid 列表 / 退出码 / 最近日志）
+async fn api_daemons(State(st): State<Arc<AppState>>) -> Json<Value> {
+    let cfg = st.snapshot().await;
+    let list = st.daemons.status(&cfg.daemons).await;
+    Json(json!({ "ok": true, "daemons": list }))
+}
+
+/// 启停：`/api/daemons/{name}/start|stop|restart`（与 api_app_action 同构）
+async fn api_daemon_action(
+    State(st): State<Arc<AppState>>,
+    AxumPath((name, action)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = st.snapshot().await;
+    let d = cfg
+        .daemons
+        .iter()
+        .find(|d| d.name == name)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("没有这个守护进程: {name}")))?;
+    let base = st.base_dir().to_path_buf();
+
+    let result: anyhow::Result<u32> = match action.as_str() {
+        "start" => st.daemons.start(&d, &base).await,
+        "stop" => {
+            let stopped = st.daemons.stop(&d.name).await.map_err(ApiError::bad)?;
+            return Ok(Json(json!({ "ok": true, "stopped": stopped })));
+        }
+        "restart" => st.daemons.restart(&d, &base).await,
         other => return Err(ApiError::bad(anyhow::anyhow!("不认识的动作: {other}"))),
     };
 

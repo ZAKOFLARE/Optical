@@ -39,18 +39,19 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 23 | 响应 Server 头 | `server.server_header`：非空统一覆盖（含转发响应），空串删除该头，不泄露上游版本 | ✅ |
 | 24 | IPv6 监听 | `listen_v6` / `admin_listen_v6` / `tls.listen_v6`，留空即关闭 | ✅ |
 | 25 | 粒度 / 范围分离 | 概览右上角两个下拉：粒度 15秒~1天、范围 15分~30天，**纯查询参数**（`/api/history?gran=&range=`），不写配置、不产生会话冲突；服务端单条序列写满自动降采样（内存恒定，窗口一直往前推） | ✅ |
-| 26 | 排行榜多维细分 | 概览排行榜跟随时间范围，可按 路由 / 后端 / 域名 / 状态码 / IP / UA / 规则 分组；筛选条件 `字段 运算 值`（等于/不等于/包含/不包含），组合维度之间可交叉筛选；同样不写配置 | ✅ |
+| 26 | 排行榜多维细分 | 概览排行榜跟随时间范围，可按 路由 / 后端 / 域名 / 状态码 / IP / UA / 规则 分组；筛选条件 `字段 运算 值`（等于/不等于/包含/不包含），组合维度之间可交叉筛选；同样不写配置；支持一键导出 **CSV**（UTF-8 BOM，Excel 直接打开不乱码）与 **TXT**（等宽对齐表，含维度/范围/筛选/总计/导出时间） | ✅ |
 | 27 | 自定义规则 | 匹配域名/路径/完整路径/查询串/后缀/文件名/请求头/协议/客户端 IP/方法/Cookie × 等于/不等于/包含/不包含/前缀/后缀/通配/网段；动作：节点与浏览器缓存 TTL、自定义 cache key、server 名、强制 HTTPS、WS 开关、上传上限、回源超时、Host 头改写、回源 URL 重写、URL 重定向、自定义返回、Token 鉴权、附加响应头。规则自上而下合并，命中会写 `x-optical-rule` 便于排查；分片回源/OCSP/下行限速未做（不给空开关） | ✅ |
 | 28 | 分析页 | 流量曲线 + 排行榜独立成页（概览只留 KPI）；左侧四个指标条带 sparkline、点一下切主曲线；底部三张 mini 排行卡（首张跟随当前维度）。排行榜 Top 5/10/20/50/100/200 或**全部**（`limit=0` 真的不截断，表格内部滚动、表头 sticky）。换视角时有加载遮罩，8 秒兜底收起 | ✅ |
 | 29 | 概览增强 | 状态码分布 / 缓存命中两个环形图 + 本进程内存、CPU、线程、运行时长（Linux 读 /proc，macOS 走 ps，Windows 用 GetProcessMemoryInfo/GetProcessTimes，读不到显示「—」） | ✅ |
 | 30 | WS 承载配置 | 配置版本号变化时 WS 直接推 `rev` + 完整 `config`，别的会话改完规则/路由这边不用刷新就能看到；本页正在编辑时不覆盖，保存后自动同步 | ✅ |
 | 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、内存文件缓存（LRU + 64 MiB 字节预算，identity/gzip/br 分变体）、gzip/brotli 压缩（站点级 inherit/off/gzip/br/both）、边缘缓存 s-maxage、请求方法白名单（`allow_methods`，默认只放 GET/HEAD，可开 POST/PUT 或 WebDAV 动词）、站点级 Server 头、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
-| 32 | 动态项目 | `[[apps]]`：Go/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避），端口映射到 host+path_prefix，CORS（预检 + 真实响应，支持 *.example.com 通配，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502 | ✅ |
+| 32 | 动态项目 | `[[apps]]`：Go/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避），端口映射到 host+path_prefix，CORS（预检 + 真实响应，支持 *.example.com 通配，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502；配置项与占位符中英全量翻译 | ✅ |
 | 33 | 端口放行 | 单独一页：端口 = "包能不能进内核栈"，与 URL/域名规则分开；按监听端口自动推导，幂等写入 nft / iptables / ufw（只 ACCEPT 不 DROP），配置保存后自动重放 | ✅ |
 | 34 | SSL / 密钥交换 | 自签证书带真实 SAN（`tls.san` + 域名），可一键重签；外部 cert/key 不会被覆盖；`tls.http_redirect` 全局 301；证书页展示来源/SAN/到期时间/生效的密钥交换组；**后量子混合密钥交换**（`tls.key_exchange`）：默认 `X25519MLKEM768 → X25519 → secp256r1 → secp384r1`，可切 `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / 纯 `MLKEM768/1024`，TCP 与 QUIC 同序 | ✅ |
 | 35 | 内存回收 | 统计桶回收复用 + 裁剪迟滞；静态文件缓存 LRU + 字节预算（64 MiB / 4096 条，单文件 ≤1 MiB）；按 `server.heap_trim_secs`（默认 5 秒）高频轻扫归还空闲页 | ✅ |
 | 36 | Cloudflare Turnstile（旋转门） | 按 host 分组（site_key/secret_key），未过验证弹挑战页、过测发 HttpOnly 会话 cookie（TTL 可配）；bypass 规则放行探针/API；挑战页与验证响应 no-store + Vary 防缓存串味 | ✅ |
 | 37 | 管理面 TLS | `admin.tls = auto/on/off`：非回环 + 未开 `tls.enabled` 时自动签自签证书把管理面挂到 HTTPS（宝塔式兜底），会话 cookie 的 Secure 跟实际协议走，不再出现"强制 Secure 导致明文 http 永远登不进去" | ✅ |
+| 38 | 进程守护（Supervisor 式） | `[[daemons]]`：单一二进制托管，不映射端口；启动用户（Unix getpwnam_r + uid/gid，连同 HOME/USER）、运行目录、启动命令、进程数量（1..64，每份注入 PROCESS_NUM/PROCESS_COUNT）、环境变量（KEY=VALUE）、自动重启、自动启动；独立进程组 SIGTERM→SIGKILL 收尾；`/api/daemons` 与 `/api/daemons/{name}/{start,stop,restart}`、WS `daemon.*`、快照推送与日志尾巴；WebUI 在「应用」页下半部分，开关样式向 Supervisor 看齐 | ✅ |
 
 > **关于 QUIC**：HTTP/3 已落地（`tls.quic = true`）：quinn 传输 + h3 帧层 + TLS1.3，
 > 和 TCP 上的 HTTPS 走同一个 `proxy::handle`，WAF/规则/缓存/站点一条不少；
@@ -81,7 +82,7 @@ optical/
     ├── sites.rs                 静态站点直出 + 文件缓存（LRU 字节预算）+ 压缩
     ├── compress.rs              gzip/brotli 协商与编码（Accept-Encoding 解析）
     ├── backends.rs              后端池 + 分组选路 + 四种负载均衡 + 主动探活
-    ├── apps.rs                  动态项目：拉起/守护/日志/端口映射
+    ├── apps.rs                  动态项目（拉起/守护/日志/端口映射）+ 进程守护（Supervisor 式：用户/份数/环境变量）
     ├── turnstile.rs             Cloudflare Turnstile 人机验证（挑战页 + 会话 cookie）
     ├── errors.rs                自定义错误页（文件 / 内联 / 内置三级回退）
     ├── auth.rs                  argon2id + TOTP（可配摘要）+ 会话 + 限速
@@ -339,14 +340,14 @@ identity 与 gzip/br 变体各自独立缓存，命中后不再每请求重压�
 | 页 | 内容 |
 | --- | --- |
 | 概览 | 采样粒度 + 8 格 KPI（请求/带宽/缓存命中率/规则命中率/时长/TLS/路由后端/上游）+ 状态码与缓存两个环形图 + 本进程资源占用 + 全局检索 |
-| 分析 | 流量曲线 + 排行榜独立成页（路由/后端/域名/状态码/IP/UA/规则 多维分组，交叉筛选，P50/P999 分位） |
+| 分析 | 流量曲线 + 排行榜独立成页（路由/后端/域名/状态码/IP/UA/规则 多维分组，交叉筛选，P50/P999 分位，导出 CSV / TXT） |
 | 路由 | 行内编辑、backend / 分组下拉引用、筛选、整表保存 |
 | 站点 | `[[sites]]` 静态站点直出，ETag/304、SPA 回退、内存缓存、压缩策略（gzip/br/both）、边缘缓存、请求方法白名单、站点级 Server 头、额外响应头 |
-| 应用 | `[[apps]]` 动态项目：启停/重启/日志尾巴、端口映射、CORS |
+| 应用 | `[[apps]]` 动态项目：启停/重启/日志尾巴、端口映射、CORS；`[[daemons]]` 进程守护：启动用户 / 运行目录 / 进程数量 / 环境变量 / 自动重启 / 自动启动 |
 | 端口 | 端口放行（nft / iptables / ufw，只 ACCEPT 不 DROP） |
 | WAF | 总开关 + 模式 + 阈值；九族规则卡片（每族独立开关与参数，悬停 `?` 说明） |
 | 访问控制 | IP 黑白名单（CIDR/IPv6、远程订阅、状态码可自定义不限 4xx~5xx） |
-| 自定义 | 规则编辑器：匹配维度 × 操作符、源站组/回源 URL/压缩开关/限速/鉴权等动作 |
+| 自定义 | 规则编辑器：匹配维度 × 操作符；动作按「缓存与响应 / 回源与改写 / 访问与拦截 / 鉴权与限流」分节，统一为一格一控件（不再混用双输入拼格与英文占位符） |
 | 后端 | 分组（备注 + 策略 + 实时成员健康）、后端 CRUD、状态徽标；轮询只更新徽标不打断编辑 |
 | 配置 | 服务/传输/交付形态（三档）、TLS 会话复用、存储配额、自定义错误页、原始 TOML |
 | 历史 | 配置快照（回滚/删除）+ 审计日志 |

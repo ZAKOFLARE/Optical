@@ -587,15 +587,28 @@ impl HotAcceptor {
     fn fingerprint(&self) -> String {
         let mut out = String::new();
         for p in &self.watch {
-            match std::fs::metadata(p) {
-                Ok(m) => {
-                    let mtime = m
-                        .modified()
+            match std::fs::read(p) {
+                Ok(bytes) => {
+                    // 只看 mtime + 长度不够：文件系统的时间戳粒度可能粗到毫秒甚至秒级
+                    // （ext4/overlayfs 取内核粗时钟，FAT/网络盘更粗），同一时刻写入、
+                    // 长度又相同的新旧证书会得到一模一样的指纹，换证就永远触发不了重载。
+                    // 证书不过几 KB，每 20 秒读一遍算个 FNV-1a 哈希，代价可以忽略。
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for b in &bytes {
+                        h ^= *b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    let mtime = std::fs::metadata(p)
                         .ok()
+                        .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
-                    out.push_str(&format!("{}:{mtime}:{}|", p.display(), m.len()));
+                    out.push_str(&format!(
+                        "{}:{mtime}:{}:{h:016x}|",
+                        p.display(),
+                        bytes.len()
+                    ));
                 }
                 Err(_) => out.push_str(&format!("{}:missing|", p.display())),
             }
@@ -1333,6 +1346,51 @@ mod tests {
         std::fs::write(dir.join("c.pem"), &c2).unwrap();
         std::fs::write(dir.join("k.pem"), &k2).unwrap();
         let r = hot.maybe_reload().expect("文件变了就该尝试");
+        assert!(r.is_ok(), "{r:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 把文件写成指定内容并把 mtime 钉死：用来模拟粗粒度时间戳文件系统上
+    /// "同一时刻写入、长度相同"的换证场景。
+    fn write_with_mtime(path: &Path, data: &str, t: std::time::SystemTime) {
+        use std::io::Write;
+        let mut f = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        f.write_all(data.as_bytes()).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    #[test]
+    fn hot_acceptor_detects_replacement_even_when_size_and_mtime_are_identical() {
+        // 回归：只按 mtime+长度 算指纹时，同一个时间戳粒度内写入、长度又相同的
+        // 新旧证书指纹完全一样，换证永远不会被感知（Oracle Linux aarch64 上实测复现）。
+        let dir = tmpdir("hot-same-meta");
+        let (c1, k1) = test_pair(&["one.example.com"]);
+        let (c2, k2) = test_pair(&["two.example.com"]);
+        assert_eq!(c1.len(), c2.len(), "用例前提：新旧证书文件长度相同");
+        assert_eq!(k1.len(), k2.len(), "用例前提：新旧私钥文件长度相同");
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        write_with_mtime(&dir.join("c.pem"), &c1, t);
+        write_with_mtime(&dir.join("k.pem"), &k1, t);
+        let mut cfg = TlsConfig::default();
+        cfg.enabled = true;
+        cfg.cert = dir.join("c.pem").display().to_string();
+        cfg.key = dir.join("k.pem").display().to_string();
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        let hot = HotAcceptor::new(&cfg, &dir, &dir, &[], m);
+        assert!(hot.maybe_reload().is_none());
+
+        // 新证书：内容不同，但长度与 mtime 与旧文件完全一致
+        write_with_mtime(&dir.join("c.pem"), &c2, t);
+        write_with_mtime(&dir.join("k.pem"), &k2, t);
+        let r = hot
+            .maybe_reload()
+            .expect("内容变了就该尝试重载，不能只看 mtime/长度");
         assert!(r.is_ok(), "{r:?}");
         std::fs::remove_dir_all(&dir).ok();
     }

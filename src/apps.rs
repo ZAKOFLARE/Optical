@@ -648,6 +648,709 @@ impl AppManager {
     }
 }
 
+// ===================== 单一二进制进程守护（Supervisor 式） =====================
+//
+// 和上面的"动态项目"共用一套思路（拉起 → 回收 → 按策略重启 → 保留日志尾巴），
+// 但刻意不碰端口映射 / 域名 / CORS：这里只回答一个问题——"把这条命令按指定用户、
+// 指定份数跑稳"。适合不太复杂的单二进制程序：机器人、定时抓取、内部小服务。
+//
+// 和 Supervisor 对齐的几件事：
+// - `user`：以哪个系统用户身份跑（留空 = 当前用户；非 root 切不了别人）；
+// - `numprocs`：同时跑几份，每份通过环境变量 `PROCESS_NUM`（0 起）区分；
+// - `env`：KEY=VALUE 列表，原样注入子进程；
+// - `autorestart` / `autostart`：异常退出要不要拉、网关启动时要不要自启。
+
+/// 单个守护最多允许的进程份数：再多就该上编排器了，不该由网关背
+pub const MAX_DAEMON_PROCS: u32 = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    pub name: String,
+    /// 启动用户；留空 = 当前进程用户。Unix 生效，Windows 忽略
+    pub user: String,
+    /// 运行目录（相对路径按配置文件所在目录解析）；留空 = 配置文件所在目录
+    pub cwd: String,
+    /// 启动命令（整条交给系统 shell 执行：sh -c / cmd /C）
+    pub command: String,
+    /// 同时运行的份数，1..=64；多份时每份拿到 PROCESS_NUM=0..n-1
+    pub numprocs: u32,
+    /// 环境变量（KEY, VALUE）
+    pub env: Vec<(String, String)>,
+    /// 程序异常退出后是否自动重启
+    pub restart: bool,
+    /// 网关启动后是否自动启动
+    pub autostart: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            user: String::new(),
+            cwd: String::new(),
+            command: String::new(),
+            numprocs: 1,
+            env: Vec::new(),
+            restart: true,
+            autostart: true,
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// 实际生效的份数：0/乱填按 1，超上限截断。校验层已经拦过，
+    /// 这里兜底保证手改配置也起不出 1000 个进程。
+    pub fn procs(&self) -> usize {
+        self.numprocs.clamp(1, MAX_DAEMON_PROCS) as usize
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonStatus {
+    pub name: String,
+    pub user: String,
+    pub cwd: String,
+    pub command: String,
+    pub numprocs: u32,
+    pub autostart: bool,
+    pub restart: bool,
+    pub running: bool,
+    pub running_count: u32,
+    /// 第一个存活实例的 pid（没有则为 0）
+    pub pid: u32,
+    pub pids: Vec<u32>,
+    pub started_at: i64,
+    pub last_exit: Option<i32>,
+    pub restarts: u64,
+    pub logs: Vec<String>,
+}
+
+/// 用户解析结果。非 Unix 上用户切换不可用，统一返回 None（忽略该字段）。
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct UserIdent {
+    name: String,
+    uid: u32,
+    gid: u32,
+    home: Option<String>,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone)]
+struct UserIdent;
+
+#[cfg(unix)]
+fn validate_user(user: &str) -> anyhow::Result<Option<UserIdent>> {
+    use std::ffi::{CStr, CString};
+    let name = user.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let c = CString::new(name).map_err(|_| anyhow::anyhow!("启动用户不合法（包含 NUL）: {name}"))?;
+    let mut buf = vec![0u8; 4096];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwnam_r(
+            c.as_ptr(),
+            &mut pwd,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut res,
+        )
+    };
+    if rc != 0 || res.is_null() {
+        anyhow::bail!("启动用户不存在: {name}");
+    }
+    let home = unsafe { CStr::from_ptr(pwd.pw_dir) }
+        .to_string_lossy()
+        .into_owned();
+    Ok(Some(UserIdent {
+        name: name.to_string(),
+        uid: pwd.pw_uid,
+        gid: pwd.pw_gid,
+        home: if home.is_empty() { None } else { Some(home) },
+    }))
+}
+
+#[cfg(not(unix))]
+fn validate_user(_user: &str) -> anyhow::Result<Option<UserIdent>> {
+    Ok(None)
+}
+
+/// 终止一个子进程（Unix 上按进程组发信号）。
+///
+/// 为什么按组：命令是交给 `sh -c` 执行的，`cd x && ./bin` 这种复合命令里
+/// 直接子进程是 sh，只杀 sh 会把真正的业务进程留成孤儿、继续占着端口。
+/// 每份守护进程在 spawn 时都进了自己的进程组（pgid = 子进程 pid），
+/// 这里先 SIGTERM 给 5 秒体面退出，再 SIGKILL 兜底。
+async fn reap_group(mut child: tokio::process::Child) {
+    #[cfg(unix)]
+    let pid = child.id().unwrap_or(0);
+    #[cfg(not(unix))]
+    let pid = 0u32;
+    let _ = pid;
+    #[cfg(unix)]
+    if pid > 0 {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child.start_kill();
+    let exited = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+        .await
+        .is_ok();
+    if exited {
+        return;
+    }
+    #[cfg(unix)]
+    if pid > 0 {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+}
+
+struct DaemonRuntime {
+    /// 按槽位存：`insts.len()` 通常等于配置里的 numprocs，退出后槽位置 None 等补位
+    insts: Vec<Option<tokio::process::Child>>,
+    started_at: i64,
+    last_exit: Option<i32>,
+    restarts: u64,
+    want_running: bool,
+    stopped_by_user: bool,
+    last_spawn: Option<std::time::Instant>,
+    quick_restarts: u32,
+    pause_until: Option<std::time::Instant>,
+    logs: VecDeque<String>,
+}
+
+impl Default for DaemonRuntime {
+    fn default() -> Self {
+        Self {
+            insts: Vec::new(),
+            started_at: 0,
+            last_exit: None,
+            restarts: 0,
+            want_running: false,
+            stopped_by_user: false,
+            last_spawn: None,
+            quick_restarts: 0,
+            pause_until: None,
+            logs: VecDeque::new(),
+        }
+    }
+}
+
+pub struct DaemonManager {
+    inner: Mutex<HashMap<String, DaemonRuntime>>,
+}
+
+impl Default for DaemonManager {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl DaemonManager {
+    fn spawn_one(
+        self: &Arc<Self>,
+        d: &DaemonConfig,
+        cwd: &std::path::Path,
+        ident: Option<&UserIdent>,
+        idx: u32,
+        n: usize,
+    ) -> anyhow::Result<tokio::process::Child> {
+        let cmd_line = d.command.trim();
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("cmd");
+            c.arg("/C").arg(cmd_line);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(cmd_line);
+            c
+        };
+        if !cwd.as_os_str().is_empty() {
+            cmd.current_dir(cwd);
+        }
+        for (k, v) in &d.env {
+            cmd.env(k, v);
+        }
+        // 多份进程靠这两个变量区分：应用自己按 PROCESS_NUM 选端口/分片
+        cmd.env("PROCESS_NUM", idx.to_string());
+        cmd.env("PROCESS_COUNT", n.to_string());
+        #[cfg(unix)]
+        {
+            if let Some(u) = ident {
+                cmd.env("USER", &u.name);
+                cmd.env("LOGNAME", &u.name);
+                if let Some(home) = &u.home {
+                    cmd.env("HOME", home);
+                }
+                let euid = unsafe { libc::geteuid() };
+                if u.uid != euid {
+                    if euid != 0 {
+                        anyhow::bail!("启动用户 {} 需要 root 权限（当前 euid={euid}）", u.name);
+                    }
+                    cmd.uid(u.uid);
+                    cmd.gid(u.gid);
+                }
+            }
+            // 独立进程组：停止时按组发信号，sh -c 包着的子命令不会变孤儿
+            cmd.process_group(0);
+        }
+        #[cfg(not(unix))]
+        let _ = ident;
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.kill_on_drop(false);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("{} 启动失败: {e}", d.name))?;
+        let (otag, etag) = if n > 1 {
+            (format!("out#{idx}"), format!("err#{idx}"))
+        } else {
+            ("out".to_string(), "err".to_string())
+        };
+        self.pipe(&d.name, child.stdout.take(), otag);
+        self.pipe(&d.name, child.stderr.take(), etag);
+        Ok(child)
+    }
+
+    fn pipe(
+        self: &Arc<Self>,
+        name: &str,
+        stream: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
+        tag: String,
+    ) {
+        let Some(stream) = stream else { return };
+        let me = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut g = me.inner.lock().await;
+                if let Some(rt) = g.get_mut(&name) {
+                    rt.logs
+                        .push_back(format!("[{}] {tag} {line}", short_time(now_ms())));
+                    trim_logs(&mut rt.logs);
+                }
+            }
+        });
+    }
+
+    /// 启动（或补齐）一个守护的全部进程。已经活着的槽位不重复拉起。
+    pub async fn start(
+        self: &Arc<Self>,
+        d: &DaemonConfig,
+        base_dir: &std::path::Path,
+    ) -> anyhow::Result<u32> {
+        // 校验全放在锁外：起了一半才发现目录/用户不对，会留下没人认领的半套进程
+        let cmd_line = d.command.trim().to_string();
+        if cmd_line.is_empty() {
+            anyhow::bail!("{} 没有启动命令", d.name);
+        }
+        let cwd = crate::config::resolve_one(&d.cwd, base_dir);
+        if !cwd.as_os_str().is_empty() && !cwd.exists() {
+            anyhow::bail!("{} 的运行目录不存在: {}", d.name, cwd.display());
+        }
+        let ident = validate_user(&d.user)?;
+        let n = d.procs();
+
+        let mut g = self.inner.lock().await;
+        let rt = g.entry(d.name.clone()).or_default();
+        let mut stale: Vec<tokio::process::Child> = Vec::new();
+        if rt.insts.len() > n {
+            stale.extend(rt.insts.drain(n..).flatten());
+        }
+        rt.insts.resize_with(n, || None);
+        rt.pause_until = None;
+        rt.quick_restarts = 0;
+        let mut first_pid = 0;
+        for i in 0..n {
+            if let Some(child) = rt.insts[i].as_mut() {
+                if let Ok(None) = child.try_wait() {
+                    if first_pid == 0 {
+                        first_pid = child.id().unwrap_or(0);
+                    }
+                    continue;
+                }
+                rt.insts[i] = None;
+            }
+            match self.spawn_one(d, &cwd, ident.as_ref(), i as u32, n) {
+                Ok(child) => {
+                    if first_pid == 0 {
+                        first_pid = child.id().unwrap_or(0);
+                    }
+                    rt.insts[i] = Some(child);
+                }
+                Err(e) => {
+                    rt.want_running = true;
+                    rt.started_at = now_ms();
+                    rt.logs
+                        .push_back(format!("[{}] 拉起失败: {e}", short_time(now_ms())));
+                    trim_logs(&mut rt.logs);
+                    drop(g);
+                    futures_util::future::join_all(stale.into_iter().map(reap_group)).await;
+                    return Err(e);
+                }
+            }
+        }
+        rt.want_running = true;
+        rt.stopped_by_user = false;
+        rt.started_at = now_ms();
+        rt.last_spawn = Some(std::time::Instant::now());
+        rt.logs.push_back(format!(
+            "[{}] $ {}{}",
+            short_time(now_ms()),
+            cmd_line,
+            if n > 1 { format!(" ×{n}") } else { String::new() }
+        ));
+        trim_logs(&mut rt.logs);
+        drop(g);
+        futures_util::future::join_all(stale.into_iter().map(reap_group)).await;
+        tracing::info!(daemon = %d.name, procs = n, pid = first_pid, cmd = %cmd_line, "守护进程已启动");
+        Ok(first_pid)
+    }
+
+    pub async fn stop(&self, name: &str) -> anyhow::Result<bool> {
+        let kids: Vec<tokio::process::Child> = {
+            let mut g = self.inner.lock().await;
+            let Some(rt) = g.get_mut(name) else {
+                return Ok(false);
+            };
+            rt.want_running = false;
+            rt.stopped_by_user = true;
+            rt.pause_until = None;
+            let had = rt.insts.iter().any(|x| x.is_some());
+            let kids: Vec<_> = rt.insts.drain(..).flatten().collect();
+            rt.logs
+                .push_back(format!("[{}] 已停止", short_time(now_ms())));
+            trim_logs(&mut rt.logs);
+            if !had {
+                return Ok(false);
+            }
+            kids
+        };
+        futures_util::future::join_all(kids.into_iter().map(reap_group)).await;
+        Ok(true)
+    }
+
+    pub async fn restart(
+        self: &Arc<Self>,
+        d: &DaemonConfig,
+        base_dir: &std::path::Path,
+    ) -> anyhow::Result<u32> {
+        self.stop(&d.name).await.ok();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        self.start(d, base_dir).await
+    }
+
+    pub async fn status(&self, ds: &[DaemonConfig]) -> Vec<DaemonStatus> {
+        let mut g = self.inner.lock().await;
+        let mut out = Vec::new();
+        for d in ds {
+            let n = d.procs();
+            let rt = g.entry(d.name.clone()).or_default();
+            let mut pids: Vec<u32> = Vec::new();
+            for idx in 0..rt.insts.len() {
+                let Some(child) = rt.insts[idx].as_mut() else {
+                    continue;
+                };
+                match child.try_wait() {
+                    Ok(None) => {
+                        if let Some(p) = child.id() {
+                            pids.push(p);
+                        }
+                    }
+                    Ok(Some(st)) => {
+                        rt.last_exit = st.code();
+                        rt.insts[idx] = None;
+                        rt.logs.push_back(format!(
+                            "[{}] {}{}进程退出 code={:?}",
+                            short_time(now_ms()),
+                            if n > 1 { format!("#{idx} ") } else { String::new() },
+                            "",
+                            st.code()
+                        ));
+                        trim_logs(&mut rt.logs);
+                    }
+                    Err(_) => {}
+                }
+            }
+            let running_count = pids.len() as u32;
+            out.push(DaemonStatus {
+                name: d.name.clone(),
+                user: d.user.clone(),
+                cwd: d.cwd.clone(),
+                command: d.command.clone(),
+                numprocs: n as u32,
+                autostart: d.autostart,
+                restart: d.restart,
+                running: running_count > 0,
+                running_count,
+                pid: pids.first().copied().unwrap_or(0),
+                pids,
+                started_at: rt.started_at,
+                last_exit: rt.last_exit,
+                restarts: rt.restarts,
+                logs: rt.logs.iter().cloned().collect(),
+            });
+        }
+        out
+    }
+
+    /// 启动时按 autostart 拉一轮（和 AppManager::supervise 同一个角色）
+    pub async fn supervise(self: &Arc<Self>, ds: &[DaemonConfig], base_dir: &std::path::Path) {
+        for d in ds {
+            if !d.autostart {
+                continue;
+            }
+            let need = {
+                let g = self.inner.lock().await;
+                match g.get(&d.name) {
+                    Some(rt) => {
+                        !rt.want_running
+                            && !rt.stopped_by_user
+                            && rt.insts.iter().all(|x| x.is_none())
+                    }
+                    None => true,
+                }
+            };
+            if need {
+                if let Err(e) = self.start(d, base_dir).await {
+                    tracing::warn!(daemon = %d.name, error = %e, "守护进程自启失败");
+                }
+            }
+        }
+    }
+
+    /// 每 2 秒一次：回收退出的实例，按份数补齐/收缩，崩溃按策略补位。
+    pub async fn tick(self: &Arc<Self>, ds: &[DaemonConfig], base_dir: &std::path::Path) {
+        let mut kill: Vec<tokio::process::Child> = Vec::new();
+        let mut respawn: Vec<(String, usize)> = Vec::new();
+        {
+            let mut g = self.inner.lock().await;
+            for d in ds {
+                let n = d.procs();
+                // 用 entry 而不是 get_mut：配置热加载新加的守护还没有运行时条目，
+                // 直接跳过的话 autostart 永远不会生效——只能靠人进页面点一次启动
+                // （status 被调用时才顺手建条目，等于自启取决于有没有人打开页面）。
+                let rt = g.entry(d.name.clone()).or_default();
+                // 配置把份数改小了：多出来的槽位摘掉，锁外统一终止
+                if rt.insts.len() > n {
+                    kill.extend(rt.insts.drain(n..).flatten());
+                }
+                rt.insts.resize_with(n, || None);
+                let now = std::time::Instant::now();
+                let paused = rt.pause_until.map(|t| now < t).unwrap_or(false);
+                for idx in 0..n {
+                    if let Some(child) = rt.insts[idx].as_mut() {
+                        match child.try_wait() {
+                            Ok(Some(st)) => {
+                                rt.last_exit = st.code();
+                                rt.insts[idx] = None;
+                                rt.logs.push_back(format!(
+                                    "[{}] {}{}进程退出 code={:?}",
+                                    short_time(now_ms()),
+                                    if n > 1 { format!("#{idx} ") } else { String::new() },
+                                    "",
+                                    st.code()
+                                ));
+                                trim_logs(&mut rt.logs);
+                            }
+                            Ok(None) => continue,
+                            Err(_) => continue,
+                        }
+                    }
+                    // 走到这里说明槽位空着（刚退出或从未拉起）
+                    if !(rt.want_running && d.restart) || paused {
+                        continue;
+                    }
+                    let too_fast = rt
+                        .last_spawn
+                        .map(|t| t.elapsed().as_secs() < RESTART_WINDOW_SECS)
+                        .unwrap_or(false);
+                    if too_fast && rt.quick_restarts >= RESTART_MAX_IN_WINDOW as u32 {
+                        rt.pause_until = Some(now + std::time::Duration::from_secs(5));
+                        rt.quick_restarts = 0;
+                        rt.logs.push_back(format!(
+                            "[{}] 短时间反复退出，暂停自动拉起 5 秒",
+                            short_time(now_ms())
+                        ));
+                        trim_logs(&mut rt.logs);
+                        break;
+                    }
+                    respawn.push((d.name.clone(), idx));
+                }
+                // 配置热加载后新加的 autostart 守护：还没人点过启动，也要拉起来
+                if !rt.want_running
+                    && d.autostart
+                    && !rt.stopped_by_user
+                    && rt.insts.iter().all(|x| x.is_none())
+                    && !d.command.trim().is_empty()
+                    && rt
+                        .last_spawn
+                        .map(|t| t.elapsed().as_secs() >= 5)
+                        .unwrap_or(true)
+                {
+                    respawn.push((d.name.clone(), usize::MAX));
+                }
+            }
+        }
+        futures_util::future::join_all(kill.into_iter().map(reap_group)).await;
+
+        // 同一守护整组拉起（idx == usize::MAX 表示走 start），其余按槽位补位
+        let mut whole: Vec<String> = Vec::new();
+        for (name, idx) in &respawn {
+            if *idx == usize::MAX && !whole.contains(name) {
+                whole.push(name.clone());
+            }
+        }
+        for name in whole {
+            if let Some(d) = ds.iter().find(|x| x.name == name) {
+                if let Err(e) = self.start(d, base_dir).await {
+                    tracing::warn!(daemon = %d.name, error = %e, "守护进程自动拉起失败");
+                    let mut g = self.inner.lock().await;
+                    if let Some(rt) = g.get_mut(&name) {
+                        rt.logs.push_back(format!(
+                            "[{}] 自动拉起失败: {e}",
+                            short_time(now_ms())
+                        ));
+                        trim_logs(&mut rt.logs);
+                    }
+                }
+            }
+        }
+
+        for (name, idx) in &respawn {
+            let idx = *idx;
+            if idx == usize::MAX {
+                continue;
+            }
+            let Some(d) = ds.iter().find(|x| &x.name == name) else {
+                continue;
+            };
+            // 拉起前再确认一次：等待期间可能被用户点了停止
+            {
+                let g = self.inner.lock().await;
+                match g.get(name) {
+                    Some(rt) => {
+                        if !rt.want_running || rt.insts.len() <= idx || rt.insts[idx].is_some() {
+                            continue;
+                        }
+                    }
+                    None => continue,
+                }
+            }
+            let cwd = crate::config::resolve_one(&d.cwd, base_dir);
+            let ident = match validate_user(&d.user) {
+                Ok(v) => v,
+                Err(e) => {
+                    let mut g = self.inner.lock().await;
+                    if let Some(rt) = g.get_mut(name) {
+                        rt.logs.push_back(format!(
+                            "[{}] 自动拉起失败: {e}",
+                            short_time(now_ms())
+                        ));
+                        trim_logs(&mut rt.logs);
+                    }
+                    continue;
+                }
+            };
+            let n = d.procs();
+            let child = self.spawn_one(d, &cwd, ident.as_ref(), idx as u32, n);
+            let mut g = self.inner.lock().await;
+            let Some(rt) = g.get_mut(name) else {
+                drop(g);
+                if let Ok(c) = child {
+                    reap_group(c).await;
+                }
+                continue;
+            };
+            match child {
+                Ok(c) => {
+                    if !rt.want_running {
+                        // 等待期间用户点了停止：不能塞回去，否则就是"点了停止又活了"
+                        drop(g);
+                        reap_group(c).await;
+                        continue;
+                    }
+                    if rt.insts.len() < n {
+                        rt.insts.resize_with(n, || None);
+                    }
+                    rt.insts[idx] = Some(c);
+                    rt.restarts += 1;
+                    let fast = rt
+                        .last_spawn
+                        .map(|t| t.elapsed().as_secs() < RESTART_WINDOW_SECS)
+                        .unwrap_or(false);
+                    rt.quick_restarts = if fast { rt.quick_restarts + 1 } else { 1 };
+                    rt.last_spawn = Some(std::time::Instant::now());
+                    if rt.started_at == 0 {
+                        rt.started_at = now_ms();
+                    }
+                }
+                Err(e) => {
+                    rt.logs.push_back(format!(
+                        "[{}] 自动拉起失败: {e}",
+                        short_time(now_ms())
+                    ));
+                    trim_logs(&mut rt.logs);
+                }
+            }
+        }
+    }
+
+    /// 配置里删掉的守护，把它的进程也一起收掉
+    pub async fn reap_removed(&self, ds: &[DaemonConfig]) {
+        let names: Vec<String> = {
+            let g = self.inner.lock().await;
+            g.keys().cloned().collect()
+        };
+        for n in names {
+            if !ds.iter().any(|d| d.name == n) {
+                let _ = self.stop(&n).await;
+            }
+        }
+    }
+
+    /// 网关退出前把全部守护进程收掉（与 AppManager::shutdown_all 对齐）
+    pub async fn shutdown_all(&self) -> usize {
+        let mut pending: Vec<tokio::process::Child> = Vec::new();
+        {
+            let mut g = self.inner.lock().await;
+            for rt in g.values_mut() {
+                rt.want_running = false;
+                rt.stopped_by_user = true;
+                rt.pause_until = None;
+                let had = rt.insts.iter().any(|x| x.is_some());
+                pending.extend(rt.insts.drain(..).flatten());
+                if had {
+                    rt.logs.push_back(format!(
+                        "[{}] 网关退出，已随主进程停止",
+                        short_time(now_ms())
+                    ));
+                    trim_logs(&mut rt.logs);
+                }
+            }
+        }
+        let n = pending.len();
+        if n == 0 {
+            return 0;
+        }
+        futures_util::future::join_all(pending.into_iter().map(reap_group)).await;
+        n
+    }
+}
+
 fn trim_logs(q: &mut VecDeque<String>) {
     while q.len() > LOG_LINES {
         q.pop_front();
@@ -738,5 +1441,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(a.upstream(), "http://127.0.0.1:8081");
+    }
+
+    #[test]
+    fn daemon_defaults_and_procs_clamp() {
+        let d: DaemonConfig = serde_json::from_str(r#"{"name":"bot","command":"/opt/bot"}"#).unwrap();
+        assert_eq!(d.procs(), 1);
+        assert!(d.restart && d.autostart);
+        assert!(d.user.is_empty() && d.cwd.is_empty() && d.env.is_empty());
+        // 手改配置写 0 或 999 也不能真起 0 个 / 999 个进程
+        assert_eq!(DaemonConfig { numprocs: 0, ..Default::default() }.procs(), 1);
+        assert_eq!(
+            DaemonConfig { numprocs: 999, ..Default::default() }.procs(),
+            MAX_DAEMON_PROCS as usize
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_starts_numprocs_instances_and_stops() {
+        let base = std::env::temp_dir();
+        let d = DaemonConfig {
+            name: "optical-test-daemon".into(),
+            command: if cfg!(windows) {
+                "ping -n 30 127.0.0.1 >nul".into()
+            } else {
+                "sleep 30".into()
+            },
+            numprocs: 2,
+            autostart: false,
+            ..Default::default()
+        };
+        let m = Arc::new(DaemonManager::default());
+        let pid = m.start(&d, &base).await.expect("daemon should start");
+        assert!(pid > 0);
+        let st = m.status(&[d.clone()]).await;
+        assert_eq!(st[0].running_count, 2, "should run exactly numprocs instances");
+        assert!(st[0].running);
+        assert!(m.stop(&d.name).await.unwrap());
+        let st = m.status(&[d.clone()]).await;
+        assert!(!st[0].running);
+        assert_eq!(st[0].running_count, 0);
     }
 }

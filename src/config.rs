@@ -53,6 +53,9 @@ pub struct Config {
     /// 动态项目：网关负责拉起进程、端口映射、CORS、启停
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<crate::apps::AppConfig>,
+    /// 进程守护：Supervisor 式托管单一二进制（不映射端口，只管把进程跑稳）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub daemons: Vec<crate::apps::DaemonConfig>,
     /// 系统防火墙联动（端口放行），和 rules 刻意分开
     pub firewall: crate::firewall::FirewallConfig,
     /// IP 黑白名单：数据面入口的第一道闸
@@ -1793,6 +1796,40 @@ impl Config {
             }
             if !app.cwd.trim().is_empty() && !resolve_one(&app.cwd, base).exists() {
                 errs.push(format!("apps[{i}] ({}) 的 cwd 不存在: {}", app.name, app.cwd));
+            }
+        }
+
+        // ---- 进程守护 ----
+        let mut seen_daemon = std::collections::HashSet::new();
+        for (i, d) in self.daemons.iter().enumerate() {
+            if d.name.trim().is_empty() {
+                errs.push(format!("daemons[{i}] 缺少 name"));
+            } else if !seen_daemon.insert(d.name.clone()) {
+                errs.push(format!("daemons[{i}] 名称重复: {}", d.name));
+            }
+            if d.command.trim().is_empty() {
+                errs.push(format!(
+                    "daemons[{i}] ({}) 缺少 command（要运行的启动命令）",
+                    d.name
+                ));
+            }
+            if d.numprocs == 0 || d.numprocs > crate::apps::MAX_DAEMON_PROCS {
+                errs.push(format!(
+                    "daemons[{i}] ({}) 的 numprocs 必须在 1..={} 之间",
+                    d.name,
+                    crate::apps::MAX_DAEMON_PROCS
+                ));
+            }
+            if !d.cwd.trim().is_empty() && !resolve_one(&d.cwd, base).exists() {
+                errs.push(format!("daemons[{i}] ({}) 的 cwd 不存在: {}", d.name, d.cwd));
+            }
+            for (k, _) in &d.env {
+                if k.trim().is_empty() || k.contains('=') || k.chars().any(|c| c.is_whitespace()) {
+                    errs.push(format!(
+                        "daemons[{i}] ({}) 的环境变量名不合法: {:?}（应形如 KEY=VALUE）",
+                        d.name, k
+                    ));
+                }
             }
         }
 

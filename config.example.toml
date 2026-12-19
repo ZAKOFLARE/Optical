@@ -224,6 +224,20 @@ audit_max_bytes = 4194304            # 审计日志总字节上限（约 4 MiB�
 # credentials = false      # true 时不能用 "*"（浏览器禁止）
 # max_age = 600
 
+# ---------- 进程守护：Supervisor 式单一二进制托管 ----------
+# 不映射端口、不绑域名，只负责把命令按指定用户/份数跑稳（挂了拉起来、退出时收干净）。
+# 需要对外提供服务请用上面的 [[apps]]。每份子进程额外拿到环境变量
+# PROCESS_NUM（0 起）与 PROCESS_COUNT；Unix 上按独立进程组启停，复合命令不会留孤儿。
+# [[daemons]]
+# name = "my-bot"
+# user = ""                # 启动用户；留空 = 当前用户（非 root 只能填自己；Windows 忽略）
+# cwd = "/opt/my-bot"      # 运行目录（相对路径按配置文件所在目录解析）
+# command = "/opt/my-bot/bot --config bot.toml"   # 启动命令（交给系统 shell 执行）
+# numprocs = 1             # 同时运行的份数 1..=64；每份通过 PROCESS_NUM 区分
+# env = [["BOT_TOKEN", "xxx"], ["LOG_LEVEL", "info"]]
+# restart = true           # 异常退出后自动重启（短时间反复退出会暂停 5 秒再试）
+# autostart = true         # 网关启动时自动拉起
+
 # ---------- 响应压缩 ----------
 # 只压"确定值得压"的东西：文本类、长度已知、落在区间内、上游没压过。
 # 上游已经带 Content-Encoding 就原样透传——二次压缩只会更大更慢。

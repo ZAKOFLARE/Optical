@@ -395,8 +395,25 @@
   .af > input,.af > select{height:28px;border:1px solid var(--line-2);background:var(--panel);
     color:var(--ink);border-radius:var(--r);padding:0 7px;font-family:inherit;font-size:12px;
     width:100%;min-width:0;box-sizing:border-box}
-  .af .pair{display:flex;gap:6px}
-  .af .pair input{flex:1;min-width:0}
+  .af > textarea{min-height:58px;border:1px solid var(--line-2);background:var(--panel);
+    color:var(--ink);border-radius:var(--r);padding:6px 7px;font:12px/1.5 var(--mono);
+    width:100%;min-width:0;box-sizing:border-box;resize:vertical}
+  .af > input:focus,.af > select:focus,.af > textarea:focus{border-color:var(--blue);outline:none}
+  /* 规则动作分组小标题：动作多了以后一锅粥，按「缓存/回源/访问/限流」分节扫读 */
+  .rule-sub{display:flex;align-items:center;gap:7px;font-size:11.5px;font-weight:600;
+    color:var(--ink-2);margin:12px 0 7px;letter-spacing:.02em}
+  .rule-sub::before{content:"";width:3px;height:11px;border-radius:2px;background:var(--blue);flex:0 0 auto}
+  .rule-sec > .rule-sub:first-of-type{margin-top:4px}
+  /* else 分支字段少，3 列 3 行刚好排满，不留孤零零的尾巴 */
+  @media (min-width:1040px){ .agrid.cols3{grid-template-columns:repeat(3,minmax(0,1fr))} }
+  /* 进程守护的两个开关：和 Supervisor 一致，开关 + 标题 + 一句人话说明 */
+  .dswitch{display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);
+    border-radius:var(--r);background:var(--bg);min-width:0}
+  .dswitch-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .dswitch-k{font-size:12.5px;font-weight:600;color:var(--ink)}
+  .dswitch-d{font-size:11.5px;color:var(--ink-3)}
+  .dswitch-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;margin-top:8px}
+  @media (max-width:720px){ .dswitch-row{grid-template-columns:1fr} }
   .tbl td.copyable:hover{color:var(--blue);text-decoration:underline;text-underline-offset:2px}
   .totp-qr{display:flex;align-items:center;gap:14px}
   .totp-qr img{border:1px solid var(--line);background:#fff;padding:6px}
@@ -809,6 +826,8 @@
                 <option value="all" data-i18n="ov.rank.all">全部</option>
               </select>
               <span class="sec-hint" id="rank-window">—</span>
+              <button class="btn btn-sm" id="btn-rank-csv" data-i18n="ov.rank.csv">导出 CSV</button>
+              <button class="btn btn-sm" id="btn-rank-txt" data-i18n="ov.rank.txt">导出 TXT</button>
             </div>
           </div>
           <div class="filter-bar" id="rank-filters"></div>
@@ -896,6 +915,20 @@
           </div>
         </div>
         <div id="app-list"></div>
+
+        <!-- ============ 进程守护：单一二进制 / Supervisor 式 ============ -->
+        <div class="sec-head" style="margin-top:22px">
+          <h2 data-i18n="dm.title">进程守护</h2>
+          <span class="sec-hint" data-i18n="dm.hint">像 Supervisor 一样托管单一二进制：指定用户、目录、份数与环境变量，挂了自动拉起</span>
+          <button class="btn btn-primary btn-sm" id="btn-daemon-add" data-i18n="dm.add">+ 新增守护</button>
+          <button class="btn btn-sm" id="btn-daemon-save" data-i18n="dm.save">保存守护</button>
+        </div>
+        <div class="card" style="margin-bottom:12px">
+          <div class="card-body note" style="padding:14px 18px">
+            <span data-i18n="dm.order">只负责把命令跑稳，不做端口映射和域名绑定；需要对外提供服务请用上面的「动态项目」。每个子进程都能读到 PROCESS_NUM（0 起）与 PROCESS_COUNT，多份部署时应用可据此分片或选端口。</span>
+          </div>
+        </div>
+        <div id="daemon-list"></div>
       </section>
 
       <!-- ================= 端口 / TLS ================= -->
@@ -1762,6 +1795,24 @@
       "ap.logs.live":"输出 · 最近 40 行 · 有新输出自动跟到底部",
       "err.failed":"失败","pt.fw.off":"未启用 · ","pt.resign.err":"重签失败",
       "ap.done.start":"已启动","ap.done.stop":"已停止","ap.done.restart":"已重启",
+      "ap.f.kind":"运行环境","ap.f.port":"监听端口","ap.f.hosts":"绑定域名","ap.f.path_prefix":"路径前缀",
+      "ap.f.cwd":"运行目录","ap.f.entry":"入口文件","ap.f.command":"启动命令","ap.f.args":"附加参数",
+      "ap.f.health_path":"健康检查路径","ap.f.enabled":"启用映射","ap.f.autostart":"随网关自启",
+      "ap.f.restart":"崩溃自动重启","ap.f.strip_prefix":"剥离路径前缀",
+      "ap.f.cors":"跨域（CORS）","ap.f.cors_origins":"允许的来源","ap.f.cors_methods":"允许的方法",
+      "ap.f.cors_credentials":"允许携带凭据",
+      "dm.title":"进程守护","dm.hint":"像 Supervisor 一样托管单一二进制：指定用户、目录、份数与环境变量，挂了自动拉起",
+      "dm.add":"+ 新增守护","dm.save":"保存守护","dm.saved":"守护配置已保存",
+      "dm.order":"只负责把命令跑稳，不做端口映射和域名绑定；需要对外提供服务请用上面的「动态项目」。每个子进程都能读到 PROCESS_NUM（0 起）与 PROCESS_COUNT，多份部署时应用可据此分片或选端口。",
+      "dm.empty":"还没有守护进程。点右上角「新增守护」，填名称、运行目录和启动命令即可；每份进程都会拿到 PROCESS_NUM 环境变量。",
+      "dm.name.ph":"守护名称，如 my-bot",
+      "dm.f.user":"启动用户","dm.ph.user":"留空 = 当前用户（通常 root）",
+      "dm.tip.user":"以哪个系统用户运行（Linux / macOS 生效）。非 root 身份只能填自己；切换用户后 HOME / USER 一并更新。",
+      "dm.f.cwd":"运行目录","dm.f.numprocs":"进程数量","dm.f.command":"启动命令","dm.f.env":"环境变量",
+      "dm.tip.env":"每行一个 KEY=VALUE，# 开头为注释；子进程里可直接读取。多份进程会额外注入 PROCESS_NUM（0 起）与 PROCESS_COUNT。",
+      "dm.f.restart":"自动重启","dm.f.restart.d":"程序异常退出后是否自动重启",
+      "dm.f.autostart":"自动启动","dm.f.autostart.d":"网关启动后是否自动启动服务",
+      "dm.restarts":"已自动拉起 {n} 次",
       "pt.title":"端口放行","pt.hint":"这里只管「外面的包能不能连进来」；进来之后按什么规则处理是「自定义」那页的事，两边分开改不会互相连累",
       "pt.fw":"系统防火墙联动","pt.extra":"额外放行端口（逗号分隔）","pt.list":"将要放行的端口",
       "pt.refresh":"刷新","pt.apply":"立即应用","pt.savecfg":"保存配置",
@@ -1798,6 +1849,9 @@
       "ov.geo":"归属地查询",
       "ov.rank.shown":"列出 {n} 条","ov.rank.allshown":"全部 {n} 条",
       "ov.rank.trimmed":" · 长尾已按容量裁剪","an.loading":"正在取这段数据…",
+      "ov.rank.csv":"导出 CSV","ov.rank.txt":"导出 TXT","ov.rank.exported":"已导出 {n} 条",
+      "ov.rank.exp.title":"Optical 排行榜导出","ov.rank.exp.dim":"维度","ov.rank.exp.range":"时间范围",
+      "ov.rank.exp.filters":"筛选条件","ov.rank.exp.total":"总请求","ov.rank.exp.at":"导出时间","ov.rank.exp.nofilters":"（无）",
       "cf.remote.changed":"其他会话刚改了配置，你这边先不覆盖（保存后自动同步）",
       "ov.pie.status":"状态码分布","ov.pie.nodata":"暂无数据（该范围内没有对应请求）","ov.pie.status.hint":"按响应状态码归类",
       "ov.pie.cache":"缓存命中","ov.sys":"系统占用","ov.sys.hint":"本进程",
@@ -1814,15 +1868,20 @@
       "rl.empty":"还没有规则。点右上角「新建规则」，例如：路径前缀 /static → 缓存 1 天。",
       "rl.saved":"规则已保存",
       "act.cache_ttl":"节点缓存 TTL（秒）","act.browser_ttl":"浏览器缓存 TTL（秒）",
-      "act.cache_key":"自定义 cache key","act.server":"server 名","act.force_https":"强制 HTTPS",
-      "act.ws":"WebSocket","act.max_upload":"最大上传（字节）","act.timeout":"回源超时（ms）",
-      "act.origin_group":"源站组","act.upstream":"回源 URL","act.expose_rule":"本规则在响应头出现","act.gzip":"gzip 压缩","act.brotli":"brotli 压缩","act.scheme":"回源协议（禁用源站组）","act.port":"回源端口（禁用源站组）",
-      "act.rate":"限速 QPS / 突发","act.rate.key":"限速维度",
-      "act.inflight":"在途上限","act.connect_timeout":"建连超时（ms）",
+      "act.cache_key":"自定义 cache key","act.server":"响应 Server 头","act.force_https":"强制 HTTPS",
+      "act.ws":"WebSocket","act.max_upload":"最大上传（字节）","act.timeout":"回源总超时（ms）",
+      "act.origin_group":"源站组","act.upstream":"回源 URL","act.expose_rule":"响应头输出规则名","act.gzip":"gzip 压缩","act.brotli":"brotli 压缩","act.scheme":"回源协议（禁用源站组）","act.port":"回源端口（禁用源站组）",
+      "act.rate_qps":"限速 QPS","act.rate_burst":"突发上限","act.rate_key":"限速维度",
+      "act.inflight_limit":"在途上限","act.inflight_key":"在途维度","act.connect_timeout":"建连超时（ms）",
       "lk.client_ip":"按客户端 IP","lk.rule":"按规则总额","lk.rule_ip":"按规则 + IP",
       "act.host_rewrite":"Host 头改写","act.url_rewrite":"回源 URL 重写",
-      "act.redirect":"URL 重定向（状态码 / 目标）","act.custom":"自定义返回（状态码 / 内容）",
-      "act.token":"Token 鉴权（名 / 值）",
+      "act.redirect_status":"重定向状态码","act.redirect_to":"重定向目标（支持 {host}{uri}）",
+      "act.custom_status":"响应状态码","act.custom_body":"响应内容",
+      "act.token_name":"Token 头名称","act.token_value":"Token 期望值",
+      "act.ph.server":"留空 = 不写该头","act.ph.upload":"如 10485760（10 MiB）",
+      "act.ph.token":"期望的令牌值","act.ph.qps":"留空 = 不限","act.ph.burst":"0 = 同 QPS",
+      "sec.cache":"缓存与响应","sec.origin":"回源与改写","sec.access":"访问与拦截","sec.guard":"鉴权与限流",
+      "ph.follow":"留空 = 跟随全局","rl.default.clientip":"默认（按客户端 IP）",
       "mk.host":"域名","mk.path":"路径前缀","mk.full_path":"完整路径","mk.query":"查询字符串",
       "mk.ext":"文件后缀","mk.filename":"文件名","mk.header":"请求头","mk.scheme":"请求协议",
       "mk.all":"全部请求","mk.client_ip":"客户端 IP","mk.method":"请求方法","mk.cookie":"Cookie",
@@ -2147,6 +2206,24 @@
       "ap.logs.live":"Output · last 40 lines · follows new output",
       "err.failed":"failed","pt.fw.off":"off · ","pt.resign.err":"Re-sign failed",
       "ap.done.start":"Started","ap.done.stop":"Stopped","ap.done.restart":"Restarted",
+      "ap.f.kind":"Runtime","ap.f.port":"Port","ap.f.hosts":"Hosts","ap.f.path_prefix":"Path prefix",
+      "ap.f.cwd":"Working dir","ap.f.entry":"Entry file","ap.f.command":"Command","ap.f.args":"Extra args",
+      "ap.f.health_path":"Health path","ap.f.enabled":"Enabled","ap.f.autostart":"Autostart",
+      "ap.f.restart":"Restart on crash","ap.f.strip_prefix":"Strip prefix",
+      "ap.f.cors":"CORS","ap.f.cors_origins":"CORS origins","ap.f.cors_methods":"CORS methods",
+      "ap.f.cors_credentials":"CORS credentials",
+      "dm.title":"Process supervisor","dm.hint":"Supervisor-style hosting for a single binary: run user, directory, instances and env vars, auto-restart on crash",
+      "dm.add":"+ New daemon","dm.save":"Save daemons","dm.saved":"Daemons saved",
+      "dm.order":"Only keeps the command running — no port mapping or host binding (use Dynamic apps above for that). Every child gets PROCESS_NUM (from 0) and PROCESS_COUNT so it can shard or pick a port.",
+      "dm.empty":"No daemons yet. Click \"New daemon\", fill name, working dir and command; each instance receives PROCESS_NUM.",
+      "dm.name.ph":"Daemon name, e.g. my-bot",
+      "dm.f.user":"Run as user","dm.ph.user":"empty = current user (usually root)",
+      "dm.tip.user":"System user to run as (Linux / macOS). Non-root can only pick itself; HOME / USER follow the chosen user.",
+      "dm.f.cwd":"Working dir","dm.f.numprocs":"Instances","dm.f.command":"Command","dm.f.env":"Environment",
+      "dm.tip.env":"One KEY=VALUE per line, # for comments. Each instance also gets PROCESS_NUM (from 0) and PROCESS_COUNT.",
+      "dm.f.restart":"Auto restart","dm.f.restart.d":"Restart automatically after an abnormal exit",
+      "dm.f.autostart":"Auto start","dm.f.autostart.d":"Start automatically when the gateway boots",
+      "dm.restarts":"restarted {n}×",
       "pt.title":"Port access","pt.hint":"Ports decide whether a packet reaches the kernel stack; URL/host rules decide what happens after",
       "pt.fw":"System firewall","pt.extra":"Extra ports (comma separated)","pt.list":"Ports to allow",
       "pt.refresh":"Refresh","pt.apply":"Apply now","pt.savecfg":"Save config",
@@ -2183,6 +2260,9 @@
       "ov.geo":"IP location",
       "ov.rank.shown":"showing {n}","ov.rank.allshown":"all {n}",
       "ov.rank.trimmed":" · long tail trimmed to fit memory","an.loading":"Loading this range…",
+      "ov.rank.csv":"Export CSV","ov.rank.txt":"Export TXT","ov.rank.exported":"Exported {n} rows",
+      "ov.rank.exp.title":"Optical leaderboard export","ov.rank.exp.dim":"Dimension","ov.rank.exp.range":"Range",
+      "ov.rank.exp.filters":"Filters","ov.rank.exp.total":"Total requests","ov.rank.exp.at":"Exported at","ov.rank.exp.nofilters":"(none)",
       "cf.remote.changed":"Another session changed the config; kept your edits — saves will sync",
       "ov.pie.status":"Status codes","ov.pie.nodata":"No data in this range","ov.pie.status.hint":"grouped by class",
       "ov.pie.cache":"Cache","ov.sys":"Process","ov.sys.hint":"this process",
@@ -2199,15 +2279,20 @@
       "rl.empty":"No rules yet. Click \"New rule\" — e.g. path prefix /static → cache 1 day.",
       "rl.saved":"Rules saved",
       "act.cache_ttl":"Edge cache TTL (s)","act.browser_ttl":"Browser TTL (s)",
-      "act.cache_key":"Custom cache key","act.server":"Server name","act.force_https":"Force HTTPS",
+      "act.cache_key":"Custom cache key","act.server":"Response Server header","act.force_https":"Force HTTPS",
       "act.ws":"WebSocket","act.max_upload":"Max upload (bytes)","act.timeout":"Origin timeout (ms)",
-      "act.origin_group":"Origin group","act.upstream":"Upstream URL","act.expose_rule":"Expose rule in header","act.gzip":"gzip","act.brotli":"brotli","act.scheme":"Upstream scheme (disables group)","act.port":"Upstream port (disables group)",
-      "act.rate":"Rate limit QPS / burst","act.rate.key":"Rate limit key",
-      "act.inflight":"In-flight cap","act.connect_timeout":"Connect timeout (ms)",
+      "act.origin_group":"Origin group","act.upstream":"Upstream URL","act.expose_rule":"Expose rule name in header","act.gzip":"gzip","act.brotli":"brotli","act.scheme":"Upstream scheme (disables group)","act.port":"Upstream port (disables group)",
+      "act.rate_qps":"Rate limit QPS","act.rate_burst":"Burst","act.rate_key":"Rate limit key",
+      "act.inflight_limit":"In-flight cap","act.inflight_key":"In-flight key","act.connect_timeout":"Connect timeout (ms)",
       "lk.client_ip":"per client IP","lk.rule":"per rule","lk.rule_ip":"per rule + IP",
       "act.host_rewrite":"Host header rewrite","act.url_rewrite":"Origin URL rewrite",
-      "act.redirect":"Redirect (status / target)","act.custom":"Custom response (status / body)",
-      "act.token":"Token auth (name / value)",
+      "act.redirect_status":"Redirect status","act.redirect_to":"Redirect target ({host}{uri})",
+      "act.custom_status":"Response status","act.custom_body":"Response body",
+      "act.token_name":"Token header name","act.token_value":"Expected token",
+      "act.ph.server":"empty = leave header","act.ph.upload":"e.g. 10485760 (10 MiB)",
+      "act.ph.token":"expected token value","act.ph.qps":"empty = unlimited","act.ph.burst":"0 = same as QPS",
+      "sec.cache":"Cache & response","sec.origin":"Origin & rewrite","sec.access":"Access & blocking","sec.guard":"Auth & limits",
+      "ph.follow":"empty = follow global","rl.default.clientip":"Default (client IP)",
       "mk.host":"Host","mk.path":"Path prefix","mk.full_path":"Full path","mk.query":"Query",
       "mk.ext":"Extension","mk.filename":"Filename","mk.header":"Header","mk.scheme":"Scheme",
       "mk.all":"All requests","mk.client_ip":"Client IP","mk.method":"Method","mk.cookie":"Cookie",
@@ -2420,6 +2505,7 @@
     rankLimit:(function(){ var v = localStorage.getItem("optical.rankLimit"); return v === null ? 10 : Number(v); })(),
     filters:[], rank:null, rules:null, cards:null, sites:null, fw:null, tls:null,
     appsDraft:null, appStatus:null,
+    daemonsDraft:null, daemonStatus:null, openDaemonLogs:{},
     pending:{}, cmdSeq:0, gsHits:[], relOpen:-1, openLogs:{}, chartStyle:"line", look:null,
     editing:false, editTimer:null, pendingRev:null, remoteToastShown:false,
     maskTimer:null, maskShown:false, maskGuard:null
@@ -2529,7 +2615,7 @@
   // 只读接口全部走同一条 WebSocket：路径 → 服务端查询动作
   var WS_QUERY = {
     "/api/status":"status", "/api/metrics":"metrics", "/api/config":"config",
-    "/api/backends":"backends", "/api/apps":"apps", "/api/firewall":"firewall",
+    "/api/backends":"backends", "/api/apps":"apps", "/api/daemons":"daemons", "/api/firewall":"firewall",
     "/api/tls":"tls", "/api/snapshots":"snapshots", "/api/audit":"audit",
     "/api/ipfilter":"ipfilter", "/api/sessions":"sessions"
   };
@@ -3226,6 +3312,120 @@
     body.innerHTML = html;
   }
 
+  // ---------- 排行榜导出（CSV / TXT） ----------
+  // 导出的就是当前 state.rank——与表格同源、同维度、同筛选、同条数，
+  // 不向服务端再要第二份数据：导出的和看到的不一致就是事故。
+  function rankExportData(){
+    var d = state.rank;
+    if (!d || d.disabled || !(d.rows || []).length) return null;
+    return {
+      dim: d.by || state.rankBy,
+      rows: d.rows,
+      range: d.range_secs || view.range || 0,
+      filters: (state.filters || []).filter(function(f){ return f.value; }),
+      total: d.total || 0
+    };
+  }
+  function rankStamp(){
+    var dt = new Date();
+    function p(n){ return (n < 10 ? "0" : "") + n; }
+    return dt.getFullYear() + p(dt.getMonth()+1) + p(dt.getDate()) + "-" + p(dt.getHours()) + p(dt.getMinutes()) + p(dt.getSeconds());
+  }
+  function downloadText(filename, text, mime){
+    var blob = new Blob([text], {type: mime});
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url; a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    // 立刻 revoke 会把还没落盘的下载直接掐断（Chromium 显示 canceled）；
+    // 30 秒后回收足够让浏览器把 blob 写完，页面本身不差这点内存
+    setTimeout(function(){ a.remove(); }, 0);
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 30000);
+  }
+  function csvCell(v){
+    var str = (v == null ? "" : String(v));
+    return /[",\r\n]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
+  }
+  function plainMs(v){
+    if (v == null) return "";
+    return v > 0 ? String(v) : "0";
+  }
+  function exportRankCsv(){
+    var x = rankExportData();
+    if (!x){ toast(t("ov.rank.empty"), "warn"); return; }
+    // 表头保持英文机器可读（pandas 直接按列名取用），数据原样输出
+    var lines = ["rank,key,requests,errors,share_pct,avg_ms,p50_ms,p999_ms"];
+    x.rows.forEach(function(r, i){
+      lines.push([
+        i + 1, r.key, r.requests, r.errors,
+        (Number(r.pct) || 0).toFixed(1),
+        plainMs(r.avg_ms), plainMs(r.p50_ms), plainMs(r.p999_ms)
+      ].map(csvCell).join(","));
+    });
+    // UTF-8 BOM：没有它 Excel 双击打开中文域名 / UA 全是乱码
+    downloadText("optical-rank-" + x.dim + "-" + rankStamp() + ".csv",
+      "\ufeff" + lines.join("\r\n") + "\r\n", "text/csv;charset=utf-8");
+    toast(t("ov.rank.exported", {n: x.rows.length}), "ok");
+  }
+  // 等宽对齐的纯文本表：中文按两格宽算，粘到聊天 / 工单里也不会歪
+  function dispWidth(str){
+    var w = 0;
+    for (var i = 0; i < str.length; i++){
+      var c = str.charCodeAt(i);
+      w += (c >= 0x1100 && (c <= 0x115f || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60)
+        || (c >= 0xffe0 && c <= 0xffe6))) ? 2 : 1;
+    }
+    return w;
+  }
+  function padCell(str, w, right){
+    str = String(str == null ? "" : str);
+    var d = Math.max(0, w - dispWidth(str));
+    var space = new Array(d + 1).join(" ");
+    return right ? space + str : str + space;
+  }
+  function exportRankTxt(){
+    var x = rankExportData();
+    if (!x){ toast(t("ov.rank.empty"), "warn"); return; }
+    var filt = x.filters.length
+      ? x.filters.map(function(f){ return dimLabel(f.field) + " " + opLabel(f.op) + " " + f.value; }).join("; ")
+      : t("ov.rank.exp.nofilters");
+    var dt = new Date();
+    function p(n){ return (n < 10 ? "0" : "") + n; }
+    var when = dt.getFullYear() + "-" + p(dt.getMonth()+1) + "-" + p(dt.getDate()) + " " +
+      p(dt.getHours()) + ":" + p(dt.getMinutes()) + ":" + p(dt.getSeconds());
+    var out = [];
+    out.push(t("ov.rank.exp.title"));
+    out.push(t("ov.rank.exp.dim") + ": " + dimLabel(x.dim) + " (" + x.dim + ")");
+    out.push(t("ov.rank.exp.range") + ": " + spanText(x.range));
+    out.push(t("ov.rank.exp.filters") + ": " + filt);
+    out.push(t("ov.rank.exp.total") + ": " + x.total);
+    out.push(t("ov.rank.exp.at") + ": " + when);
+    out.push("");
+    var cols = [
+      {k: "#", right: true}, {k: t("ov.rank.key")}, {k: t("ov.rank.req"), right: true},
+      {k: t("ov.rank.err"), right: true}, {k: t("ov.rank.pct"), right: true},
+      {k: t("ov.rank.avg"), right: true}, {k: "P50", right: true}, {k: "P999", right: true}
+    ];
+    var rows = x.rows.map(function(r, i){
+      return [String(i + 1), String(r.key == null ? "" : r.key), String(r.requests),
+        String(r.errors), (Number(r.pct) || 0).toFixed(1) + "%",
+        msCell(r.avg_ms), msCell(r.p50_ms), msCell(r.p999_ms)];
+    });
+    var widths = cols.map(function(c, ci){
+      return rows.reduce(function(m, row){ return Math.max(m, dispWidth(row[ci])); }, dispWidth(c.k));
+    });
+    out.push(cols.map(function(c, ci){ return padCell(c.k, widths[ci], c.right); }).join("  ").replace(/\s+$/, ""));
+    out.push(widths.map(function(w){ return new Array(w + 1).join("-"); }).join("  "));
+    rows.forEach(function(row){
+      out.push(row.map(function(cell, ci){ return padCell(cell, widths[ci], cols[ci].right); }).join("  ").replace(/\s+$/, ""));
+    });
+    downloadText("optical-rank-" + x.dim + "-" + rankStamp() + ".txt", out.join("\r\n") + "\r\n", "text/plain;charset=utf-8");
+    toast(t("ov.rank.exported", {n: x.rows.length}), "ok");
+  }
+
   // 排行榜跟随时间范围：range 变了就重查；gran 只管图表分桶，不参与这里
   function loadStats(){
     renderRankTools();
@@ -3418,6 +3618,8 @@
   }
 
   function bindRank(){
+    if ($("btn-rank-csv")) $("btn-rank-csv").addEventListener("click", exportRankCsv);
+    if ($("btn-rank-txt")) $("btn-rank-txt").addEventListener("click", exportRankTxt);
     $("rank-by").addEventListener("change", function(){
       state.rankBy = this.value;
       // 换维度后原来的筛选字段可能不适用了，清掉更诚实
@@ -3721,6 +3923,8 @@
     var opts = function(list, cur){
       return list.map(function(x){ return '<option value="'+x+'"'+(x===cur?' selected':'')+'>'+x+'</option>'; }).join("");
     };
+    // 每个字段的标签与占位符都走 i18n：以前 kind / port / hosts / cwd / entry… 全是硬编码英文，
+    // 中文界面里突然冒出一排英文键名，跟别的表单格格不入。
     return '<div class="card rule-card'+(app.enabled ? "" : " off")+'" data-card="app-'+i+'">'+
       '<div class="rule-head">'+
         '<input class="rname" data-ai="'+i+'" data-ak="name" value="'+esc(app.name||"")+'" placeholder="'+esc(t("ap.name.ph"))+'">'+
@@ -3733,23 +3937,23 @@
         '<button class="btn btn-sm danger-btn" data-aact="del" data-ai="'+i+'">'+esc(t("rl.remove"))+'</button>'+
       '</div>'+
       '<div class="rule-sec"><div class="agrid">'+
-        '<label class="af"><span>kind</span><select data-ai="'+i+'" data-ak="kind">'+opts(APP_KINDS, app.kind||"custom")+'</select></label>'+
-        '<label class="af"><span>port</span><input type="number" min="1" max="65535" data-ai="'+i+'" data-ak="port" value="'+Number(app.port||0)+'"></label>'+
-        '<label class="af"><span>hosts</span><input type="text" data-ai="'+i+'" data-ak="hosts" value="'+esc((app.hosts||[]).join(", "))+'" placeholder="api.example.com, *"></label>'+
-        '<label class="af"><span>path_prefix</span><input type="text" data-ai="'+i+'" data-ak="path_prefix" value="'+esc(app.path_prefix||"/")+'" placeholder="/"></label>'+
-        '<label class="af"><span>cwd</span><input type="text" data-ai="'+i+'" data-ak="cwd" value="'+esc(app.cwd||"")+'" placeholder="/srv/app/myapp"></label>'+
-        '<label class="af"><span>entry</span><input type="text" data-ai="'+i+'" data-ak="entry" value="'+esc(app.entry||"")+'" placeholder="main.py / app.jar"></label>'+
-        '<label class="af" style="grid-column:span 2"><span>command</span><input type="text" data-ai="'+i+'" data-ak="command" value="'+esc(app.command||"")+'" placeholder="'+esc(t("ap.cmd.ph"))+'"></label>'+
-        '<label class="af"><span>args</span><input type="text" data-ai="'+i+'" data-ak="args" value="'+esc((app.args||[]).join(" "))+'" placeholder="--workers 2"></label>'+
-        '<label class="af"><span>health_path</span><input type="text" data-ai="'+i+'" data-ak="health_path" value="'+esc(app.health_path||"")+'" placeholder="'+esc(t("ap.health.ph"))+'"></label>'+
-        '<label class="af"><span>enabled</span><select data-ai="'+i+'" data-ak="enabled"><option value="1"'+(app.enabled?" selected":"")+'>true</option><option value="0"'+(app.enabled?"":" selected")+'>false</option></select></label>'+
-        '<label class="af"><span>autostart</span><select data-ai="'+i+'" data-ak="autostart"><option value="0"'+(app.autostart?"":" selected")+'>false</option><option value="1"'+(app.autostart?" selected":"")+'>true</option></select></label>'+
-        '<label class="af"><span>restart</span><select data-ai="'+i+'" data-ak="restart"><option value="0"'+(app.restart===false?" selected":"")+'>false</option><option value="1"'+(app.restart===false?"":" selected")+'>true</option></select></label>'+
-        '<label class="af"><span>strip_prefix</span><select data-ai="'+i+'" data-ak="strip_prefix"><option value="0"'+(app.strip_prefix?"":" selected")+'>false</option><option value="1"'+(app.strip_prefix?" selected":"")+'>true</option></select></label>'+
-        '<label class="af"><span>CORS</span><select data-ai="'+i+'" data-ak="cors.enabled"><option value="0"'+(c.enabled?"":" selected")+'>false</option><option value="1"'+(c.enabled?" selected":"")+'>true</option></select></label>'+
-        '<label class="af"><span>CORS origins</span><input type="text" data-ai="'+i+'" data-ak="cors.origins" value="'+esc((c.origins||[]).join(", "))+'" placeholder="*, https://a.example.com"></label>'+
-        '<label class="af"><span>CORS methods</span><input type="text" data-ai="'+i+'" data-ak="cors.methods" value="'+esc((c.methods||[]).join(","))+'" placeholder="GET,POST"></label>'+
-        '<label class="af"><span>CORS credentials</span><select data-ai="'+i+'" data-ak="cors.credentials"><option value="0"'+(c.credentials?"":" selected")+'>false</option><option value="1"'+(c.credentials?" selected":"")+'>true</option></select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.kind"))+'</span><select data-ai="'+i+'" data-ak="kind">'+opts(APP_KINDS, app.kind||"custom")+'</select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.port"))+'</span><input type="number" min="1" max="65535" data-ai="'+i+'" data-ak="port" value="'+Number(app.port||0)+'"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.hosts"))+'</span><input type="text" data-ai="'+i+'" data-ak="hosts" value="'+esc((app.hosts||[]).join(", "))+'" placeholder="api.example.com, *"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.path_prefix"))+'</span><input type="text" data-ai="'+i+'" data-ak="path_prefix" value="'+esc(app.path_prefix||"/")+'" placeholder="/"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.cwd"))+'</span><input type="text" data-ai="'+i+'" data-ak="cwd" value="'+esc(app.cwd||"")+'" placeholder="/srv/app/myapp"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.entry"))+'</span><input type="text" data-ai="'+i+'" data-ak="entry" value="'+esc(app.entry||"")+'" placeholder="main.py / app.jar"></label>'+
+        '<label class="af" style="grid-column:span 2"><span>'+esc(t("ap.f.command"))+'</span><input type="text" data-ai="'+i+'" data-ak="command" value="'+esc(app.command||"")+'" placeholder="'+esc(t("ap.cmd.ph"))+'"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.args"))+'</span><input type="text" data-ai="'+i+'" data-ak="args" value="'+esc((app.args||[]).join(" "))+'" placeholder="--workers 2"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.health_path"))+'</span><input type="text" data-ai="'+i+'" data-ak="health_path" value="'+esc(app.health_path||"")+'" placeholder="'+esc(t("ap.health.ph"))+'"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.enabled"))+'</span><select data-ai="'+i+'" data-ak="enabled"><option value="1"'+(app.enabled?" selected":"")+'>'+esc(t("rl.yes"))+'</option><option value="0"'+(app.enabled?"":" selected")+'>'+esc(t("rl.no"))+'</option></select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.autostart"))+'</span><select data-ai="'+i+'" data-ak="autostart"><option value="0"'+(app.autostart?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(app.autostart?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.restart"))+'</span><select data-ai="'+i+'" data-ak="restart"><option value="0"'+(app.restart===false?" selected":"")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(app.restart===false?"":" selected")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.strip_prefix"))+'</span><select data-ai="'+i+'" data-ak="strip_prefix"><option value="0"'+(app.strip_prefix?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(app.strip_prefix?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.cors"))+'</span><select data-ai="'+i+'" data-ak="cors.enabled"><option value="0"'+(c.enabled?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(c.enabled?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.cors_origins"))+'</span><input type="text" data-ai="'+i+'" data-ak="cors.origins" value="'+esc((c.origins||[]).join(", "))+'" placeholder="*, https://a.example.com"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.cors_methods"))+'</span><input type="text" data-ai="'+i+'" data-ak="cors.methods" value="'+esc((c.methods||[]).join(","))+'" placeholder="GET,POST"></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.cors_credentials"))+'</span><select data-ai="'+i+'" data-ak="cors.credentials"><option value="0"'+(c.credentials?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(c.credentials?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
       '</div></div>'+
       '<div class="app-logbar" id="app-logbar-'+i+'"'+(state.openLogs[i]?"":" style=\"display:none\"")+'>'+
         esc(t("ap.logs.live"))+
@@ -3762,6 +3966,7 @@
 
   // 日志窗口的滚动位置在重建前记下来：正在看日志的人不希望每秒被弹回顶部，
   // 而停在底部的人希望继续跟着新输出走——两种意图都要满足。
+  // prefix 用来区分动态项目（app-logs-）和进程守护（daemon-logs-）两套日志框。
   function captureLogScroll(){
     var out = {};
     Object.keys(state.openLogs).forEach(function(k){
@@ -3804,6 +4009,24 @@
     }).catch(function(){});
   }
 
+  // 两个保存按钮写的是同一份配置（apps + daemons）：一次只保存一个草稿，
+  // 另一个未保存的改动就会被服务端回推冲掉——所以统一从这里走。
+  function saveAppsPage(btn, msg){
+    var cfg = clone();
+    cfg.apps = appDraft().map(function(x){ return JSON.parse(JSON.stringify(x)); });
+    cfg.daemons = daemonDraft().map(function(x){ return JSON.parse(JSON.stringify(x)); });
+    return save(cfg, msg, btn).then(function(){
+      state.appsDraft = null;
+      state.daemonsDraft = null;
+      state.openLogs = {};
+      state.openDaemonLogs = {};
+      renderApps();
+      renderDaemons();
+      loadAppStatus();
+      loadDaemonStatus();
+    });
+  }
+
   function bindApps(){
     if (!$("btn-app-add")) return;
     $("btn-app-add").addEventListener("click", function(){
@@ -3813,14 +4036,7 @@
       markEditing();
     });
     $("btn-app-save").addEventListener("click", function(){
-      var cfg = clone();
-      cfg.apps = appDraft().map(function(x){ return JSON.parse(JSON.stringify(x)); });
-      save(cfg, t("ap.saved"), this).then(function(){
-        state.appsDraft = null;
-        state.openLogs = {};
-        renderApps();
-        loadAppStatus();
-      });
+      saveAppsPage(this, t("ap.saved"));
     });
     var box = $("app-list");
     var setPath = function(obj, path, val){
@@ -3895,6 +4111,176 @@
           if (!d.ok) throw new Error(d.error || t("err.failed"));
           toast(t("ap.done." + act) + (d.pid ? " · pid " + d.pid : ""), "ok");
           return loadAppStatus();
+        })
+        .catch(function(e){ toast(e.message, "err"); })
+        .finally(function(){ setBusy(btn, false); });
+    });
+  }
+
+  // ---------- 进程守护（Supervisor 式：用户 / 份数 / 环境变量 / 自启） ----------
+  function blankDaemon(){
+    return {name:"", user:"", cwd:"", command:"", numprocs:1, env:[], restart:true, autostart:true};
+  }
+  function daemonDraft(){
+    if (!state.daemonsDraft) state.daemonsDraft = (clone().daemons || []).map(function(x){ return JSON.parse(JSON.stringify(x)); });
+    return state.daemonsDraft;
+  }
+  function daemonStatus(name){
+    var list = (state.daemonStatus && state.daemonStatus.daemons) || [];
+    return list.filter(function(x){ return x.name === name; })[0] || null;
+  }
+  // 环境变量在界面里就是一块 .env 文本：一行一个 KEY=VALUE，# 开头是注释。
+  // 比"一条一行、每行两个输入框"省地方，粘贴整段 .env 也能直接用。
+  function envToText(env){
+    return (env || []).map(function(kv){ return (kv[0] || "") + "=" + (kv[1] || ""); }).join("\n");
+  }
+  function textToEnv(text){
+    var out = [];
+    (text || "").split(/\r?\n/).forEach(function(line){
+      line = line.trim();
+      if (!line || line.charAt(0) === "#") return;
+      var eq = line.indexOf("=");
+      if (eq <= 0) return;
+      var k = line.slice(0, eq).trim(), v = line.slice(eq + 1).trim();
+      if (k) out.push([k, v]);
+    });
+    return out;
+  }
+  function daemonCard(d, i){
+    var st0 = daemonStatus(d.name) || {};
+    var running = !!st0.running;
+    var want = Number(d.numprocs || 1);
+    var have = Number(st0.running_count || 0);
+    var badge = '<span class="app-dot'+(running?" on":"")+'"></span>' +
+      (running
+        ? '<b style="color:var(--green)">'+esc(t("ap.running"))+'</b> ' + have + '/' + want +
+          ' · pid ' + esc((st0.pids || [st0.pid]).filter(Boolean).join(", "))
+        : '<b style="color:var(--ink-3)">'+esc(t("ap.stopped"))+'</b>');
+    if (st0.restarts) badge += ' · ' + esc(t("dm.restarts", {n: st0.restarts}));
+    var logs = (st0.logs || []).slice(-40).join("\n");
+    return '<div class="card rule-card" data-card="daemon-'+i+'">'+
+      '<div class="rule-head">'+
+        '<input class="rname" data-di="'+i+'" data-dk="name" value="'+esc(d.name||"")+'" placeholder="'+esc(t("dm.name.ph"))+'">'+
+        '<span class="sec-hint">'+badge+'</span>'+
+        '<span class="grow"></span>'+
+        '<button class="btn btn-sm" data-dact="start" data-dn="'+esc(d.name)+'"'+(running?" disabled":"")+'>'+esc(t("ap.start"))+'</button>'+
+        '<button class="btn btn-sm" data-dact="stop" data-dn="'+esc(d.name)+'"'+(!running?" disabled":"")+'>'+esc(t("ap.stop"))+'</button>'+
+        '<button class="btn btn-sm" data-dact="restart" data-dn="'+esc(d.name)+'">'+esc(t("ap.restart"))+'</button>'+
+        '<button class="btn btn-sm" data-dact="logs" data-di="'+i+'">'+esc(t("ap.logs"))+'</button>'+
+        '<button class="btn btn-sm danger-btn" data-dact="del" data-di="'+i+'">'+esc(t("rl.remove"))+'</button>'+
+      '</div>'+
+      '<div class="rule-sec"><div class="agrid">'+
+        '<label class="af"><span>'+esc(t("dm.f.user"))+'<i class="q" data-tip="'+esc(t("dm.tip.user"))+'">?</i></span><input type="text" data-di="'+i+'" data-dk="user" value="'+esc(d.user||"")+'" placeholder="'+esc(t("dm.ph.user"))+'"></label>'+
+        '<label class="af"><span>'+esc(t("dm.f.cwd"))+'</span><input type="text" data-di="'+i+'" data-dk="cwd" value="'+esc(d.cwd||"")+'" placeholder="/opt/app"></label>'+
+        '<label class="af"><span>'+esc(t("dm.f.numprocs"))+'</span><input type="number" min="1" max="64" data-di="'+i+'" data-dk="numprocs" value="'+Number(d.numprocs||1)+'"></label>'+
+        '<label class="af"><span>'+esc(t("dm.f.command"))+'</span><input type="text" data-di="'+i+'" data-dk="command" value="'+esc(d.command||"")+'" placeholder="/opt/app/server --port 8080"></label>'+
+        '<label class="af" style="grid-column:1/-1"><span>'+esc(t("dm.f.env"))+'<i class="q" data-tip="'+esc(t("dm.tip.env"))+'">?</i></span><textarea data-di="'+i+'" data-dk="env" rows="2" placeholder="KEY=VALUE">'+esc(envToText(d.env))+'</textarea></label>'+
+      '</div>'+
+      '<div class="dswitch-row">'+
+        '<label class="dswitch"><span class="switch"><input type="checkbox" data-di="'+i+'" data-dk="restart"'+(d.restart!==false?" checked":"")+'><span></span></span>'+
+          '<span class="dswitch-text"><span class="dswitch-k">'+esc(t("dm.f.restart"))+'</span><span class="dswitch-d">'+esc(t("dm.f.restart.d"))+'</span></span></label>'+
+        '<label class="dswitch"><span class="switch"><input type="checkbox" data-di="'+i+'" data-dk="autostart"'+(d.autostart?" checked":"")+'><span></span></span>'+
+          '<span class="dswitch-text"><span class="dswitch-k">'+esc(t("dm.f.autostart"))+'</span><span class="dswitch-d">'+esc(t("dm.f.autostart.d"))+'</span></span></label>'+
+      '</div></div>'+
+      '<div class="app-logbar" id="daemon-logbar-'+i+'"'+(state.openDaemonLogs[i]?"":" style=\"display:none\"")+'>'+esc(t("ap.logs.live"))+'</div>'+
+      '<pre class="app-logs" id="daemon-logs-'+i+'"'+(state.openDaemonLogs[i]?"":" style=\"display:none\"")+'>'+esc(logs || t("ap.nolog"))+'</pre>'+
+    '</div>';
+  }
+
+  function renderDaemons(){
+    var box = $("daemon-list");
+    if (!box) return;
+    var list = daemonDraft();
+    if (!list.length){
+      box.innerHTML = '<div class="card"><div class="card-body note" style="padding:18px">'+esc(t("dm.empty"))+'</div></div>';
+      return;
+    }
+    // 和动态项目同一套：重建前记下滚动位置，停在底部的继续跟，翻旧日志的保持原位
+    var snap = {};
+    Object.keys(state.openDaemonLogs).forEach(function(k){
+      var el = $("daemon-logs-" + k);
+      if (el) snap[k] = { top: el.scrollTop, atBottom: (el.scrollHeight - el.scrollTop - el.clientHeight) < 24 };
+    });
+    box.innerHTML = list.map(daemonCard).join("");
+    Object.keys(snap).forEach(function(k){
+      var el = $("daemon-logs-" + k);
+      if (!el) return;
+      el.scrollTop = snap[k].atBottom ? el.scrollHeight : snap[k].top;
+    });
+  }
+
+  function loadDaemonStatus(){
+    return api("/api/daemons").then(function(d){
+      state.daemonStatus = d;
+      if (document.getElementById("p-apps").classList.contains("active")) renderDaemons();
+      return d;
+    }).catch(function(){});
+  }
+
+  function bindDaemons(){
+    if (!$("btn-daemon-add")) return;
+    $("btn-daemon-add").addEventListener("click", function(){
+      state.openDaemonLogs = {};
+      daemonDraft().push(blankDaemon());
+      renderDaemons();
+      markEditing();
+    });
+    $("btn-daemon-save").addEventListener("click", function(){
+      saveAppsPage(this, t("dm.saved"));
+    });
+    var box = $("daemon-list");
+    var apply = function(el){
+      var i = Number(el.getAttribute("data-di"));
+      var d = daemonDraft()[i];
+      if (!d) return;
+      var k = el.getAttribute("data-dk");
+      var v = el.value;
+      if (k === "numprocs") v = Math.max(1, Math.min(64, Number(v) || 1));
+      else if (k === "env") v = textToEnv(v);
+      else if (k === "restart" || k === "autostart") v = !!el.checked;
+      d[k] = v;
+    };
+    box.addEventListener("input", function(ev){
+      var el = ev.target.closest("[data-dk]");
+      if (!el) return;
+      markEditing();
+      apply(el);
+    });
+    box.addEventListener("change", function(ev){
+      var el = ev.target.closest("[data-dk]");
+      if (!el) return;
+      markEditing();
+      apply(el);
+    });
+    box.addEventListener("click", function(ev){
+      var btn = ev.target.closest("[data-dact]");
+      if (!btn) return;
+      var act = btn.getAttribute("data-dact");
+      var i = Number(btn.getAttribute("data-di"));
+      if (act === "del"){
+        daemonDraft().splice(i, 1);
+        state.openDaemonLogs = {};
+        renderDaemons();
+        return;
+      }
+      if (act === "logs"){
+        state.openDaemonLogs[i] = !state.openDaemonLogs[i];
+        renderDaemons();
+        var pre = $("daemon-logs-" + i);
+        if (pre && state.openDaemonLogs[i]) pre.scrollTop = pre.scrollHeight;
+        return;
+      }
+      var name = btn.getAttribute("data-dn") || "";
+      if (!name){ toast(t("ap.noname"), "err"); return; }
+      setBusy(btn, true);
+      call("daemon." + act, {
+        payload: {name: name},
+        http: function(){ return api("/api/daemons/" + encodeURIComponent(name) + "/" + act, {method:"POST"}); }
+      })
+        .then(function(d){
+          if (!d.ok) throw new Error(d.error || t("err.failed"));
+          toast(t("ap.done." + act) + (d.pid ? " · pid " + d.pid : ""), "ok");
+          return loadDaemonStatus();
         })
         .catch(function(e){ toast(e.message, "err"); })
         .finally(function(){ setBusy(btn, false); });
@@ -4281,11 +4667,19 @@
     }).join("");
 
     var a = r.actions || {};
-    var redirect = a.redirect || {};
-    var custom = a.custom_response || {};
-    var token = a.token_auth || {};
     var rl = a.rate_limit || {};
     var il = a.max_in_flight || {};
+    // 动作区统一成一格一个控件：以前把"状态码 + 目标"两个输入塞进同一个 .af，
+    // 共用一句带括号的长标签、框里只有英文 placeholder（qps / burst / limit），
+    // 和旁边的单输入格子对不齐，看着就像从别的表单里剪贴过来的。
+    var sub = function(k){ return '<div class="rule-sub">'+esc(t(k))+'</div>'; };
+    var keyField = function(i, path, label, cur){
+      var opts = '<option value=""'+(cur==null||cur===""?" selected":"")+'>'+esc(t("rl.default.clientip"))+'</option>' +
+        LIMIT_KEYS.map(function(k){
+          return '<option value="'+k+'"'+(cur===k?' selected':'')+'>'+esc(t("lk."+k))+'</option>';
+        }).join("");
+      return '<label class="af"><span>'+esc(label)+'</span><select data-ri="'+i+'" data-path="'+path+'" data-type="text">'+opts+'</select></label>';
+    };
 
     return '<div class="card rule-card'+(r.enabled?"":" off")+'" data-card="rule-'+i+'">'+
       '<div class="rule-head">'+
@@ -4308,67 +4702,51 @@
           '<button class="btn btn-sm" data-act="add-match" data-ri="'+i+'">+ '+esc(t("rl.add.cond"))+'</button>'+
         '</div></div>'+
       '<div class="rule-sec"><div class="rule-label">'+esc(t("rl.then"))+'</div>'+
+        sub("sec.cache")+
         '<div class="agrid">'+
           actionField(r, i, "actions.cache_ttl_secs", t("act.cache_ttl"), "num", t("ph.ttl0"))+
-          actionField(r, i, "actions.browser_ttl_secs", t("act.browser_ttl"), "num")+
+          actionField(r, i, "actions.browser_ttl_secs", t("act.browser_ttl"), "num", t("ph.follow"))+
           actionField(r, i, "actions.cache_key", t("act.cache_key"), "text", "{method}:{host}{path}")+
-          actionField(r, i, "actions.server_name", t("act.server"), "text")+
-          actionField(r, i, "actions.force_https", t("act.force_https"), "select")+
-          actionField(r, i, "actions.ws", t("act.ws"), "select")+
-          actionField(r, i, "actions.max_upload_bytes", t("act.max_upload"), "num")+
-          actionField(r, i, "actions.upstream_timeout_ms", t("act.timeout"), "num")+
-          actionField(r, i, "actions.host_rewrite", t("act.host_rewrite"), "text", "origin.internal")+
-          actionField(r, i, "actions.upstream_url_rewrite", t("act.url_rewrite"), "text", "/static{path}")+
+          actionField(r, i, "actions.server_name", t("act.server"), "text", t("act.ph.server"))+
+          actionField(r, i, "actions.gzip", t("act.gzip"), "select")+
+          actionField(r, i, "actions.brotli", t("act.brotli"), "select")+
+        '</div>'+
+        sub("sec.origin")+
+        '<div class="agrid">'+
           actionField(r, i, "actions.origin_group", t("act.origin_group"), "text", "backend-group")+
           actionField(r, i, "actions.upstream", t("act.upstream"), "text", "https://ip:port")+
           actionField(r, i, "actions.upstream_scheme", t("act.scheme"), "text", "http / https")+
           actionField(r, i, "actions.upstream_port", t("act.port"), "num", "8080")+
+          actionField(r, i, "actions.host_rewrite", t("act.host_rewrite"), "text", "origin.internal")+
+          actionField(r, i, "actions.upstream_url_rewrite", t("act.url_rewrite"), "text", "/static{path}")+
+          actionField(r, i, "actions.upstream_timeout_ms", t("act.timeout"), "num", t("ph.follow"))+
+          actionField(r, i, "actions.connect_timeout_ms", t("act.connect_timeout"), "num", t("ph.follow"))+
+        '</div>'+
+        sub("sec.access")+
+        '<div class="agrid">'+
+          actionField(r, i, "actions.force_https", t("act.force_https"), "select")+
+          actionField(r, i, "actions.ws", t("act.ws"), "select")+
+          actionField(r, i, "actions.max_upload_bytes", t("act.max_upload"), "num", t("act.ph.upload"))+
           actionField(r, i, "actions.expose_rule_header", t("act.expose_rule"), "select")+
-          actionField(r, i, "actions.gzip", t("act.gzip"), "select")+
-          actionField(r, i, "actions.brotli", t("act.brotli"), "select")+
+          actionField(r, i, "actions.redirect.status", t("act.redirect_status"), "num", "301")+
+          actionField(r, i, "actions.redirect.to", t("act.redirect_to"), "text", "https://{host}{uri}")+
+          actionField(r, i, "actions.custom_response.status", t("act.custom_status"), "num", "200")+
+          actionField(r, i, "actions.custom_response.body", t("act.custom_body"), "text", "<h1>"+t("ph.maint")+"</h1>")+
         '</div>'+
+        sub("sec.guard")+
         '<div class="agrid">'+
-          '<label class="af"><span>'+esc(t("act.redirect"))+'</span>'+
-            '<div class="pair"><input type="number" data-ri="'+i+'" data-path="actions.redirect.status" data-type="num" value="'+esc(String(redirect.status||""))+'" placeholder="301">'+
-            '<input type="text" data-ri="'+i+'" data-path="actions.redirect.to" data-type="text" value="'+esc(redirect.to||"")+'" placeholder="https://{host}{uri}"></div></label>'+
-          '<label class="af"><span>'+esc(t("act.custom"))+'</span>'+
-            '<div class="pair"><input type="number" data-ri="'+i+'" data-path="actions.custom_response.status" data-type="num" value="'+esc(String(custom.status||""))+'" placeholder="200">'+
-            '<input type="text" data-ri="'+i+'" data-path="actions.custom_response.body" data-type="text" value="'+esc(custom.body||"")+'" placeholder="&lt;h1&gt;'+esc(t("ph.maint"))+'&lt;/h1&gt;"></div></label>'+
-          '<label class="af"><span>'+esc(t("act.token"))+'</span>'+
-            '<div class="pair"><input type="text" data-ri="'+i+'" data-path="actions.token_auth.name" data-type="text" value="'+esc(token.name||"")+'" placeholder="x-token">'+
-            '<input type="text" data-ri="'+i+'" data-path="actions.token_auth.value" data-type="text" value="'+esc(token.value||"")+'" placeholder="'+esc(t("rl.value"))+'"></div></label>'+
-        '</div>'+
-        // 限速 / 背压 / 建连超时：这三个是"保护自己"的那组，
-        // 放在同一行里，填的时候不用在卡片上下找
-        '<div class="agrid">'+
-          '<label class="af"><span>'+esc(t("act.rate"))+'</span>'+
-            '<div class="pair">'+
-              '<input type="number" data-ri="'+i+'" data-path="actions.rate_limit.qps" data-type="num" value="'+esc(rl.qps==null?"":String(rl.qps))+'" placeholder="qps">'+
-              '<input type="number" data-ri="'+i+'" data-path="actions.rate_limit.burst" data-type="num" value="'+esc(rl.burst==null?"":String(rl.burst))+'" placeholder="burst">'+
-            '</div></label>'+
-          '<label class="af"><span>'+esc(t("act.rate.key"))+'</span>'+
-            '<select data-ri="'+i+'" data-path="actions.rate_limit.key" data-type="text">'+
-              '<option value=""'+(rl.key?"":" selected")+'>'+esc(t("rl.keep"))+'</option>'+
-              LIMIT_KEYS.map(function(k){
-                return '<option value="'+k+'"'+(rl.key===k?' selected':'')+'>'+esc(t("lk."+k))+'</option>';
-              }).join("")+
-            '</select></label>'+
-          '<label class="af"><span>'+esc(t("act.inflight"))+'</span>'+
-            '<div class="pair">'+
-              '<input type="number" data-ri="'+i+'" data-path="actions.max_in_flight.limit" data-type="num" value="'+esc(il.limit==null?"":String(il.limit))+'" placeholder="limit">'+
-              '<select data-ri="'+i+'" data-path="actions.max_in_flight.key" data-type="text">'+
-                '<option value=""'+(il.key?"":" selected")+'>'+esc(t("rl.keep"))+'</option>'+
-                LIMIT_KEYS.map(function(k){
-                  return '<option value="'+k+'"'+(il.key===k?' selected':'')+'>'+esc(t("lk."+k))+'</option>';
-                }).join("")+
-              '</select>'+
-            '</div></label>'+
-          actionField(r, i, "actions.connect_timeout_ms", t("act.connect_timeout"), "num")+
+          actionField(r, i, "actions.token_auth.name", t("act.token_name"), "text", "x-token")+
+          actionField(r, i, "actions.token_auth.value", t("act.token_value"), "text", t("act.ph.token"))+
+          actionField(r, i, "actions.rate_limit.qps", t("act.rate_qps"), "num", t("act.ph.qps"))+
+          actionField(r, i, "actions.rate_limit.burst", t("act.rate_burst"), "num", t("act.ph.burst"))+
+          keyField(i, "actions.rate_limit.key", t("act.rate_key"), rl.key)+
+          actionField(r, i, "actions.max_in_flight.limit", t("act.inflight_limit"), "num", t("ph.follow"))+
+          keyField(i, "actions.max_in_flight.key", t("act.inflight_key"), il.key)+
         '</div>'+
       '</div>'+
-      // else 分支：和 then 平级，条件不满足时生效
+      // else 分支：和 then 平级，条件不满足时生效。9 个字段用 3 列，正好三行排满
       '<div class="rule-sec"><div class="rule-label">'+esc(t("rl.else"))+'</div>'+
-        '<div class="agrid">'+
+        '<div class="agrid cols3">'+
           actionField(r, i, "else_actions.origin_group", t("act.origin_group"), "text", "backend-group")+
           actionField(r, i, "else_actions.upstream", t("act.upstream"), "text", "https://ip:port")+
           actionField(r, i, "else_actions.upstream_scheme", t("act.scheme"), "text", "http / https")+
@@ -6524,6 +6902,7 @@
     renderRules();
     renderSites();
     renderApps();
+    renderDaemons();
     renderSearch($("gs-input") ? $("gs-input").value : "");
     renderFirewallForm();
   }
@@ -6585,19 +6964,19 @@
     state.appTimer = setInterval(function(){
       if (state.ws) return;
       var page = document.getElementById("p-apps");
-      if (page && page.classList.contains("active")) loadAppStatus();
+      if (page && page.classList.contains("active")){ loadAppStatus(); loadDaemonStatus(); }
     }, 4000);
   }
 
   // 每秒都可能来一帧新状态，但不是每一帧都该动 DOM：
   // 正在填表时重建会把输入框和光标一起换掉，正在选日志文本时重建会把选区清掉。
   function appsBusy(){
-    var box = $("app-list");
-    if (!box) return false;
+    var boxes = [$("app-list"), $("daemon-list")].filter(Boolean);
+    if (!boxes.length) return false;
     var a = document.activeElement;
-    if (a && box.contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return true;
+    if (a && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && boxes.some(function(b){ return b.contains(a); })) return true;
     var sel = window.getSelection && window.getSelection();
-    if (sel && !sel.isCollapsed && sel.anchorNode && box.contains(sel.anchorNode)) return true;
+    if (sel && !sel.isCollapsed && sel.anchorNode && boxes.some(function(b){ return b.contains(sel.anchorNode); })) return true;
     return false;
   }
 
@@ -6606,6 +6985,7 @@
     if (!page || !page.classList.contains("active")) return;
     if (appsBusy()) return;
     renderApps();
+    renderDaemons();
   }
 
   function startHistoryTimer(){
@@ -6655,6 +7035,10 @@
     state.status = s;
     if (s.apps){
       state.appStatus = { apps: s.apps };
+      refreshAppsLive();
+    }
+    if (s.daemons){
+      state.daemonStatus = { daemons: s.daemons };
       refreshAppsLive();
     }
     state.metrics = s.metrics || {};
@@ -6740,7 +7124,7 @@
     if (item){ loadFirewall(); loadTls(); }
     var appItem = ev.target.closest && ev.target.closest('.rail-item[data-page="p-apps"]');
     // 有推送就不为一次翻页再发一轮 HTTP；没连上时才现取
-    if (appItem && !state.ws) loadAppStatus();
+    if (appItem && !state.ws){ loadAppStatus(); loadDaemonStatus(); }
   });
 
   document.querySelectorAll(".rail-item").forEach(function(item){
@@ -6797,7 +7181,7 @@
       // 失败的那个会以 [boot] 前缀打到控制台，方便一眼定位。
       [["bindCopy",bindCopy],["fillViewSelects",fillViewSelects],["bindRank",bindRank],
        ["bindRules",bindRules],["bindAnTiles",bindAnTiles],["bindSites",bindSites],
-       ["bindApps",bindApps],["bindSearch",bindSearch],["bindPorts",bindPorts],
+       ["bindApps",bindApps],["bindDaemons",bindDaemons],["bindSearch",bindSearch],["bindPorts",bindPorts],
        ["bindAcl",bindAcl],["bindLook",bindLook]].forEach(function(p){
         try { p[1](); } catch(e) { console.error("[boot] " + p[0] + " 绑定失败", e); }
       });
