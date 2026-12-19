@@ -22,12 +22,28 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 const INDEX_HTML: &str = include_str!("webui/index.html");
+// PWA 资源全部内嵌进二进制：控制台本来就只有这一个单文件 HTML，
+// 不该为了"安装到手机"再要求部署时额外放静态文件。
+const PWA_MANIFEST: &str = include_str!("webui/manifest.webmanifest");
+const PWA_SW: &str = include_str!("webui/sw.js");
+const ICON_192: &[u8] = include_bytes!("webui/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("webui/icon-512.png");
+const ICON_MASKABLE_512: &[u8] = include_bytes!("webui/icon-maskable-512.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("webui/apple-touch-icon.png");
 const COOKIE_NAME: &str = "optical_sid";
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let public = Router::new()
         .route("/", get(index))
         .route("/favicon.ico", get(favicon))
+        // PWA：manifest / Service Worker / 图标必须公开可达，
+        // 浏览器在登录前就会抓它们来判断"能不能安装"。
+        .route("/manifest.webmanifest", get(pwa_manifest))
+        .route("/sw.js", get(pwa_sw))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
+        .route("/icon-maskable-512.png", get(icon_maskable_512))
+        .route("/apple-touch-icon.png", get(apple_touch_icon))
         .route("/api/health", get(api_health))
         .route("/api/auth/me", get(api_me))
         .route("/api/auth/login", post(api_login))
@@ -639,6 +655,59 @@ async fn index(State(st): State<Arc<AppState>>) -> Response {
 
 async fn favicon() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+async fn pwa_manifest() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+            // 清单要跟着二进制走：升级后浏览器才能发现新的图标/名称
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        PWA_MANIFEST,
+    )
+}
+
+async fn pwa_sw() -> Response {
+    let mut resp = PWA_SW.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    // SW 脚本本身绝不长缓存，否则新版界面永远等不到更新
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        axum::http::header::HeaderName::from_static("service-worker-allowed"),
+        HeaderValue::from_static("/"),
+    );
+    resp
+}
+
+fn png_response(bytes: &'static [u8]) -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+}
+
+async fn icon_192() -> impl IntoResponse {
+    png_response(ICON_192)
+}
+
+async fn icon_512() -> impl IntoResponse {
+    png_response(ICON_512)
+}
+
+async fn icon_maskable_512() -> impl IntoResponse {
+    png_response(ICON_MASKABLE_512)
+}
+
+async fn apple_touch_icon() -> impl IntoResponse {
+    png_response(APPLE_TOUCH_ICON)
 }
 
 async fn not_found() -> impl IntoResponse {
