@@ -268,16 +268,6 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             st.set_listener("gw6", false);
         });
     }
-    if let Some(l6) = admin_v6 {
-        state.set_listener("admin6", true);
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Err(e) = crate::admin::serve(st.clone(), l6).await {
-                tracing::error!(error = %e, "管理面 IPv6 监听退出");
-            }
-            st.set_listener("admin6", false);
-        });
-    }
 
     // IP 名单的远程订阅：启动先拉一次（不阻塞监听），之后按配置的间隔周期刷新。
     // 拉失败不清空——state 里会沿用上一次成功的结果。
@@ -318,7 +308,9 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     // ---- 管理面协议决策 ----
     // auto：非回环 + 没开 tls.enabled → 自己签一张自签证书挂 HTTPS。
     // 这是"宝塔式"兜底：既不用明文裸奔，也不会因为 Secure cookie 把登录焊死。
-    let admin_public = !crate::admin::listen_is_loopback(&cfg.server.admin_listen);
+    let admin_public = !crate::admin::listen_is_loopback(&cfg.server.admin_listen)
+        || (!cfg.server.admin_listen_v6.trim().is_empty()
+            && !crate::admin::listen_is_loopback(&cfg.server.admin_listen_v6));
     // banner 与这里必须用同一份判断，否则打印的地址和实际协议会对不上
     let want_admin_tls = crate::admin::admin_wants_tls(&cfg);
     let mut admin_material: Option<crate::tls::TlsMaterial> = None;
@@ -350,6 +342,25 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             listen = %cfg.server.admin_listen,
             "管理面在明文 HTTP 上对外监听（admin.tls = off）：会话 cookie 不加密、可被嗅探"
         );
+    }
+
+    // 管理面 IPv6：必须放在 TLS 决策之后，和主管理面走同一套协议。
+    // 原先固定用明文 serve，admin.tls=on/auto 时 v6 侧仍是 HTTP（cookie 还带 Secure，
+    // 浏览器不会回传，等于登录直接坏掉）。
+    if let Some(l6) = admin_v6 {
+        state.set_listener("admin6", true);
+        let st = state.clone();
+        let acc = admin_tls_acceptor.clone();
+        tokio::spawn(async move {
+            let r = match acc {
+                Some(a) => crate::admin::serve_tls(st.clone(), l6, a).await,
+                None => crate::admin::serve(st.clone(), l6).await,
+            };
+            if let Err(e) = r {
+                tracing::error!(error = %e, "管理面 IPv6 监听退出");
+            }
+            st.set_listener("admin6", false);
+        });
     }
 
     // 主网关与管理面是"命根子"：它们退出直接结束进程，所以这里登记为 true 之后
@@ -597,7 +608,11 @@ fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&cr
         }
     }
     if !cfg.server.admin_listen_v6.trim().is_empty() {
-        println!("  webui6    http://{}", cfg.server.admin_listen_v6);
+        println!(
+            "  webui6    {}://{}",
+            if admin_https { "https" } else { "http" },
+            cfg.server.admin_listen_v6
+        );
     }
     if !cfg.tls.listen_v6.trim().is_empty() {
         println!("  https6    https://{}", cfg.tls.listen_v6);

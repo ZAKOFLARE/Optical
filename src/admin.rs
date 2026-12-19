@@ -140,7 +140,12 @@ pub fn admin_wants_tls(cfg: &crate::config::Config) -> bool {
         // auto = "对外就别裸奔"：只要管理面绑在非回环地址就上 HTTPS。
         // 曾经这里多一个 `&& !tls.enabled`，含义变成"网关自己开了 TLS 时管理面反而走明文"——
         // 完全反了，而且顺手把管理面 QUIC（依赖 TLS 材料）也一起废掉。
-        _ => !listen_is_loopback(&cfg.server.admin_listen),
+        // IPv6 监听同样算"对外"：只看 admin_listen 会让 v6 侧明文裸奔。
+        _ => {
+            !listen_is_loopback(&cfg.server.admin_listen)
+                || (!cfg.server.admin_listen_v6.trim().is_empty()
+                    && !listen_is_loopback(&cfg.server.admin_listen_v6))
+        }
     }
 }
 

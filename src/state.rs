@@ -394,6 +394,11 @@ impl AppState {
             .record(&cfg.to_toml(), &format!("restore-{}", id[..13.min(id.len())].replace('-', "")), &storage)?;
         cfg.save(&self.config_path)?;
         self.overrides.read().await.apply(&mut cfg);
+        // 和 apply()/reload_from_disk()/watcher 保持一致：快照里只有用户路由，
+        // 不展开 `[[apps]]` 的话回溯后动态项目的合成路由会整批消失。
+        cfg.expand_apps();
+        self.stats_enabled
+            .store(cfg.metrics.enabled, Ordering::Relaxed);
         *self.config.write().await = Arc::new(cfg);
         self.config_rev.fetch_add(1, Ordering::Relaxed);
         self.metrics.reloads.fetch_add(1, Ordering::Relaxed);
