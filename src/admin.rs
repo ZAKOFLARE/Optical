@@ -202,6 +202,7 @@ pub async fn serve_tls(
                 continue;
             }
         };
+        let _ = stream.set_nodelay(true);
         let acceptor = acceptor.clone();
         let mut app = app.clone();
         let alt_svc_inner = alt_svc.clone();
@@ -450,9 +451,13 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 /// 都算对外暴露；只有 `127.0.0.1` / `[::1]` / `localhost` 算回环。
 pub fn listen_is_loopback(listen: &str) -> bool {
     let s = listen.trim();
+    // 裸 IPv6（`::1`、`::`、`240b::1`）要先按 IP 解析：直接 rsplit_once(':') 会把
+    // `::1` 切成 `::` + `1`，误判成"非回环"，进而把 v6 回环监听也当成对外裸奔。
     let host = if let Some(rest) = s.strip_prefix('[') {
-        // [::1]:8080
+        // [::1]:8080 / [::1]
         rest.split(']').next().unwrap_or("")
+    } else if s.parse::<std::net::IpAddr>().is_ok() {
+        s
     } else {
         // 127.0.0.1:8080 / localhost:8080 / :8080 / 无端口
         match s.rsplit_once(':') {
@@ -2815,7 +2820,7 @@ async fn apply_config_text(
         }
     }
 
-    let cfg: Config = if ctype.contains("json") {
+    let mut cfg: Config = if ctype.contains("json") {
         serde_json::from_str(&text).map_err(|e| ApiError::bad(anyhow::anyhow!("JSON 解析失败: {e}")))?
     } else if ctype.contains("toml") || ctype.contains("text/plain") {
         toml::from_str(&text).map_err(|e| ApiError::bad(anyhow::anyhow!("TOML 解析失败: {e}")))?
@@ -2826,6 +2831,9 @@ async fn apply_config_text(
                 .map_err(|e| ApiError::bad(anyhow::anyhow!("无法识别请求体（TOML 错误: {e}）")))?,
         }
     };
+    // 裸 IPv6 监听（没写端口/没加方括号）在这里补全成 [addr]:port，
+    // 落盘后是规范形式；非法字符串保持原样，交给 st.apply 的校验报错。
+    cfg.normalize_v6_listens();
 
     let before = st.snapshot().await;
     let restart_required =

@@ -1,6 +1,6 @@
 [package]
 name = "optical"
-version = "0.3.79"
+version = "0.3.81"
 edition = "2021"
 rust-version = "1.75"
 description = "Optical - 跨平台网关：转发/路由 + WAF + TLS + 双操作面"
@@ -14,6 +14,12 @@ path = "src/main.rs"
 [target.'cfg(unix)'.dependencies]
 # 只为一件事：start 子进程时 setsid 脱离终端（Linux/macOS 都没有可靠的等价 syscall 包装）
 libc = "0.2"
+
+# Linux 上换 mimalloc：musl 自带的 malloc 是全局锁，多 worker 高频分配/释放时
+# perf 里 malloc/free/__lock 合计吃掉两成 CPU。mimalloc 线程本地分片，静态链进
+# musl 二进制，不引入运行时依赖。
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [dependencies]
 tokio = { version = "1", features = [
@@ -89,6 +95,9 @@ hyper-rustls = { version = "0.27.7", default-features = false, features = ["http
 brotli = { version = "9.1.1", default-features = false, features = ["std"] }
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+# 吞吐优先：opt-level=3 + fat LTO + 单 codegen-unit，压测里比 opt-level="s" 快一截
+# （热点全在 hyper/tokio 的泛型代码里，跨 crate 内联收益明显）
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 strip = true

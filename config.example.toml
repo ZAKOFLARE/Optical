@@ -5,6 +5,8 @@
 listen = "0.0.0.0:8080"
 admin_listen = "127.0.0.1:9100"
 # 可选 IPv6 监听：留空 = 不监听。公网 v6 请务必配合防火墙限制来源
+# 写法：[IPv6]:端口（如 [::]:8080）；也可只填 IPv6 地址（如 :: 或 240b:...:8ec1），
+# 端口自动跟随对应的 IPv4 监听（listen / admin_listen / tls.listen）
 listen_v6 = ""
 admin_listen_v6 = ""
 default_upstream = "http://127.0.0.1:8081"

@@ -222,6 +222,8 @@ pub async fn serve_with_scheme(
                 continue;
             }
         };
+        // 关 Nagle：keep-alive 短响应场景下不关会平白多出 40ms 级延迟
+        let _ = stream.set_nodelay(true);
 
         // DoS：单 IP 并发 + 新建速率双闸门，超限直接关连接（不回响应，省带宽）
         let (max_active, max_per_sec) = state.config_for_limits();

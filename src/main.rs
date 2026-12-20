@@ -8,6 +8,12 @@
 //!
 //! 明确未交付：QUIC/HTTP3（需要完整 h3 协议栈，见 README「未实现」一节）。
 
+// Linux 上使用 mimalloc：musl 的 malloc 在多线程下是全局锁，热点 profile 里
+// malloc/free/__lock 占约 20% CPU。mimalloc 线程本地分片，压测吞吐明显更高。
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod admin;
 mod appearance;
 mod apps;

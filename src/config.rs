@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
@@ -1330,6 +1330,33 @@ impl Config {
         }
     }
 
+    /// 把三个 IPv6 监听字段归一化成 `[addr]:port`。
+    ///
+    /// 用户经常直接填一个 IPv6 地址（`240b::1`、`::`）或只写 `[240b::1]`，以前原样
+    /// 丢给 `SocketAddr::parse` 只会得到一句看不懂的 "invalid socket address syntax"。
+    /// 这里允许省略端口：缺省时跟随对应 IPv4 监听的端口；要指定端口仍写 `[addr]:port`。
+    /// 非法输入保持原样，留给 `validate_in` 报错并给出正确格式提示。
+    pub fn normalize_v6_listens(&mut self) {
+        let port_of = |s: &str, default: u16| {
+            s.trim()
+                .parse::<SocketAddr>()
+                .map(|a| a.port())
+                .unwrap_or(default)
+        };
+        let gw_port = port_of(&self.server.listen, 8080);
+        if let Some(v) = normalize_v6_listen(&self.server.listen_v6, gw_port) {
+            self.server.listen_v6 = v;
+        }
+        let admin_port = port_of(&self.server.admin_listen, 9100);
+        if let Some(v) = normalize_v6_listen(&self.server.admin_listen_v6, admin_port) {
+            self.server.admin_listen_v6 = v;
+        }
+        let tls_port = port_of(&self.tls.listen, 8443);
+        if let Some(v) = normalize_v6_listen(&self.tls.listen_v6, tls_port) {
+            self.tls.listen_v6 = v;
+        }
+    }
+
     pub fn load_or_init(path: &Path) -> Result<(Self, bool)> {
         if path.exists() {
             Ok((Self::load(path)?, false))
@@ -1343,8 +1370,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&raw).with_context(|| format!("解析 TOML 失败: {}", path.display()))?;
+        cfg.normalize_v6_listens();
         Ok(cfg)
     }
 
@@ -1725,10 +1753,13 @@ impl Config {
             if value.trim().is_empty() {
                 continue;
             }
-            match value.parse::<SocketAddr>() {
+            match value.trim().parse::<SocketAddr>() {
                 Ok(addr) if addr.is_ipv6() => {}
                 Ok(_) => errs.push(format!("{field} 必须是 IPv6 地址（如 [::]:8080）")),
-                Err(e) => errs.push(format!("{field} 非法: {e}")),
+                Err(_) => errs.push(format!(
+                    "{field} 非法: {}（需要 [IPv6]:端口，如 [::]:9100；也可只填 IPv6 地址，端口跟随对应 IPv4 监听）",
+                    value.trim()
+                )),
             }
         }
         // ---- 静态站点 ----
@@ -2129,6 +2160,31 @@ fn read_conf_pointer(dir: &Path) -> Option<PathBuf> {
     abs.is_file().then_some(abs)
 }
 
+/// 归一化单个 IPv6 监听地址：
+/// - `[v6]:port` → 原样规范成压缩形式
+/// - 裸 IPv6 地址或 `[v6]`（无端口）→ 补 `fallback_port`
+/// - 其它（含 IPv4、乱写）→ None，交给校验报错
+pub fn normalize_v6_listen(raw: &str, fallback_port: u16) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return sa
+            .is_ipv6()
+            .then(|| format!("[{}]:{}", sa.ip(), sa.port()));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        if let Ok(ip) = inner.parse::<Ipv6Addr>() {
+            return Some(format!("[{ip}]:{fallback_port}"));
+        }
+    }
+    if let Ok(ip) = s.parse::<Ipv6Addr>() {
+        return Some(format!("[{ip}]:{fallback_port}"));
+    }
+    None
+}
+
 /// 默认配置路径：显式 `-c` > `OPTICAL_CONFIG` > 可执行文件同目录 `optical.toml`
 /// > 安装指针 `optical.conf` > `/opt/Optical/optical.toml` > 当前目录。
 ///
@@ -2290,6 +2346,33 @@ pub fn encode_base32(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_ipv6_listen_is_filled_with_v4_port() {
+        assert_eq!(
+            normalize_v6_listen("240b:4001:1f2:d900:9041:be07:e436:8ec1", 9100).as_deref(),
+            Some("[240b:4001:1f2:d900:9041:be07:e436:8ec1]:9100")
+        );
+        assert_eq!(normalize_v6_listen("::", 8080).as_deref(), Some("[::]:8080"));
+        assert_eq!(normalize_v6_listen("[::1]", 8443).as_deref(), Some("[::1]:8443"));
+        assert_eq!(normalize_v6_listen("[::]:9999", 8080).as_deref(), Some("[::]:9999"));
+        // IPv4 / 乱写不在这里吞掉，留给校验报错
+        assert_eq!(normalize_v6_listen("0.0.0.0:8080", 8080), None);
+        assert_eq!(normalize_v6_listen("not-an-ip", 8080), None);
+
+        let mut c = Config::default();
+        c.server.listen = "0.0.0.0:8080".into();
+        c.server.admin_listen = "0.0.0.0:9100".into();
+        c.tls.listen = "0.0.0.0:8443".into();
+        c.server.listen_v6 = "::".into();
+        c.server.admin_listen_v6 = "240b:4001:1f2:d900:9041:be07:e436:8ec1".into();
+        c.tls.listen_v6 = "[::1]".into();
+        c.normalize_v6_listens();
+        assert_eq!(c.server.listen_v6, "[::]:8080");
+        assert_eq!(c.server.admin_listen_v6, "[240b:4001:1f2:d900:9041:be07:e436:8ec1]:9100");
+        assert_eq!(c.tls.listen_v6, "[::1]:8443");
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+    }
 
     #[test]
     fn install_pointer_roundtrip_and_bad_pointer() {

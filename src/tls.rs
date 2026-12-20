@@ -72,9 +72,12 @@ pub fn build_acceptor(
     let dev_key = dir.join("dev-key.pem");
 
     // 自签（无论是"本来就要自签"还是"配置的证书废了"）都走同一条路：
-    // 把真实域名签进 SAN，否则 https://<域名> 上去永远报"证书不匹配"。
+    // 把真实域名/IP（含 IPv6）签进 SAN，否则 https://<地址> 上去永远报"证书不匹配"。
+    // 旧自签证书如果没覆盖当前 SAN（换 IP、新分配 IPv6、改了 tls.san），必须重签——
+    // 以前只要 dev-cert.pem 存在就无条件复用，IP 一变证书就永远对不上。
+    let wanted_san = san_names(cfg);
     let self_signed_material = || -> Result<(String, String)> {
-        if dev_cert.exists() && dev_key.exists() {
+        if dev_cert.exists() && dev_key.exists() && self_signed_covers(&dir, &wanted_san) {
             if let (Ok(c), Ok(k)) = (
                 std::fs::read_to_string(&dev_cert),
                 std::fs::read_to_string(&dev_key),
@@ -82,7 +85,7 @@ pub fn build_acceptor(
                 return Ok((c, k));
             }
         }
-        generate_self_signed(&dir, &san_names(cfg), cfg.self_signed_days)
+        generate_self_signed(&dir, &wanted_san, cfg.self_signed_days)
     };
 
     let configured = !(cfg.cert.trim().is_empty() || cfg.key.trim().is_empty());
@@ -745,6 +748,7 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
                 continue;
             }
         };
+        let _ = stream.set_nodelay(true);
         let (max_active, max_per_sec) = state.config_for_limits();
         let Some(guard) = state.try_acquire_conn(peer.ip(), max_active, max_per_sec) else {
             tracing::warn!(%peer, "TLS 连接数超限");
@@ -805,18 +809,27 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
 
 /// 自签证书要签进去的名字：本机固定项 + 配置里的 san。
 /// 顺序稳定（去重后排序），重复生成得到同样的 SAN 列表，便于比对。
-fn san_names(cfg: &TlsConfig) -> Vec<String> {
+/// 默认 SAN 底座：localhost + 两个回环地址 + 本机出口 IPv4 / IPv6。
+/// 自签证书只写 localhost 的话，用 `https://<机器IP>:9100` 打开管理面会多报一层
+/// "证书与域名不匹配"；IPv6 也一样，只带 v4 时 `https://[240b:...]:9100` 必红。
+/// 出口 IP 拿不到（离线/无路由）就跳过——UDP connect 不发包，纯本地判断。
+fn default_san_names() -> Vec<String> {
     let mut names = vec![
         "localhost".to_string(),
         "127.0.0.1".to_string(),
         "::1".to_string(),
     ];
-    // 自动带上本机出口 IP：自签证书只写 localhost 的话，用 `https://<机器IP>:19100`
-    // 打开管理面会多报一层"域名不匹配"，而用户手里的地址往往就是那个 IP。
-    // 拿不到（离线/无路由）就算了——UDP connect 不发包，纯本地判断。
     if let Some(ip) = egress_ip() {
         names.push(ip);
     }
+    if let Some(ip) = egress_ipv6() {
+        names.push(ip);
+    }
+    names
+}
+
+fn san_names(cfg: &TlsConfig) -> Vec<String> {
+    let mut names = default_san_names();
     for n in &cfg.san {
         let n = n.trim();
         if !n.is_empty() {
@@ -828,7 +841,7 @@ fn san_names(cfg: &TlsConfig) -> Vec<String> {
     names
 }
 
-/// 本机出口 IP（不发包，只是让内核挑一个源地址）。
+/// 本机出口 IPv4（不发包，只是让内核挑一个源地址）。
 fn egress_ip() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
@@ -837,6 +850,54 @@ fn egress_ip() -> Option<String> {
         return None;
     }
     Some(ip.to_string())
+}
+
+/// 本机出口 IPv6。双栈/纯 v6 机器上让内核按默认路由挑源地址；没有 v6 默认路由返回 None。
+fn egress_ipv6() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("[::]:0").ok()?;
+    sock.connect("[2001:4860:4860::8888]:53").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(ip.to_string())
+}
+
+fn norm_san(s: &str) -> String {
+    let t = s.trim();
+    t.parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| t.to_ascii_lowercase())
+}
+
+/// 现有 dev-cert 证书里包含哪些 SAN：优先读 sidecar（dev-cert.json），
+/// 没有就退回解析证书本体。
+fn existing_self_signed_names(dir: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read(dir.join("dev-cert.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let names: Vec<String> = v
+        .get("names")?
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    Some(names)
+}
+
+/// 现有自签证书是否已覆盖全部想要的 SAN（按规范化后比较，IP 压缩形式不同也算同一个）。
+fn self_signed_covers(dir: &Path, wanted: &[String]) -> bool {
+    if !dir.join("dev-cert.pem").is_file() || !dir.join("dev-key.pem").is_file() {
+        return false;
+    }
+    let have = match existing_self_signed_names(dir) {
+        Some(v) => v,
+        None => match std::fs::read_to_string(dir.join("dev-cert.pem")) {
+            Ok(pem) => parse_chain(&pem).map(|f| f.names).unwrap_or_default(),
+            Err(_) => return false,
+        },
+    };
+    let have: std::collections::HashSet<String> = have.iter().map(|s| norm_san(s)).collect();
+    wanted.iter().all(|w| have.contains(&norm_san(w)))
 }
 
 /// 生成并落盘自签证书 + 一份 sidecar 元数据（SAN / 起止时间）。
@@ -890,11 +951,7 @@ pub fn reset_self_signed(cfg: &TlsConfig, tls_dir: &Path, names: &[String]) -> R
     }
     let dir = tls_dir.to_path_buf();
     std::fs::create_dir_all(&dir)?;
-    let mut all = vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        "::1".to_string(),
-    ];
+    let mut all = default_san_names();
     for n in names {
         let n = n.trim();
         if !n.is_empty() {
@@ -1298,6 +1355,55 @@ mod tests {
         cfg.degrade = "self-signed".into();
         let m = build_acceptor(&cfg, &dir, &dir, &[]).expect("降级模式下仍要能起来");
         assert!(m.degraded.is_some(), "错配要给出原因");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn self_signed_regenerates_when_san_changes_or_ipv6_is_added() {
+        let dir = tmpdir("san-regen");
+        let mut cfg = TlsConfig::default();
+        cfg.enabled = true;
+        cfg.san = vec!["a.example.com".into()];
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        assert!(m.self_signed);
+        let pem1 = std::fs::read_to_string(dir.join("dev-cert.pem")).unwrap();
+        let meta1: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("dev-cert.json")).unwrap()).unwrap();
+        let names1: Vec<String> = meta1["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(names1.iter().any(|n| n == "a.example.com"));
+
+        // SAN 未变：继续复用，不每次启动重签
+        let pem_same = std::fs::read_to_string(dir.join("dev-cert.pem")).unwrap();
+        let _ = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        assert_eq!(pem_same, std::fs::read_to_string(dir.join("dev-cert.pem")).unwrap());
+
+        // 新增 IPv6（或机器换了出口 IP）必须重签，而不是一直复用旧证书
+        let v6 = "240b:4001:1f2:d900:9041:be07:e436:8ec1";
+        cfg.san.push(v6.into());
+        let _ = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        let pem2 = std::fs::read_to_string(dir.join("dev-cert.pem")).unwrap();
+        assert_ne!(pem1, pem2, "SAN 变化后自签证书应重新生成");
+        let meta2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("dev-cert.json")).unwrap()).unwrap();
+        let names2: Vec<String> = meta2["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(names2.iter().any(|n| n == v6), "新证书 SAN 应包含 IPv6: {names2:?}");
+        // 生成的证书本身也确实带着这个 IP SAN
+        let facts = parse_chain(&pem2).unwrap();
+        assert!(
+            facts.names.iter().any(|n| norm_san(n) == norm_san(v6)),
+            "cert facts SAN 缺 IPv6: {:?}",
+            facts.names
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

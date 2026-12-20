@@ -67,10 +67,15 @@ fn bump(map: &Mutex<HashMap<String, u64>>, key: &str) {
         return;
     }
     let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-    if g.len() >= MAX_TRACKED_KEYS && !g.contains_key(key) {
+    // 热路径：命中已有键时不要再分配一个 String（每请求两次 bump，省两次堆分配）
+    if let Some(v) = g.get_mut(key) {
+        *v += 1;
         return;
     }
-    *g.entry(key.to_string()).or_insert(0) += 1;
+    if g.len() >= MAX_TRACKED_KEYS {
+        return;
+    }
+    g.insert(key.to_string(), 1);
 }
 
 pub fn top_of(map: &Mutex<HashMap<String, u64>>, n: usize) -> Vec<(String, u64)> {

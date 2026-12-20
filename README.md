@@ -37,7 +37,7 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 22 | 非固化路径 | `[paths]` 统一解析 data/history/audit/tls/error-pages；相对路径按 data_dir，`~/` 展开 | ✅ |
 | 22a | 配置乐观锁 | `GET /api/config` 返回 `rev`，写入需带 `x-optical-config-rev`；旧页面覆盖会被 409 拒绝 | ✅ |
 | 23 | 响应 Server 头 | `server.server_header`：非空统一覆盖（含转发响应），空串删除该头，不泄露上游版本 | ✅ |
-| 24 | IPv6 监听 | `listen_v6` / `admin_listen_v6` / `tls.listen_v6`，留空即关闭 | ✅ |
+| 24 | IPv6 监听 | `listen_v6` / `admin_listen_v6` / `tls.listen_v6`，留空即关闭；支持 `[IPv6]:端口` 或只填 IPv6 地址（端口跟随对应 IPv4 监听，保存时自动归一化，不再报 `invalid socket address syntax`）；管理面 IPv6 与 IPv4 共用同一套自动自签 HTTPS；自签证书 SAN 自动带出口 IPv4 **与 IPv6**，SAN 变化（换 IP/新分配 v6/改 `tls.san`）自动重签 | ✅ |
 | 25 | 粒度 / 范围分离 | 概览右上角两个下拉：粒度 15秒~1天、范围 15分~30天，**纯查询参数**（`/api/history?gran=&range=`），不写配置、不产生会话冲突；服务端单条序列写满自动降采样（内存恒定，窗口一直往前推） | ✅ |
 | 26 | 排行榜多维细分 | 概览排行榜跟随时间范围，可按 路由 / 后端 / 域名 / 状态码 / IP / UA / 规则 分组；筛选条件 `字段 运算 值`（等于/不等于/包含/不包含），组合维度之间可交叉筛选；同样不写配置；支持一键导出 **CSV**（UTF-8 BOM，Excel 直接打开不乱码）与 **TXT**（等宽对齐表，含维度/范围/筛选/总计/导出时间） | ✅ |
 | 27 | 自定义规则 | 匹配域名/路径/完整路径/查询串/后缀/文件名/请求头/协议/客户端 IP/方法/Cookie × 等于/不等于/包含/不包含/前缀/后缀/通配/网段；动作：节点与浏览器缓存 TTL、自定义 cache key、server 名、强制 HTTPS、WS 开关、上传上限、回源超时、Host 头改写、回源 URL 重写、URL 重定向、自定义返回、Token 鉴权、附加响应头。规则自上而下合并，命中会写 `x-optical-rule` 便于排查；分片回源/OCSP/下行限速未做（不给空开关） | ✅ |
@@ -54,6 +54,8 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 39 | 端口转发（L4 反代） | `[[forwards]]`：TCP / UDP / both 原始字节转发（监听 IP:端口 → 目标 host:端口），不经过 HTTP 管线/WAF/规则/缓存；独立任务按配置指纹热对齐（2 秒内生效、删除即停、绑定失败显示原因并每 3 秒重试）；每项统计连接数/活跃数/上下行字节；`/api/forwards`、WS 查询、快照推送、`/api/health` 不受影响；WebUI 在「路由」页下方 | ✅ |
 | 40 | 外观增强 | 个性化资源默认 gzip（`appearance.gzip` 可关，SVG/CSS 等文本资源生效，已压缩位图不再二次压）；支持上传/编辑**自定义 CSS**（`branding/custom.css`，≤512 KB，`/api/branding/css` 外链注入，保存即生效、自动启用外观） | ✅ |
 | 41 | 排行榜导出扩展 | 导出 CSV / TXT 可选「详细数据」或「仅列表（一行一个 key，无表头无 BOM）」——列表可直接粘进 IP 黑白名单导入框 | ✅ |
+| 46 | 吞吐性能（0.3.81） | release 构建换 `opt-level = 3` + fat LTO + `codegen-units = 1`；Linux 全局分配器换 **mimalloc**（musl 自带 malloc 是全局锁，热点里 malloc/free/`__lock` 曾占两成 CPU）；网关 / TLS / 管理面 accept 后补 `TCP_NODELAY`；UA/IP 计数命中已有键时不再每请求分配 String | ✅ |
+| 45 | IPv6 管理面与自签证书（0.3.80） | 裸 IPv6 监听自动补端口（端口跟随对应 IPv4 监听）；`listen_is_loopback` 正确识别裸 IPv6，v6 非回环触发管理面自动 HTTPS；自签证书 SAN 增加出口 IPv6，并在 SAN 变化时自动重签（旧证书不会在换 IP 后一直复用）；后台校验报错给出 `[IPv6]:端口` 示例 | ✅ |
 | 44 | 安全与正确性修复（0.3.79） | ① WAF Cookie 压缩比方向纠正（正常压缩不再 403，炸弹真拦，顶到 64 KiB 也算）② chunked/无 Content-Length 请求体纳入 WAF 检查与 `max_body_bytes` 闸门 ③ Turnstile 归一化 Host 去端口 ④ 静态站点方法白名单只对真实文件生效 ⑤ 远程 IP 订阅固定按封禁生效 ⑥ 管理面 CORS 同源需同端口 + `/api/ws` 校验 Origin ⑦ 登录限速按 IP 原子预占、错用户名不跑 Argon2、Argon2 移出 async 线程 ⑧ TLS 生产 acceptor 补 ALPN(h2/http1.1) 与会话复用配置 ⑨ App CORS `*.example.com` 按 `.` 边界 ⑩ 守护降权先 `initgroups` 清附属组 + App 崩溃退避真暂停 5 秒 ⑪ 路由 `path_prefix` 以 `/` 结尾可匹配子路径 ⑫ 共享缓存补齐 Vary/Cookie/max-age=0/Content-Encoding 否决，命中时照常压缩 | ✅ |
 | 42 | CLI 与实例定位修复 | `optical install` 写 `optical.conf` 指针（PATH 副本不再把 `passwd` 写进 cwd 影子配置 → 改了密码仍 401）；配置解析顺序加指针与 `/opt/Optical/optical.toml` 兜底；pid 文件在 bind 成功后才写、退出只删自己的；systemd 托管实例的 `stop/start/restart` 自动走 `systemctl` 并等健康；pid 文件失效时按 `--config`/cwd 在 `/proc` 精确找回同配置实例 | ✅ |
 | 43 | 全局检索对齐 | 输入框与「跳过去」按钮统一 34px 高、左右内边距与卡片头对齐（14px，移动端 12px），计数区固定宽度防跳动；空查询不再重复右上角提示 | ✅ |
