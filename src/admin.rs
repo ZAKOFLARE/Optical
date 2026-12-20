@@ -267,14 +267,55 @@ fn origin_host(origin: &str) -> Option<String> {
     }
 }
 
+/// 把 authority（`host[:port]`，IPv6 带方括号）拆成 (小写 host, 端口)。
+fn split_authority(raw: &str) -> Option<(String, Option<u16>)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('[') {
+        let end = raw.find(']')?;
+        let host = raw[1..end].to_ascii_lowercase();
+        let rest = &raw[end + 1..];
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok());
+        return (!host.is_empty()).then_some((host, port));
+    }
+    match raw.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            let host = h.to_ascii_lowercase();
+            (!host.is_empty()).then(|| (host, p.parse::<u16>().ok()))
+        }
+        _ => Some((raw.to_ascii_lowercase(), None)),
+    }
+}
+
+/// 解析 Origin 成 (host, 生效端口)；缺省端口按 scheme 补 80/443。
+fn origin_host_port(origin: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = match origin.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("http".to_string(), origin),
+    };
+    let auth = rest.split('/').next()?;
+    let (host, port) = split_authority(auth)?;
+    let port = port.unwrap_or(match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    });
+    Some((host, port))
+}
+
 /// 判断某个 Origin 是否允许访问管理面。
 ///
 /// 规则（任一命中即放行）：
 /// 1. `cors_origins` 里有 `*`
 /// 2. `cors_origins` 里精确列了这个 origin
-/// 3. **同主机任意端口**：站点在 :443、控制台在 :9100 是常态，
-///    而浏览器按 origin（协议+主机+端口）判跨域，不做这一条就等于
-///    "自己的站点调自己的 API 还要挨 CORS 拦"
+/// 3. 同源：主机与**端口**都一致（Host 头缺端口时按默认 80/443 判）。
+///    以前只比主机、忽略端口，"同主机任意端口"全放行——等于任何本地端口上的
+///    网页（或被攻破的同域服务）都能带着 Cookie 读管理面。跨端口场景
+///    （站点 :443 调控制台 :9100）必须显式写进 `cors_origins`。
 fn cors_allowed(list: &[String], origin: &str, req_host: Option<&str>) -> bool {
     if list.iter().any(|v| v.trim() == "*") {
         return true;
@@ -283,9 +324,18 @@ fn cors_allowed(list: &[String], origin: &str, req_host: Option<&str>) -> bool {
     if list.iter().any(|v| v.trim().trim_end_matches('/') == o) {
         return true;
     }
-    match (origin_host(o), req_host.and_then(origin_host)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
+    let (Some((oh, op)), Some((rh, rp))) = (
+        origin_host_port(o),
+        req_host.and_then(split_authority),
+    ) else {
+        return false;
+    };
+    if oh != rh {
+        return false;
+    }
+    match rp {
+        Some(p) => p == op,
+        None => op == 80 || op == 443,
     }
 }
 
@@ -471,10 +521,32 @@ async fn api_login(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    match st
-        .auth
-        .login(&cfg.admin, &req.username, &req.password, &req.totp, &ip, ua)
+    // Argon2 是几十到上百毫秒的同步 CPU 计算，直接在 async handler 里跑会把
+    // tokio worker 卡住；放到 blocking 线程池，错口令风暴也打不瘫网关。
+    let st_login = st.clone();
+    let admin_cfg = cfg.admin.clone();
+    let l_user = req.username.clone();
+    let l_pass = req.password.clone();
+    let l_totp = req.totp.clone();
+    let l_ip = ip.clone();
+    let l_ua = ua.to_string();
+    let login_res = match tokio::task::spawn_blocking(move || {
+        st_login
+            .auth
+            .login(&admin_cfg, &l_user, &l_pass, &l_totp, &l_ip, &l_ua)
+    })
+    .await
     {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "code": "internal", "error": "登录校验内部错误" })),
+            )
+                .into_response()
+        }
+    };
+    match login_res {
         Ok(token) => {
             let ttl = cfg.admin.session_ttl_secs;
             // Secure 标志：TLS 已启用 → 必加；管理面绑在非回环地址且没开 TLS → 也加
@@ -835,13 +907,23 @@ async fn api_ws(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
+    let cfg = st.snapshot().await;
     // 档一：WS 也关。直接拒绝升级，别让客户端以为连上了一个永远不会推数据的洞。
-    if !st.snapshot().await.delivery.websocket {
+    if !cfg.delivery.websocket {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "WebSocket 推送已关闭（delivery.websocket = false）",
         )
             .into_response();
+    }
+    // CSWSH：WebSocket 握手不受同源策略保护，必须自己校验 Origin。
+    // 浏览器跨站页面发起的握手会带 Origin；不在允许列表里就拒绝升级。
+    // 没有 Origin 的（curl/CLI 等非浏览器客户端）仍要过 Cookie 鉴权，不受这条限制。
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        if !cors_allowed(&cfg.admin.cors_origins, origin, host) {
+            return (StatusCode::FORBIDDEN, "WebSocket Origin 不被允许").into_response();
+        }
     }
     // 令牌在升级请求的 Cookie 里，握完手就拿不到了，先留住。
     // 会话列表要用它标出"当前这条"，否则每条都得靠猜。
@@ -2938,11 +3020,20 @@ mod cors_tests {
     use super::*;
 
     #[test]
-    fn same_host_any_port_is_allowed() {
-        // 站点 :443 与控制台 :9100 是不同 origin，但同主机——这是我们的主场景
-        assert!(cors_allowed(&[], "https://example.com", Some("example.com:9100")));
-        assert!(cors_allowed(&[], "https://example.com:8443", Some("example.com")));
-        assert!(cors_allowed(&[], "http://example.com", Some("example.com:9100")));
+    fn same_origin_is_allowed_but_other_ports_are_not() {
+        // 同源（同主机同端口）放行
+        assert!(cors_allowed(&[], "https://example.com:9100", Some("example.com:9100")));
+        assert!(cors_allowed(&[], "https://example.com", Some("example.com:443")));
+        assert!(cors_allowed(&[], "https://example.com", Some("example.com")));
+        assert!(cors_allowed(&[], "http://example.com", Some("example.com")));
+        // 同主机不同端口不再自动放行——必须显式写进 cors_origins
+        assert!(!cors_allowed(&[], "https://example.com", Some("example.com:9100")));
+        assert!(!cors_allowed(&[], "https://example.com:8443", Some("example.com")));
+        assert!(!cors_allowed(&[], "http://example.com", Some("example.com:9100")));
+        assert!(!cors_allowed(&[], "https://example.com:8443", Some("example.com:9100")));
+        // 显式列入后可跨端口
+        let list = vec!["https://example.com".to_string()];
+        assert!(cors_allowed(&list, "https://example.com", Some("example.com:9100")));
     }
 
     #[test]
@@ -2967,5 +3058,9 @@ mod cors_tests {
         assert_eq!(origin_host("https://[::1]:9100").as_deref(), Some("::1"));
         assert_eq!(origin_host("https://a.b:443/x").as_deref(), Some("a.b"));
         assert_eq!(origin_host("a.b").as_deref(), Some("a.b"));
+        assert_eq!(origin_host_port("https://[::1]:9100"), Some(("::1".to_string(), 9100)));
+        assert_eq!(origin_host_port("https://a.b/x"), Some(("a.b".to_string(), 443)));
+        assert_eq!(split_authority("[::1]:9100"), Some(("::1".to_string(), Some(9100))));
+        assert_eq!(split_authority("a.b"), Some(("a.b".to_string(), None)));
     }
 }

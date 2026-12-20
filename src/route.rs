@@ -121,6 +121,11 @@ pub fn path_matches(prefix: &str, path: &str) -> bool {
     if !path.starts_with(prefix) {
         return false;
     }
+    // 以 `/` 结尾的前缀本身就是边界：`/api/` 命中 `/api/`、`/api/v1`、`/api/x`。
+    // 以前还会检查 prefix 之后那个字节是不是 `/`，于是 `/api/` 只能命中它自己。
+    if prefix.ends_with('/') {
+        return true;
+    }
     // /api 命中 /api、/api/x，不命中 /apix
     matches!(path.as_bytes().get(prefix.len()), None | Some(b'/') | Some(b'?'))
 }
@@ -153,6 +158,12 @@ mod tests {
         assert!(path_matches("/api", "/api"));
         assert!(path_matches("/api", "/api/v1"));
         assert!(!path_matches("/api", "/apix"));
+        // 带尾斜杠的前缀必须继续匹配子路径
+        assert!(path_matches("/api/", "/api/"));
+        assert!(path_matches("/api/", "/api/v1"));
+        assert!(path_matches("/api/", "/api/v1/users"));
+        assert!(!path_matches("/api/", "/api"));
+        assert!(!path_matches("/api/", "/apix"));
     }
 
     #[test]

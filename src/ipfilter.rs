@@ -201,14 +201,16 @@ fn compile_rules(cfg: &IpFilterConfig, remote: &RemoteList) -> Vec<Rule> {
             });
         }
     }
-    // 远程条目排在本地之后：自己写的规则优先，远程订阅只能补充
+    // 远程条目排在本地之后：自己写的规则优先，远程订阅只能补充。
+    // 远程订阅一律按封禁（Deny）生效——以前用的是 src.action，而调用方传的是
+    // `default_action`（默认 allow）：黑名单模式下整份订阅名单反而全成了放行条目。
     for src in &remote.lists {
         for cidr in &src.cidrs {
             if let Some((net, prefix)) = parse_cidr(cidr) {
                 out.push(Rule {
                     net,
                     prefix,
-                    action: src.action,
+                    action: IpAction::Deny,
                     from: src.url.clone(),
                 });
             }
@@ -272,7 +274,8 @@ pub fn load_cache(data_dir: &Path) -> RemoteList {
         }
         out.lists.push(RemoteSource {
             url,
-            action: serde_json::from_value(item["action"].clone()).unwrap_or(IpAction::Deny),
+            // 旧缓存里可能存着 allow（历史 bug），一律按 Deny 读回
+            action: IpAction::Deny,
             cidrs: item["cidrs"]
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
@@ -447,7 +450,8 @@ pub async fn fetch_text(url: &str) -> anyhow::Result<String> {
 }
 
 /// 拉取全部远程名单。单个源失败不影响其它源。
-pub async fn refresh_remote(urls: &[String], action: IpAction) -> RemoteList {
+/// 远程名单语义就是"封禁名单"，动作固定 Deny，不跟 `default_action` 走。
+pub async fn refresh_remote(urls: &[String]) -> RemoteList {
     let mut out = RemoteList::default();
     for url in urls {
         let now = crate::storage::now_ms() / 1000;
@@ -456,7 +460,7 @@ pub async fn refresh_remote(urls: &[String], action: IpAction) -> RemoteList {
                 let (cidrs, bad) = parse_list(&text);
                 out.lists.push(RemoteSource {
                     url: url.clone(),
-                    action,
+                    action: IpAction::Deny,
                     cidrs,
                     bad,
                     fetched_at: now,
@@ -465,7 +469,7 @@ pub async fn refresh_remote(urls: &[String], action: IpAction) -> RemoteList {
             }
             Err(e) => out.lists.push(RemoteSource {
                 url: url.clone(),
-                action,
+                action: IpAction::Deny,
                 cidrs: Vec::new(),
                 bad: Vec::new(),
                 fetched_at: 0,
@@ -567,6 +571,22 @@ mod tests {
         let rt = Runtime::new();
         let d = rt.check(&c, 7, &remote, 1, "10.0.0.7".parse().unwrap());
         assert_eq!(d.action, IpAction::Allow, "本地 allow 要压住远程 deny");
+    }
+
+    #[test]
+    fn remote_sources_always_deny_even_in_blacklist_mode() {
+        // 黑名单模式 default_action = Allow 时，远程订阅名单仍必须是 Deny
+        let c = cfg(&[], IpAction::Allow);
+        let mut remote = RemoteList::default();
+        remote.lists.push(RemoteSource {
+            url: "https://example.com/block.txt".into(),
+            action: IpAction::Allow, // 旧缓存/错误来源
+            cidrs: vec!["203.0.113.0/24".into()],
+            ..Default::default()
+        });
+        let rt = Runtime::new();
+        let d = rt.check(&c, 9, &remote, 1, "203.0.113.5".parse().unwrap());
+        assert_eq!(d.action, IpAction::Deny, "远程名单必须封禁，不能套用 default_action");
     }
 
     #[test]

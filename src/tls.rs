@@ -464,11 +464,24 @@ fn build_config_with_resolver(
     } else {
         TLS12_AND_13
     };
-    Ok(RustlsConfig::builder_with_provider(provider_for(cfg))
+    let mut server = RustlsConfig::builder_with_provider(provider_for(cfg))
         .with_protocol_versions(versions)
         .context("协议版本配置失败")?
         .with_no_client_auth()
-        .with_cert_resolver(resolver))
+        .with_cert_resolver(resolver);
+    // 生产路径（SNI 多证书 + 单证书都走这里）同样要装 ALPN 与会话复用配置：
+    // 漏了 ALPN，TLS 上 h2/gRPC 协商不到，浏览器和 gRPC 客户端会退回 http/1.1 或直接失败；
+    // 漏了 session_storage/send_tls13_tickets，session_cache_size/session_tickets 配置形同虚设。
+    apply_http_session_knobs(&mut server, cfg);
+    Ok(server)
+}
+
+/// ALPN（h2 + http/1.1）与会话复用参数：两条构建路径共用，避免再次一边有一边没有。
+fn apply_http_session_knobs(server: &mut RustlsConfig, cfg: &TlsConfig) {
+    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    server.session_storage =
+        tokio_rustls::rustls::server::ServerSessionMemoryCache::new(cfg.session_cache_size);
+    server.send_tls13_tickets = if cfg.session_tickets { 2 } else { 0 };
 }
 
 fn build_config(cfg: &TlsConfig, cert_pem: &str, key_pem: &str) -> Result<RustlsConfig> {
@@ -494,17 +507,9 @@ fn build_config(cfg: &TlsConfig, cert_pem: &str, key_pem: &str) -> Result<Rustls
         .with_single_cert(certs, key)
         .context("装载证书失败")?;
 
-    // 只允许 HTTP/1.1 与 h2，别把 ALPN 交给默认值
-    server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-    // 会话复用显式配置，不依赖 rustls 默认值：
-    // 默认值改了（或某天被裁剪）会悄悄退化成"每次完整握手"，性能掉一截还没日志。
-    // TLS 1.2 会话缓存条数；0 = 关闭恢复
-    server.session_storage =
-        tokio_rustls::rustls::server::ServerSessionMemoryCache::new(cfg.session_cache_size);
-    // TLS 1.3 会话票据开关：rustls 用"发送票据数量"表达，0 = 关。
-    // 默认发 2 张，够客户端连开多条连接时各自恢复。
-    server.send_tls13_tickets = if cfg.session_tickets { 2 } else { 0 };
+    // 只允许 HTTP/1.1 与 h2，别把 ALPN 交给默认值；
+    // 会话复用显式配置（默认值改了或某天被裁剪会悄悄退化成每次完整握手）
+    apply_http_session_knobs(&mut server, cfg);
 
     Ok(server)
 }
@@ -1309,6 +1314,31 @@ mod tests {
         let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
         assert!(!m.self_signed);
         assert!(m.degraded.is_none());
+        // 生产 acceptor 必须带 ALPN（h2 + http/1.1），否则 TLS 上 gRPC/h2 协商失败
+        assert_eq!(
+            m.acceptor.config().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "build_acceptor 必须设置 ALPN"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_resumption_flags_apply_to_production_acceptor() {
+        let dir = tmpdir("prod-session");
+        let (cert, key) = test_pair(&["prod.example.com"]);
+        std::fs::write(dir.join("c.pem"), &cert).unwrap();
+        std::fs::write(dir.join("k.pem"), &key).unwrap();
+        let mut cfg = TlsConfig::default();
+        cfg.enabled = true;
+        cfg.cert = dir.join("c.pem").display().to_string();
+        cfg.key = dir.join("k.pem").display().to_string();
+        cfg.session_tickets = false;
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        assert_eq!(m.acceptor.config().send_tls13_tickets, 0);
+        cfg.session_tickets = true;
+        let m = build_acceptor(&cfg, &dir, &dir, &[]).unwrap();
+        assert_eq!(m.acceptor.config().send_tls13_tickets, 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 

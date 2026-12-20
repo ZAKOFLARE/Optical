@@ -44,16 +44,17 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 28 | 分析页 | 流量曲线 + 排行榜独立成页（概览只留 KPI）；左侧四个指标条带 sparkline、点一下切主曲线；底部三张 mini 排行卡（首张跟随当前维度）。排行榜 Top 5/10/20/50/100/200 或**全部**（`limit=0` 真的不截断，表格内部滚动、表头 sticky）。换视角时有加载遮罩，8 秒兜底收起 | ✅ |
 | 29 | 概览增强 | 状态码分布 / 缓存命中两个环形图 + 本进程内存、CPU、线程、运行时长（Linux 读 /proc，macOS 走 ps，Windows 用 GetProcessMemoryInfo/GetProcessTimes，读不到显示「—」） | ✅ |
 | 30 | WS 承载配置 | 配置版本号变化时 WS 直接推 `rev` + 完整 `config`，别的会话改完规则/路由这边不用刷新就能看到；本页正在编辑时不覆盖，保存后自动同步 | ✅ |
-| 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、内存文件缓存（LRU + 64 MiB 字节预算，identity/gzip/br 分变体）、gzip/brotli 压缩（站点级 inherit/off/gzip/br/both）、边缘缓存 s-maxage、请求方法白名单（`allow_methods`，默认只放 GET/HEAD，可开 POST/PUT 或 WebDAV 动词）、站点级 Server 头、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
-| 32 | 动态项目 | `[[apps]]`：Go/Rust/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避；Rust 空入口默认 `cargo run --release`），端口映射到 host+path_prefix（**一个应用支持多个 hostname**，展开为多条同名合成路由，校验不再误报重名），CORS（预检 + 真实响应，支持 *.example.com 通配，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502；配置项与占位符中英全量翻译；未保存草稿点启停会被拦下并高亮「保存」按钮（守护同理） | ✅ |
+| 31 | 静态站点 | `[[sites]]`：host → 目录直出，ETag/304、SPA 回退、内存文件缓存（LRU + 64 MiB 字节预算，identity/gzip/br 分变体）、gzip/brotli 压缩（站点级 inherit/off/gzip/br/both）、边缘缓存 s-maxage、请求方法白名单（`allow_methods`，默认只放 GET/HEAD，可开 POST/PUT 或 WebDAV 动词；只对站点内真实存在的文件生效，非站点路径如 `/api/*` 的 POST 交回路由/上游，不再 405）、站点级 Server 头、额外响应头；路径解码后逐段校验 + canonicalize 防穿越；未命中继续走路由（等价 try_files） | ✅ |
+| 32 | 动态项目 | `[[apps]]`：Go/Rust/PHP/Java/Python/.NET/Node 由网关拉起并守护（autostart / 崩溃重启 / 退避；Rust 空入口默认 `cargo run --release`），端口映射到 host+path_prefix（**一个应用支持多个 hostname**，展开为多条同名合成路由，校验不再误报重名），CORS（预检 + 真实响应，支持 *.example.com 通配且按 `.` 边界匹配——notexample.com / evil-example.com 不再误放，credentials 与 `*` 互斥），启停/重启/日志尾巴走管理面；停了的服务返回 503 而不是 502；配置项与占位符中英全量翻译；未保存草稿点启停会被拦下并高亮「保存」按钮（守护同理） | ✅ |
 | 33 | 端口放行 | 单独一页：端口 = "包能不能进内核栈"，与 URL/域名规则分开；按监听端口自动推导，幂等写入 nft / iptables / ufw（只 ACCEPT 不 DROP），配置保存后自动重放 | ✅ |
 | 34 | SSL / 密钥交换 | 自签证书带真实 SAN（`tls.san` + 域名），可一键重签；外部 cert/key 不会被覆盖；`tls.http_redirect` 全局 301；证书页展示来源/SAN/到期时间/生效的密钥交换组；**后量子混合密钥交换**（`tls.key_exchange`）：默认 `X25519MLKEM768 → X25519 → secp256r1 → secp384r1`，可切 `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / 纯 `MLKEM768/1024`，TCP 与 QUIC 同序 | ✅ |
 | 35 | 内存回收 | 统计桶回收复用 + 裁剪迟滞；静态文件缓存 LRU + 字节预算（64 MiB / 4096 条，单文件 ≤1 MiB）；按 `server.heap_trim_secs`（默认 5 秒）高频轻扫归还空闲页 | ✅ |
-| 36 | Cloudflare Turnstile（旋转门） | 按 host 分组（site_key/secret_key），未过验证弹挑战页、过测发 HttpOnly 会话 cookie（TTL 可配）；bypass 规则放行探针/API；挑战页与验证响应 no-store + Vary 防缓存串味 | ✅ |
+| 36 | Cloudflare Turnstile（旋转门） | 按 host 分组（site_key/secret_key），host 归一化后匹配（`Host: 站点:端口` 不再绕过），未过验证弹挑战页、过测发 HttpOnly 会话 cookie（TTL 可配）；bypass 规则放行探针/API；挑战页与验证响应 no-store + Vary 防缓存串味 | ✅ |
 | 37 | 管理面 TLS | `admin.tls = auto/on/off`：非回环 + 未开 `tls.enabled` 时自动签自签证书把管理面挂到 HTTPS（宝塔式兜底），会话 cookie 的 Secure 跟实际协议走，不再出现"强制 Secure 导致明文 http 永远登不进去" | ✅ |
 | 39 | 端口转发（L4 反代） | `[[forwards]]`：TCP / UDP / both 原始字节转发（监听 IP:端口 → 目标 host:端口），不经过 HTTP 管线/WAF/规则/缓存；独立任务按配置指纹热对齐（2 秒内生效、删除即停、绑定失败显示原因并每 3 秒重试）；每项统计连接数/活跃数/上下行字节；`/api/forwards`、WS 查询、快照推送、`/api/health` 不受影响；WebUI 在「路由」页下方 | ✅ |
 | 40 | 外观增强 | 个性化资源默认 gzip（`appearance.gzip` 可关，SVG/CSS 等文本资源生效，已压缩位图不再二次压）；支持上传/编辑**自定义 CSS**（`branding/custom.css`，≤512 KB，`/api/branding/css` 外链注入，保存即生效、自动启用外观） | ✅ |
 | 41 | 排行榜导出扩展 | 导出 CSV / TXT 可选「详细数据」或「仅列表（一行一个 key，无表头无 BOM）」——列表可直接粘进 IP 黑白名单导入框 | ✅ |
+| 44 | 安全与正确性修复（0.3.79） | ① WAF Cookie 压缩比方向纠正（正常压缩不再 403，炸弹真拦，顶到 64 KiB 也算）② chunked/无 Content-Length 请求体纳入 WAF 检查与 `max_body_bytes` 闸门 ③ Turnstile 归一化 Host 去端口 ④ 静态站点方法白名单只对真实文件生效 ⑤ 远程 IP 订阅固定按封禁生效 ⑥ 管理面 CORS 同源需同端口 + `/api/ws` 校验 Origin ⑦ 登录限速按 IP 原子预占、错用户名不跑 Argon2、Argon2 移出 async 线程 ⑧ TLS 生产 acceptor 补 ALPN(h2/http1.1) 与会话复用配置 ⑨ App CORS `*.example.com` 按 `.` 边界 ⑩ 守护降权先 `initgroups` 清附属组 + App 崩溃退避真暂停 5 秒 ⑪ 路由 `path_prefix` 以 `/` 结尾可匹配子路径 ⑫ 共享缓存补齐 Vary/Cookie/max-age=0/Content-Encoding 否决，命中时照常压缩 | ✅ |
 | 42 | CLI 与实例定位修复 | `optical install` 写 `optical.conf` 指针（PATH 副本不再把 `passwd` 写进 cwd 影子配置 → 改了密码仍 401）；配置解析顺序加指针与 `/opt/Optical/optical.toml` 兜底；pid 文件在 bind 成功后才写、退出只删自己的；systemd 托管实例的 `stop/start/restart` 自动走 `systemctl` 并等健康；pid 文件失效时按 `--config`/cwd 在 `/proc` 精确找回同配置实例 | ✅ |
 | 43 | 全局检索对齐 | 输入框与「跳过去」按钮统一 34px 高、左右内边距与卡片头对齐（14px，移动端 12px），计数区固定宽度防跳动；空查询不再重复右上角提示 | ✅ |
 | 38 | 进程守护（Supervisor 式） | `[[daemons]]`：单一二进制托管，不映射端口；启动用户（Unix getpwnam_r + uid/gid，连同 HOME/USER）、运行目录、启动命令、进程数量（1..64，每份注入 PROCESS_NUM/PROCESS_COUNT）、环境变量（KEY=VALUE）、自动重启、自动启动；独立进程组 SIGTERM→SIGKILL 收尾；`/api/daemons` 与 `/api/daemons/{name}/{start,stop,restart}`、WS `daemon.*`、快照推送与日志尾巴；WebUI 在「应用」页下半部分，开关样式向 Supervisor 看齐 | ✅ |
@@ -258,9 +259,10 @@ optical setup --no-webui-ssl      # 直接关掉 WebUI 的 HTTPS（admin.tls = o
 
 ### 管理面 CORS
 
-`admin.cors_origins` 默认空 = **只放行同主机的任意端口**。
-站点在 `example.com:443`、控制台在 `example.com:9100`，浏览器按端口判跨域，
-不放行的话页面里的 fetch 直接被拦。要别的来源就列出来，`*` 全放行。
+`admin.cors_origins` 默认空 = **只放行同源（主机 + 端口都一致，Host 缺端口按默认 80/443 判）**。
+跨端口场景（站点 `example.com:443` 调控制台 `example.com:9100`）必须把 origin 显式写进列表，
+`*` 全放行。只比主机、忽略端口等于任何本地端口的页面都能带 Cookie 读管理面。
+`/api/ws` 握手同样校验 `Origin`（无 Origin 的 CLI 客户端不受此限，仍需 Cookie 鉴权）。
 预检（OPTIONS）在最外层处理，不进鉴权——预检不带 Cookie，进鉴权只会拿到 401。
 
 ### WebUI 也要 HTTP/3
@@ -303,12 +305,15 @@ Unix 写进 `~/.bashrc`/`~/.zshrc`，Windows 只改用户 PATH（用 `[Environme
 - 1~3 分是弱信号：空 UA、URL 超长、注释符，需要叠加才触发。
 - `mode = "monitor"` 时只记录不拦，用于上线前的灰度验证。
 
-**body 检查窗口**：只有 `Content-Length` 存在且 ≤ `server.max_inspect_bytes`（默认 8192）时才缓冲检查；
-chunked 或超限请求直接跳过并计入 `waf_skipped`。
-理由——把大文件上传整体缓冲进内存是网关自杀行为，宁可漏检也不做。
+**body 检查窗口**：`server.max_inspect_bytes`（默认 8192）以内读满交给 WAF；有 `Content-Length`
+且超窗口的流式透传并计入 `waf_skipped`。**没有 `Content-Length`（chunked / HTTP2 流式）的请求也要读**：
+先读到 `max(检查窗口, max_body_bytes)`，边读边执行 `max_body_bytes` 闸门（超限立刻 413），
+超过检查窗口但未超闸门则带着已读前缀继续流式转发（不计漏检）。以前这类请求直接透传，
+WAF body 检查与体积闸门全被绕开。
 
 **cookie 压缩比**：cookie 值若是 base64 编码的 gzip/zlib，会用 `flate2` 真解压（**上限 64 KiB**），
-解压比低于 `cookie_compression_ratio` 判定为压缩炸弹。解压有硬上限，不会被炸弹反噬。
+解压比（解压后/原始）**高于** `cookie_compression_ratio` 或解压顶到 64 KiB 上限即判定为压缩炸弹。
+解压有硬上限，不会被炸弹反噬。
 
 ---
 
@@ -343,8 +348,13 @@ chunked 或超限请求直接跳过并计入 `waf_skipped`。
 响应头 `x-optical-backend` 和 `x-optical-lb` 直接给出本次实际后端与策略，排查不用猜。
 
 **缓存**：GET/HEAD + 可缓存扩展名 + 可缓存状态码才进缓存，TTL 过期，字节/条数双限额 LRU 淘汰。
-缓存键含 host/path/query/accept-encoding，避免压缩内容串味。响应头 `x-optical-cache: HIT|MISS|BYPASS`
-可现场验证。只有 ≤ `max_bytes/4` 的响应才缓存（超过就流式直传，不为了缓存牺牲转发）。
+共享缓存只存**未压缩原文**，缓存键含 host/path/query/规则自定义 key（不含 Accept-Encoding）——
+命中时按本次请求的 `Accept-Encoding` 现场协商压缩，不会出现"缓存命中就不压缩"，
+也不会把 gzip 响应发给不支持它的客户端。下列请求/响应一律绕开共享缓存：
+带 Authorization 或 Cookie 的请求、请求/响应 `Cache-Control` 含 `no-store`/`no-cache`/`private`/`max-age=0`、
+响应带 `Set-Cookie` 或 `Content-Encoding`（上游已压过）、以及按 `Accept-Encoding` 以外的字段 `Vary`
+（`Vary: Origin` 等缓存键里没有的维度）。响应头 `x-optical-cache: HIT|MISS|BYPASS` 可现场验证。
+只有 ≤ `max_bytes/4` 的响应才缓存（超过就流式直传，不为了缓存牺牲转发）。
 
 **静态站点文件缓存**：`[[sites]]` 的静态文件按 mtime+size 失效，命中后零文件 IO（跳过 canonicalize/read，
 高并发下不再打满 tokio blocking 池）。淘汰是真 LRU（按命中时间）+ 64 MiB 字节预算，单文件 ≤1 MiB；

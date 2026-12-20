@@ -265,14 +265,21 @@ fn check_dos(cfg: &crate::config::DosConfig, req: &RequestView<'_>, out: &mut Ve
                 });
             }
             if let Some((raw_size, expanded, ratio)) = cookie_compression(value) {
-                if ratio < cfg.cookie_compression_ratio as f64 {
+                // 两个条件都算炸弹：解压后/原始 超过配置阈值，或解压直接顶到 64 KiB 上限。
+                // 后者专治"压缩率高但还没到阈值、体积已经炸了"的样本。
+                if ratio > cfg.cookie_compression_ratio as f64 || expanded > COOKIE_DECOMP_LIMIT {
                     out.push(Finding {
                         family: "dos",
                         rule: "dos-cookie-compression",
                         severity: 5,
                         detail: format!(
-                            "Cookie {name} 压缩比异常：{raw_size}B → {expanded}B（比值 {ratio:.1} < {}）",
-                            cfg.cookie_compression_ratio
+                            "Cookie {name} 压缩炸弹：{raw_size}B → {expanded}B（比值 {ratio:.1}，阈值 {}）{}",
+                            cfg.cookie_compression_ratio,
+                            if expanded > COOKIE_DECOMP_LIMIT {
+                                "，超过 64 KiB 解压上限"
+                            } else {
+                                ""
+                            }
                         ),
                     });
                 }
@@ -313,10 +320,13 @@ fn check_dos(cfg: &crate::config::DosConfig, req: &RequestView<'_>, out: &mut Ve
     }
 }
 
+/// cookie 解压硬上限：读到 64 KiB + 1 字节就停，防止把网关自己撑爆。
+const COOKIE_DECOMP_LIMIT: usize = 64 * 1024;
+
 /// 识别 base64(gzip/zlib) 的 cookie 并试解压，返回 (原始字节, 解压后字节, 压缩比)。
-/// 解压上限 64 KiB，超出即认为命中炸弹，避免把网关自己撑爆。
+/// 解压上限 64 KiB；调用方把"超过阈值或顶到上限"都判为压缩炸弹。
 fn cookie_compression(value: &str) -> Option<(usize, usize, f64)> {
-    const LIMIT: usize = 64 * 1024;
+    const LIMIT: usize = COOKIE_DECOMP_LIMIT;
     let v = value.trim_matches('"');
     if v.len() < 24 {
         return None;
@@ -341,6 +351,9 @@ fn cookie_compression(value: &str) -> Option<(usize, usize, f64)> {
     if n == 0 {
         return None;
     }
+    // 比值 = 解压后字节 / 原始字节：越大越像压缩炸弹（40 倍以上直接判）。
+    // 以前判的是 ratio < 阈值，方向反了——正常压缩 cookie（1~3 倍）被 403，
+    // 真正几十上百倍的炸弹反倒放行。
     let ratio = n as f64 / raw.len() as f64;
     Some((raw.len(), n, ratio))
 }
@@ -1105,6 +1118,53 @@ mod tests {
         let r = inspect(&cfg(), &BolaTracker::default(), &view(&m, "/upload", None, &h, None));
         assert!(r.findings.iter().any(|f| f.rule == "dos-body-size"));
         assert_eq!(block_status(r.top_rule), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn cookie_compression_flags_bombs_not_normal_compressed_cookies() {
+        use base64::Engine as _;
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let gzip_b64 = |plain: &[u8], level: Compression| {
+            let mut enc = GzEncoder::new(Vec::new(), level);
+            enc.write_all(plain).unwrap();
+            base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap())
+        };
+        let inspect_cookie = |val: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                http::header::COOKIE,
+                HeaderValue::from_str(&format!("s={val}")).unwrap(),
+            );
+            let m = Method::GET;
+            inspect(&cfg(), &BolaTracker::default(), &view(&m, "/", None, &h, None))
+        };
+
+        // 正常压缩 cookie：内容信息量高，解压/原始比只有几倍，不能误杀
+        let normal = br#"{"session":"8f2a9c1b","user":"alice","roles":["admin","ops"],"exp":1766200000,"nonce":"q8w4e2r1t6y7"}"#;
+        let normal = [normal.as_slice(), normal.as_slice()].concat();
+        let gz = gzip_b64(&normal, Compression::default());
+        let (raw, expanded, ratio) = cookie_compression(&gz).unwrap();
+        assert!(raw < expanded);
+        assert!(ratio < 40.0, "普通压缩 cookie 比值不该超阈值: {ratio}");
+        let r = inspect_cookie(&gz);
+        assert!(
+            !r.findings.iter().any(|f| f.rule == "dos-cookie-compression"),
+            "正常压缩 cookie 被误杀: {:?}",
+            r.findings
+        );
+
+        // 压缩炸弹：200 KiB 同字节压成几百字节，解压顶到 64 KiB 上限
+        let zeros = vec![b'A'; 200 * 1024];
+        let bomb = gzip_b64(&zeros, Compression::best());
+        let r = inspect_cookie(&bomb);
+        assert!(
+            r.findings.iter().any(|f| f.rule == "dos-cookie-compression"),
+            "压缩炸弹必须命中 dos-cookie-compression: {:?}",
+            r.findings
+        );
     }
 
     #[test]

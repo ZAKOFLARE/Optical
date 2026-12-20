@@ -38,6 +38,60 @@ use tokio::net::{TcpListener, TcpStream};
 pub type ProxyBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 pub type HttpClient = Client<HttpConnector, ProxyBody>;
 
+/// 已读前缀 + 剩余流。用于无 Content-Length 的请求：为了执行体积闸门/WAF 检查
+/// 先读了一段 body，超出检查窗口后把"已读部分 + 未读的 body 流"原样接起来转发。
+/// body 泛型（h1/h2 的 Incoming、QUIC 的自定义 body）所以这里也保持泛型。
+struct PrefixedBody<B> {
+    prefix: Option<Bytes>,
+    rest: B,
+}
+
+impl<B> HttpBody for PrefixedBody<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(p) = self.prefix.take() {
+            if !p.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(p))));
+            }
+        }
+        match Pin::new(&mut self.rest).poll_frame(cx) {
+            Poll::Ready(Some(Ok(f))) => Poll::Ready(Some(Ok(f))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix
+            .as_ref()
+            .map(|b| b.is_empty())
+            .unwrap_or(true)
+            && self.rest.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut h = self.rest.size_hint();
+        if let Some(p) = &self.prefix {
+            let add = p.len() as u64;
+            h.set_lower(h.lower().saturating_add(add));
+            if let Some(u) = h.upper() {
+                h.set_upper(u.saturating_add(add));
+            }
+        }
+        h
+    }
+}
+
 const HOP_BY_HOP: [&str; 9] = [
     "connection",
     "keep-alive",
@@ -362,12 +416,12 @@ where
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let content_length = parts
+    let has_cl: Option<usize> = parts
         .headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
+        .and_then(|s| s.parse::<usize>().ok());
+    let content_length = has_cl.unwrap_or(0);
     // 入向带宽 = 请求头字节（近似）+ 请求体字节；只算 Content-Length 会让 GET 永远是 0
     let header_bytes: usize = parts
         .headers
@@ -498,30 +552,54 @@ where
     };
 
     // ---- DoS 体积闸门（读 body 之前就拦）----
-    if cfg.waf.enabled && cfg.waf.dos.enabled && cfg.waf.dos.max_body_bytes > 0
-        && content_length > cfg.waf.dos.max_body_bytes
-    {
-        state.metrics.waf_blocks.fetch_add(1, Ordering::Relaxed);
-        state.record_rule_hit("dos-body-size");
-        note!(413);
-        state.audit.push(
-            &cfg.storage,
-            crate::storage::AuditEntry {
-                ts_ms: crate::storage::now_ms(),
-                kind: "waf.block".into(),
-                detail: format!("Content-Length {content_length} 超过上限 {}", cfg.waf.dos.max_body_bytes),
-                identity: ip_str.clone(),
-                path: path.clone(),
-                rule: "dos-body-size".into(),
-            },
-        );
-        return error_response(&state, &cfg, StatusCode::PAYLOAD_TOO_LARGE, "请求体过大，已被 Optical 拦截", Some("dos-body-size"));
+    let body_gate = if cfg.waf.enabled && cfg.waf.dos.enabled && cfg.waf.dos.max_body_bytes > 0 {
+        Some(cfg.waf.dos.max_body_bytes)
+    } else {
+        None
+    };
+    // 413 出口只有一处：Content-Length 已超限、chunked 边读边超限共用
+    macro_rules! reject_body_size {
+        ($detail:expr) => {{
+            state.metrics.waf_blocks.fetch_add(1, Ordering::Relaxed);
+            state.record_rule_hit("dos-body-size");
+            note!(413);
+            state.audit.push(
+                &cfg.storage,
+                crate::storage::AuditEntry {
+                    ts_ms: crate::storage::now_ms(),
+                    kind: "waf.block".into(),
+                    detail: $detail,
+                    identity: ip_str.clone(),
+                    path: path.clone(),
+                    rule: "dos-body-size".into(),
+                },
+            );
+            return error_response(
+                &state,
+                &cfg,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "请求体过大，已被 Optical 拦截",
+                Some("dos-body-size"),
+            );
+        }};
+    }
+    if let (Some(cl), Some(gate)) = (has_cl, body_gate) {
+        if cl > gate {
+            reject_body_size!(format!("Content-Length {cl} 超过上限 {gate}"));
+        }
     }
 
     // ---- body 检查窗口 ----
+    // - 有 Content-Length 且在窗口内：读满交给 WAF；超窗口照旧流式透传；
+    // - 没有 Content-Length（chunked / HTTP2 无 CL）：先读一段（上限取
+    //   max(检查窗口, 体积闸门)），边读边执行 max_body_bytes，超过检查窗口就停止
+    //   缓冲、带着已读前缀继续流式转发。以前这类请求直接透传，WAF body 检查与
+    //   max_body_bytes 闸门全被绕开——chunked 一挂就什么都不查了。
     let inspect_limit = cfg.server.max_inspect_bytes;
-    let can_buffer = content_length > 0 && content_length <= inspect_limit && !is_ws;
-    let (body_bytes, forward_body): (Option<Bytes>, ProxyBody) = if can_buffer {
+    let mut body_over_window = false;
+    let (body_bytes, forward_body): (Option<Bytes>, ProxyBody) = if !is_ws
+        && has_cl.is_some_and(|cl| cl > 0 && cl <= inspect_limit)
+    {
         match http_body_util::Limited::new(incoming, inspect_limit).collect().await {
             Ok(c) => {
                 let b = c.to_bytes();
@@ -533,16 +611,74 @@ where
                 return error_response(&state, &cfg, StatusCode::BAD_REQUEST, "请求体读取失败", None);
             }
         }
-    } else {
-        if content_length > inspect_limit && inspect_limit != 0 {
-            state.metrics.waf_skipped.fetch_add(1, Ordering::Relaxed);
+    } else if !is_ws && has_cl.is_none() && inspect_limit.max(body_gate.unwrap_or(0)) > 0 {
+        let mut incoming = incoming;
+        let mut buf = bytes::BytesMut::new();
+        let mut complete = true;
+        while let Some(frame) = incoming.frame().await {
+            match frame {
+                Ok(f) => {
+                    let Ok(d) = f.into_data() else { continue };
+                    if d.is_empty() {
+                        continue;
+                    }
+                    buf.extend_from_slice(&d);
+                    // 闸门优先：一旦超限立刻 413，不再接着读
+                    if let Some(gate) = body_gate {
+                        if buf.len() > gate {
+                            reject_body_size!(format!(
+                                "无 Content-Length 请求体超过上限 {gate}（已读 {}B）",
+                                buf.len()
+                            ));
+                        }
+                    }
+                    // 有体积闸门时要继续读到"超限(413)"或"流结束"，否则像以前那样
+                    // 一过检查窗口就 break，后面的 30KB 全成漏网之鱼、闸门形同虚设。
+                    // 没有闸门时才在超出检查窗口后立即停读、带前缀流式转发。
+                    if body_gate.is_none() && buf.len() > inspect_limit {
+                        complete = false;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    state.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                    return error_response(&state, &cfg, StatusCode::BAD_REQUEST, "请求体读取失败", None);
+                }
+            }
         }
-        (None, {
+        state.metrics.bytes_in.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        let bytes = buf.freeze();
+        if complete && (inspect_limit == 0 || bytes.len() <= inspect_limit) {
+            let inspected = (inspect_limit != 0).then(|| bytes.clone());
+            (
+                inspected,
+                Full::new(bytes).map_err(|never| match never {}).boxed(),
+            )
+        } else {
+            body_over_window = true;
+            (
+                None,
+                PrefixedBody {
+                    prefix: Some(bytes),
+                    rest: incoming,
+                }
+                .boxed(),
+            )
+        }
+    } else {
+        if !is_ws && inspect_limit != 0 && has_cl.is_some_and(|cl| cl > inspect_limit) {
+            body_over_window = true;
+        }
+        (
+            None,
             incoming
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
-                .boxed()
-        })
+                .boxed(),
+        )
     };
+    if body_over_window {
+        state.metrics.waf_skipped.fetch_add(1, Ordering::Relaxed);
+    }
 
     // ---- Cloudflare Turnstile（旋转门）----
     // 按 host 精确拦截，优先级高于 WAF/规则：没通过验证的请求根本不该进入后续链路。
@@ -1030,40 +1166,105 @@ where
     }
 
     // ---- 缓存查找 ----
-    let enc = parts
-        .headers
-        .get(http::header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("-");
-    // 规则可以自定义 cache key（比如按客户端分组、忽略某个查询参数）
+    // 规则可以自定义 cache key（比如按客户端分组、忽略某个查询参数）。
+    // 共享缓存里统一存"未压缩原文"：Accept-Encoding 不进缓存键，压缩在命中时按
+    // 本次请求协商（见下面命中分支），既不会把 gzip 响应发给不支持它的客户端，
+    // 也不会出现"缓存命中就不压缩"。
     let cache_key = match &act.cache_key {
-        Some(tpl) if !tpl.is_empty() => {
-            format!("rule:{}#{enc}", crate::rules::expand(tpl, &vars))
-        }
-        _ => format!(
-            "{}#{}",
-            crate::cache::ResponseCache::key(&parts.method, original_host.as_deref(), &path, query.as_deref()),
-            enc
+        Some(tpl) if !tpl.is_empty() => format!("rule:{}", crate::rules::expand(tpl, &vars)),
+        _ => crate::cache::ResponseCache::key(
+            &parts.method,
+            original_host.as_deref(),
+            &path,
+            query.as_deref(),
         ),
     };
     // 安全：带 Authorization 的请求一律绕开共享缓存——查找和写入都绕。
     // 缓存键里不含鉴权信息，一旦缓存了，后续任何匿名请求都能拿到这份私有内容；
-    // 反过来，已鉴权的请求也不该拿匿名内容顶包。两个方向都得断。
+    // 反过来，已鉴权的请求也不该拿匿名内容顶包。带 Cookie 的请求同理（响应可能
+    // 因人而异）；显式要求不走缓存（no-cache / no-store / max-age=0）的也照办。
     let req_authed = parts.headers.contains_key(http::header::AUTHORIZATION);
+    let req_has_cookie = parts.headers.contains_key(http::header::COOKIE);
+    let req_cc_lc = parts
+        .headers
+        .get(http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let req_no_cache = req_cc_lc.contains("no-cache")
+        || req_cc_lc.contains("no-store")
+        || req_cc_lc
+            .split(',')
+            .any(|d| d.trim().strip_prefix("max-age=").map(|v| v.trim() == "0").unwrap_or(false));
     let cache_ok = act.cache_ttl_secs != Some(0)
         && (parts.method == Method::GET || parts.method == Method::HEAD)
         && cfg.cache_allowed(route.as_ref())
         && is_cacheable_path(&path, &cfg.cache.cacheable_exts)
-        && !req_authed;
+        && !req_authed
+        && !req_has_cookie
+        && !req_no_cache;
+
+    // 规则级压缩覆盖（gzip/brotli）：缓存命中与回源响应共用同一份决策
+    let compression = if act.gzip.is_some() || act.brotli.is_some() {
+        let mut c = cfg.compression.clone();
+        if let Some(v) = act.gzip {
+            c.gzip = v;
+        }
+        if let Some(v) = act.brotli {
+            c.brotli = v;
+        }
+        c
+    } else {
+        cfg.compression.clone()
+    };
+    let req_accept_enc = parts
+        .headers
+        .get(http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
 
     if cache_ok {
         if let Some((status, headers, body)) = state.cache.lookup(&cache_key) {
+            let mut hm = headers;
+            let mut out_body = body;
+            // 命中同样按本次请求的 Accept-Encoding 压缩：存的是原文，
+            // 以前命中直接原样返回，等于缓存越热、带宽越费。
+            let hit_enc = crate::compress::negotiate(&req_accept_enc, &compression);
+            let hit_ct = hm
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let hit_compress = hit_enc.is_some()
+                && crate::compress::should_compress(
+                    &compression,
+                    status.as_u16(),
+                    hit_ct.as_deref(),
+                    Some(out_body.len() as u64),
+                    hm.contains_key(http::header::CONTENT_ENCODING),
+                );
+            if let (Some(e), true) = (hit_enc, hit_compress) {
+                if let Ok(z) = crate::compress::encode(e, &out_body, compression.level) {
+                    if z.len() < out_body.len() {
+                        hm.remove(http::header::CONTENT_LENGTH);
+                        hm.remove(http::header::ETAG);
+                        if let Ok(v) = HeaderValue::from_str(e.as_str()) {
+                            hm.insert(http::header::CONTENT_ENCODING, v);
+                        }
+                        append_vary(&mut hm, "accept-encoding");
+                        state
+                            .metrics
+                            .bytes_saved
+                            .fetch_add((out_body.len() - z.len()) as u64, Ordering::Relaxed);
+                        out_body = Bytes::from(z);
+                    }
+                }
+            }
             state.metrics.cache_hit.fetch_add(1, Ordering::Relaxed);
             state
                 .metrics
                 .bytes_out
-                .fetch_add(body.len() as u64, Ordering::Relaxed);
-            let mut hm = headers;
+                .fetch_add(out_body.len() as u64, Ordering::Relaxed);
             if cfg.expose_debug_headers() {
                 hm.insert(HeaderName::from_static("x-optical-cache"), HeaderValue::from_static("HIT"));
                 if let Ok(v) = HeaderValue::from_str(route_label.as_str()) {
@@ -1085,7 +1286,7 @@ where
             );
             let mut hit_resp = Response::builder()
                 .status(status)
-                .body(Full::new(body).map_err(|never| match never {}).boxed())
+                .body(Full::new(out_body).map_err(|never| match never {}).boxed())
                 .map(|mut r| {
                     *r.headers_mut() = hm;
                     r
@@ -1364,8 +1565,13 @@ where
     // 安全否决（issue #5）：下面这几类响应一旦进共享缓存，命中时会把整套响应头
     // 原样回放给下一个用户——包括 Set-Cookie，等于把别人的会话直接发出去。
     //   a) 响应带 Set-Cookie
-    //   b) 响应 Cache-Control 含 no-store / no-cache / private
-    //   c) 请求带 Authorization
+    //   b) 响应 Cache-Control 含 no-store / no-cache / private / max-age=0
+    //   c) 请求带 Authorization（cache_ok 已排除）
+    //   d) 响应按 Accept-Encoding 以外的字段 Vary（Origin/Cookie…）：缓存键里没有这些
+    //      维度，存进去就会被别的值串味。Vary: Accept-Encoding 是允许的——编码不进键，
+    //      由命中/发送时现协商。
+    //   e) 上游已经做过 Content-Encoding：共享缓存只存未压缩原文，存压缩体会让
+    //      没有对应 Accept-Encoding 的客户端拿到乱码。
     // 不靠"把 Cookie 塞进缓存键"解决：标准做法就是这类响应根本不进缓存。
     let resp_cc_lc = rparts
         .headers
@@ -1373,10 +1579,27 @@ where
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let vary_blocks_cache = rparts
+        .headers
+        .get_all(http::header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .any(|t| !t.is_empty() && t != "accept-encoding");
+    let resp_cc_max_age_zero = resp_cc_lc.split(',').any(|d| {
+        d.trim()
+            .strip_prefix("max-age=")
+            .map(|v| v.trim() == "0")
+            .unwrap_or(false)
+    });
     let cache_veto = rparts.headers.contains_key(http::header::SET_COOKIE)
+        || rparts.headers.contains_key(http::header::CONTENT_ENCODING)
+        || vary_blocks_cache
         || resp_cc_lc.contains("no-store")
         || resp_cc_lc.contains("no-cache")
         || resp_cc_lc.contains("private")
+        || resp_cc_max_age_zero
         || req_authed;
     let want_cache = cache_ok
         && !cache_veto
@@ -1387,19 +1610,7 @@ where
     // ---- 响应压缩（gzip / brotli）----
     // 只在"长度已知且落在区间内、上游没压过、类型是文本"时才考虑；
     // 其余直传——压错了比不压更糟，尤其是把已经压过的再压一遍。
-    // 规则可单独关/开 gzip、brotli（None = 跟随全局），这里按需覆盖一份再决策。
-    let compression = if act.gzip.is_some() || act.brotli.is_some() {
-        let mut c = cfg.compression.clone();
-        if let Some(v) = act.gzip {
-            c.gzip = v;
-        }
-        if let Some(v) = act.brotli {
-            c.brotli = v;
-        }
-        c
-    } else {
-        cfg.compression.clone()
-    };
+    // compression 已在缓存查找前按规则覆盖算好，这里直接复用。
     let enc = crate::compress::negotiate(&accept_encoding, &compression);
     let content_type = rparts
         .headers

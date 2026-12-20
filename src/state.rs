@@ -608,7 +608,9 @@ impl AppState {
             self.ip_remote_gen.fetch_add(1, Ordering::Relaxed);
             return Ok(empty);
         }
-        let fetched = crate::ipfilter::refresh_remote(&urls, cfg.ip_filter.default_action).await;
+        // 远程订阅是封禁名单：动作固定 Deny，以前传 default_action（默认 Allow）
+        // 把整份名单都变成了"放行"条目
+        let fetched = crate::ipfilter::refresh_remote(&urls).await;
         let prev = self.ip_remote_snapshot();
 
         let mut merged = crate::ipfilter::RemoteList::default();

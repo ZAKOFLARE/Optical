@@ -555,7 +555,17 @@ pub async fn serve_site(
     accept_encoding: Option<&str>,
     comp: &crate::config::CompressionConfig,
 ) -> Option<Response<ProxyBody>> {
+    let root = crate::config::resolve_one(&site.root, base_dir);
+    let rel = safe_rel(path)?;
+    let found = resolve_file(&root, &rel, site).await;
+
+    // 方法白名单只对"这个站点里真实存在的文件"生效。以前顺序反了：先判方法再找文件，
+    // 同域名下 `/api/xxx` 的 POST/PUT/DELETE 还没轮到路由就被站点回了 405。
+    // 路径不对应站点文件时返回 None，交给后面的 routes / 上游处理。
     if !site.allowed_methods().iter().any(|m| m == method) {
+        if found.is_none() {
+            return None;
+        }
         return Some(
             Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -564,10 +574,6 @@ pub async fn serve_site(
                 .ok()?,
         );
     }
-
-    let root = crate::config::resolve_one(&site.root, base_dir);
-    let rel = safe_rel(path)?;
-    let found = resolve_file(&root, &rel, site).await;
 
     let mut resolved = found;
     if resolved.is_none() && site.spa && !path.contains('.') {
@@ -1121,6 +1127,15 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(r.headers().get(http::header::ALLOW).unwrap(), "POST");
+
+        // 同域名下不属于站点的路径（如 /api/xxx）POST 不能回 405，要交回路由/上游
+        s.allow_methods = vec!["GET".into()];
+        assert!(
+            serve_site(&s, "/api/login", &http::Method::POST, Path::new("."), None, &comp)
+                .await
+                .is_none(),
+            "非站点文件的 POST 应返回 None 交给路由"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

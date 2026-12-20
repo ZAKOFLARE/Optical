@@ -629,7 +629,7 @@ pub struct DosConfig {
     pub max_cookie_count: usize,
     /// cookie 头部字节上限
     pub max_cookie_bytes: usize,
-    /// cookie 解压比阈值：解压后/原始 低于该值视为压缩炸弹
+    /// cookie 解压比阈值：解压后/原始 高于该值视为压缩炸弹
     pub cookie_compression_ratio: u32,
     /// 单 cookie 原始体积上限（字节）
     pub max_cookie_value_bytes: usize,

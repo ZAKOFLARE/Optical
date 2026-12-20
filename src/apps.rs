@@ -71,10 +71,17 @@ impl CorsConfig {
                 return Some(origin.to_string());
             }
             if let Some(rest) = pat.strip_prefix("*.") {
-                // *.example.com 只匹配子域，不匹配裸域
-                if let Some(host) = origin.split("://").nth(1) {
-                    let host = host.split(':').next().unwrap_or(host);
-                    if host.ends_with(rest) && host.len() > rest.len() + 1 {
+                // *.example.com 只匹配子域，不匹配裸域。
+                // 必须卡在 '.' 边界上：只判 ends_with 的话 notexample.com、
+                // evil-example.com 都能过（后缀恰好是 example.com）。
+                if let Some(auth) = origin.split("://").nth(1) {
+                    let host = auth.split('/').next().unwrap_or(auth);
+                    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+                    let rest = rest.to_ascii_lowercase();
+                    if host.len() > rest.len() + 1
+                        && host.ends_with(&rest)
+                        && host.as_bytes()[host.len() - rest.len() - 1] == b'.'
+                    {
                         return Some(origin.to_string());
                     }
                 }
@@ -287,6 +294,10 @@ struct Runtime {
     stopped_by_user: bool,
     /// 最近一次自动拉起的时间，用来做退避（防止崩溃循环打满 CPU）
     last_spawn: Option<std::time::Instant>,
+    /// 窗口内自动拉起次数；到上限就进入 pause_until
+    quick_restarts: u32,
+    /// 崩溃循环退避截止时间：在此之前 tick 不再自动拉起
+    pause_until: Option<std::time::Instant>,
     logs: VecDeque<String>,
 }
 
@@ -301,6 +312,8 @@ impl Default for Runtime {
             want_running: false,
             stopped_by_user: false,
             last_spawn: None,
+            quick_restarts: 0,
+            pause_until: None,
             logs: VecDeque::new(),
         }
     }
@@ -330,6 +343,17 @@ fn now_ms() -> i64 {
 impl AppManager {
     /// 启动一个应用。已经在跑就直接返回原 pid（幂等，按钮点两下不会起两个进程）。
     pub async fn start(self: &Arc<Self>, app: &AppConfig, base_dir: &std::path::Path) -> anyhow::Result<u32> {
+        self.start_with(app, base_dir, true).await
+    }
+
+    /// `manual=true` 是用户显式启动（清掉退避状态）；tick 自动拉起传 false，
+    /// 否则每次自动重启都把退避计数清零，崩溃循环保护永远触发不了。
+    async fn start_with(
+        self: &Arc<Self>,
+        app: &AppConfig,
+        base_dir: &std::path::Path,
+        manual: bool,
+    ) -> anyhow::Result<u32> {
         let mut g = self.inner.lock().await;
         let rt = g.entry(app.name.clone()).or_default();
         if let Some(child) = rt.child.as_mut() {
@@ -391,6 +415,10 @@ impl AppManager {
         rt.want_running = true;
         rt.stopped_by_user = false;
         rt.last_spawn = Some(std::time::Instant::now());
+        if manual {
+            rt.quick_restarts = 0;
+            rt.pause_until = None;
+        }
         rt.logs
             .push_back(format!("[{}] $ {cmd_line}", short_time(now_ms())));
         trim_logs(&mut rt.logs);
@@ -622,7 +650,12 @@ impl AppManager {
                             .last_spawn
                             .map(|t| t.elapsed().as_secs() >= 5)
                             .unwrap_or(true);
-                    if crashed || never_started {
+                    // 崩溃循环退避窗口内不拉
+                    let paused = rt
+                        .pause_until
+                        .map(|t| std::time::Instant::now() < t)
+                        .unwrap_or(false);
+                    if !paused && (crashed || never_started) {
                         to_restart.push(app.name.clone());
                     }
                     continue;
@@ -639,21 +672,30 @@ impl AppManager {
                         ));
                         trim_logs(&mut rt.logs);
                         if rt.want_running && app.enabled && app.restart {
-                            // 退避：短时间内反复崩溃就多等一会儿，别把机器烧了
+                            // 退避：窗口内反复崩溃就真的暂停 5 秒再拉。
+                            // 以前只打了一条"暂停自动拉起一轮"的日志，下一行照样
+                            // to_restart.push，等于一句话都没兑现（空操作）。
+                            let now = std::time::Instant::now();
                             let too_fast = rt
                                 .last_spawn
                                 .map(|t| t.elapsed().as_secs() < RESTART_WINDOW_SECS)
                                 .unwrap_or(false);
-                            if rt.restarts % RESTART_MAX_IN_WINDOW == RESTART_MAX_IN_WINDOW - 1
-                                && too_fast
-                            {
+                            rt.quick_restarts = if too_fast {
+                                rt.quick_restarts.saturating_add(1)
+                            } else {
+                                1
+                            };
+                            if rt.quick_restarts >= RESTART_MAX_IN_WINDOW as u32 {
+                                rt.pause_until = Some(now + std::time::Duration::from_secs(5));
+                                rt.quick_restarts = 0;
                                 rt.logs.push_back(format!(
-                                    "[{}] 短时间反复退出，暂停自动拉起一轮",
+                                    "[{}] 短时间反复退出，暂停自动拉起 5 秒",
                                     short_time(now_ms())
                                 ));
                                 trim_logs(&mut rt.logs);
+                            } else {
+                                to_restart.push(app.name.clone());
                             }
-                            to_restart.push(app.name.clone());
                         }
                     }
                     Ok(None) => {}
@@ -672,7 +714,7 @@ impl AppManager {
                         rt.restarts += 1;
                     }
                 }
-                let _ = self.start(app, base_dir).await;
+                let _ = self.start_with(app, base_dir, false).await;
             }
         }
     }
@@ -979,8 +1021,27 @@ impl DaemonManager {
                     if euid != 0 {
                         anyhow::bail!("启动用户 {} 需要 root 权限（当前 euid={euid}）", u.name);
                     }
-                    cmd.uid(u.uid);
-                    cmd.gid(u.gid);
+                    let name_c = std::ffi::CString::new(u.name.as_str())
+                        .map_err(|_| anyhow::anyhow!("启动用户不合法: {}", u.name))?;
+                    let uid = u.uid;
+                    let gid = u.gid;
+                    // 只靠 CommandExt::uid/gid 只会改 uid/gid，附属组还是 root 的
+                    // （initgroups 没跑）：子进程照样留在 root/wheel 组里，降权不完整。
+                    // 在同一个 pre_exec 里先 initgroups 再 setgid/setuid，顺序和失败都可见。
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            if libc::initgroups(name_c.as_ptr(), gid as libc::gid_t) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::setgid(gid as libc::gid_t) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::setuid(uid as libc::uid_t) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
                 }
             }
             // 独立进程组：停止时按组发信号，sh -c 包着的子命令不会变孤儿
@@ -1551,6 +1612,34 @@ mod tests {
         assert_eq!(a.command_line(), "./target/release/bot");
     }
 
+    #[tokio::test]
+    async fn crash_loop_enters_backoff_pause() {
+        // 崩溃循环保护必须真的暂停：以前只打日志不拦截，tick 照样每轮拉起
+        let mgr = Arc::new(AppManager::default());
+        let app = AppConfig {
+            name: "crashy".into(),
+            enabled: true,
+            autostart: false,
+            restart: true,
+            command: "exit 1".into(),
+            ..Default::default()
+        };
+        let base = std::env::temp_dir();
+        mgr.start(&app, &base).await.unwrap();
+        let mut saw_pause = false;
+        for _ in 0..8 {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            mgr.tick(std::slice::from_ref(&app), &base).await;
+            let g = mgr.inner.lock().await;
+            if g.get("crashy").and_then(|rt| rt.pause_until).is_some() {
+                saw_pause = true;
+                break;
+            }
+        }
+        assert!(saw_pause, "崩溃循环应进入退避暂停，而不是每 tick 都拉起");
+        let _ = mgr.stop("crashy").await;
+    }
+
     #[test]
     fn cors_wildcard_and_credentials_never_mix() {
         let mut c = CorsConfig {
@@ -1585,6 +1674,10 @@ mod tests {
             Some("https://api.example.com".to_string())
         );
         assert_eq!(c.allows("https://example.com"), None);
+        // 后缀伪装必须被 '.' 边界挡住
+        assert_eq!(c.allows("https://notexample.com"), None);
+        assert_eq!(c.allows("https://evil-example.com"), None);
+        assert_eq!(c.allows("https://a.b.example.com:8443"), Some("https://a.b.example.com:8443".to_string()));
     }
 
     #[test]

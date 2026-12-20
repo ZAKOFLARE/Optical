@@ -95,27 +95,35 @@ impl Default for TurnstileConfig {
     }
 }
 
+/// host 归一化：去端口、转小写（`site:9100` 与 `site` 是同一个 host）。
+/// 按原始 Host 精确匹配的话，客户端只要带上 `Host: site:9100` 就能绕过整个旋转门。
+fn norm_host(host: &str) -> String {
+    crate::route::normalize_host(host)
+}
+
 /// 找这个 host 所属的密钥组（跳过密钥不全的组）。
 pub fn find_group<'a>(cfg: &'a TurnstileConfig, host: &str) -> Option<&'a TurnstileGroup> {
     if !cfg.enabled {
         return None;
     }
+    let host = norm_host(host);
     cfg.groups.iter().find(|g| {
         !g.site_key.trim().is_empty()
             && !g.secret_key.trim().is_empty()
-            && g.hosts.iter().any(|h| h.host.trim().eq_ignore_ascii_case(host.trim()))
+            && g.hosts.iter().any(|h| norm_host(&h.host) == host)
     })
 }
 
 /// 请求是否命中这个 host 自己的绕过条件（命中就跳过旋转门）。
 pub fn bypassed(cfg: &TurnstileConfig, host: &str, f: &crate::rules::ReqFacts<'_>) -> bool {
-    let Some(group) = find_group(cfg, host) else {
+    let host = norm_host(host);
+    let Some(group) = find_group(cfg, &host) else {
         return false;
     };
     let Some(entry) = group
         .hosts
         .iter()
-        .find(|h| h.host.trim().eq_ignore_ascii_case(host.trim()))
+        .find(|h| norm_host(&h.host) == host)
     else {
         return false;
     };
@@ -176,7 +184,7 @@ fn sign(group: &TurnstileGroup, host: &str, client_ip: &str, ts: i64) -> String 
         Ok(m) => m,
         Err(_) => return String::new(),
     };
-    mac.update(host.to_ascii_lowercase().as_bytes());
+    mac.update(norm_host(host).as_bytes());
     mac.update(b":");
     // 绑定客户端 IP：换网/换机器后签名不再匹配，被窃取的 cookie 无法复用。
     mac.update(client_ip.as_bytes());

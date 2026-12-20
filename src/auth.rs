@@ -201,21 +201,21 @@ impl AuthState {
         client_ip: &str,
         user_agent: &str,
     ) -> Result<String, AuthError> {
-        // 用户名和 client_ip 都要截：client_ip 来自 X-Forwarded-For，长度由请求头决定，
-        // 伪造一个几 KB 的 IP 一样能把键撑到几百 MB。
-        let throttle_key = format!(
-            "{}@{}",
-            truncate_key(username, 64),
-            truncate_key(client_ip, 64)
-        );
-        self.check_throttle(cfg, &throttle_key)?;
+        // 限速键只按客户端 IP：以前把用户名也拼进键里，攻击者每次换一个用户名
+        // 就拿到一个全新桶，既绕开限速，又让每次请求都跑一遍 Argon2 打满 CPU。
+        let throttle_key = truncate_key(client_ip, 64).to_string();
+        // 检查与预占计数在同一把锁里完成：先放锁跑 Argon2 再回来记失败的话，
+        // 并发请求在窗口期全部能通过检查（check-then-act 竞态），限速等于没有。
+        self.reserve_attempt(cfg, &throttle_key)?;
 
         let user_ok = username == cfg.username;
-        let pass_ok = !cfg.password_hash.is_empty()
+        // 用户名不对就直接失败，不再花几十毫秒跑 Argon2（CPU 放大面）
+        let pass_ok = user_ok
+            && !cfg.password_hash.is_empty()
             && verify_password(&cfg.password_hash, password).unwrap_or(false);
 
-        if !user_ok || !pass_ok {
-            self.record_failure(cfg, &throttle_key);
+        if !pass_ok {
+            // reserve_attempt 已把这次计入失败额度
             return Err(AuthError::BadCredentials);
         }
 
@@ -224,7 +224,6 @@ impl AuthState {
                 return Err(AuthError::TotpRequired);
             }
             if !totp_verify_alg(&cfg.totp_secret, totp.trim(), cfg.totp_algorithm) {
-                self.record_failure(cfg, &throttle_key);
                 return Err(AuthError::TotpInvalid);
             }
         }
@@ -345,26 +344,28 @@ impl AuthState {
         g.len()
     }
 
-    fn check_throttle(&self, cfg: &AdminConfig, key: &str) -> Result<(), AuthError> {
-        let mut g = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+    /// 原子地"检查是否超限 + 预占一次尝试"。
+    /// 失败额度在跑 Argon2 之前就记上，成功登录再清除——否则并发请求
+    /// 会在检查和记账之间全部漏过去（典型的 check-then-act 竞态）。
+    fn reserve_attempt(&self, cfg: &AdminConfig, key: &str) -> Result<(), AuthError> {
         let window = Duration::from_secs(cfg.failed_window_secs.max(1));
-        if let Some((count, first)) = g.get(key) {
+        let mut g = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, first)) = g.get(key) {
             if first.elapsed() > window {
                 g.remove(key);
-                return Ok(());
             }
+        }
+        if let Some((count, first)) = g.get(key) {
             if *count >= cfg.max_failed_attempts {
                 let left = window.saturating_sub(first.elapsed()).as_secs() + 1;
                 return Err(AuthError::TooManyAttempts {
                     retry_after_secs: left,
                 });
             }
-            return Ok(());
         }
-        // key 不在表：fail-closed。表满时先节流清一遍过期腾空间（不是每个新键都扫），
-        // 清完还满就直接 429，不往表里加新键。绝不 clear 整表——那会把正在被爆破的
-        // 老键计数一起归零。
-        if g.len() >= MAX_FAILURES {
+        // 新键且表满：节流清理过期键（不是每个新键都扫，避免 CPU 放大），
+        // 清完还满就 fail-closed 返回 429，绝不 clear 整表。
+        if !g.contains_key(key) && g.len() >= MAX_FAILURES {
             maybe_gc(&mut g, window, &self.last_gc);
             if g.len() >= MAX_FAILURES {
                 return Err(AuthError::TooManyAttempts {
@@ -372,26 +373,13 @@ impl AuthState {
                 });
             }
         }
-        Ok(())
-    }
-
-    fn record_failure(&self, cfg: &AdminConfig, key: &str) {
-        let window = Duration::from_secs(cfg.failed_window_secs.max(1));
-        let mut g = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        // 只在 key 已在表、或表还没满时才记录。表满且 key 不在 → 节流清理后
-        // 仍无空间就放弃记录：check_throttle 那边会 fail-closed 直接 429，不漏放爆破。
-        if !g.contains_key(key) && g.len() >= MAX_FAILURES {
-            maybe_gc(&mut g, window, &self.last_gc);
-            if !g.contains_key(key) && g.len() >= MAX_FAILURES {
-                return;
+        match g.get_mut(key) {
+            Some(e) => e.0 = e.0.saturating_add(1),
+            None => {
+                g.insert(key.to_string(), (1, Instant::now()));
             }
         }
-        let entry = g.entry(key.to_string()).or_insert((0, Instant::now()));
-        if entry.1.elapsed() > window {
-            *entry = (1, Instant::now());
-        } else {
-            entry.0 += 1;
-        }
+        Ok(())
     }
 }
 
@@ -663,6 +651,49 @@ mod tests {
         assert!(a.check(&token));
         a.logout(&token);
         assert!(!a.check(&token));
+    }
+
+    #[test]
+    fn throttle_is_per_ip_and_ignores_username() {
+        let c = cfg_with_password("pw");
+        let a = AuthState::new();
+        // 换用户名不能换出新桶：同一 IP 连续三次失败后，第 4 次即使换名字也必须被限速
+        for name in ["admin", "root", "administrator"] {
+            assert!(matches!(
+                a.login(&c, name, "bad", "", "1.2.3.4", "ua"),
+                Err(AuthError::BadCredentials)
+            ));
+        }
+        assert!(matches!(
+            a.login(&c, "totally-different", "bad", "", "1.2.3.4", "ua"),
+            Err(AuthError::TooManyAttempts { .. })
+        ));
+        // 另一个 IP 不受影响
+        assert!(matches!(
+            a.login(&c, "admin", "bad", "", "5.6.7.8", "ua"),
+            Err(AuthError::BadCredentials)
+        ));
+    }
+
+    #[test]
+    fn concurrent_attempts_cannot_race_past_throttle() {
+        // 预占计数在 Argon2 之前完成：并发 8 次错误尝试只能有 max_failed_attempts 次拿到 BadCredentials，
+        // 其余必须是 TooManyAttempts（旧实现会全部返回 BadCredentials）
+        let c = cfg_with_password("pw");
+        let a = std::sync::Arc::new(AuthState::new());
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let a = a.clone();
+            let c = c.clone();
+            threads.push(std::thread::spawn(move || {
+                matches!(
+                    a.login(&c, "admin", "bad", "", "9.9.9.9", "ua"),
+                    Err(AuthError::BadCredentials)
+                )
+            }));
+        }
+        let bad_creds = threads.into_iter().map(|t| t.join().unwrap()).filter(|ok| *ok).count();
+        assert_eq!(bad_creds, 3, "只允许 max_failed_attempts 次真正进入校验");
     }
 
     #[test]
