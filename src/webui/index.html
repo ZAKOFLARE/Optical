@@ -188,8 +188,13 @@
   .kpi .s.err{color:var(--red)}
   .kpi .s.ok{color:var(--green)}
 
-  .chart-head{display:flex;align-items:center;justify-content:space-between;padding:0 14px;height:40px;border-bottom:1px solid var(--line)}
-  .gran{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink-3)}
+  .chart-head{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;
+    padding:4px 14px;min-height:40px;border-bottom:1px solid var(--line)}
+  .chart-head .tabs{height:32px;align-self:center}
+  .chart-ctl{display:flex;align-items:center;justify-content:flex-end;gap:8px 10px;flex-wrap:wrap;min-width:0;flex:1 1 auto}
+  .gran{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink-3);white-space:nowrap;flex:0 0 auto}
+  .chart-note{min-width:0;max-width:420px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+    text-align:right;line-height:1.45}
   .gran select{height:24px;padding:0 4px;border:1px solid var(--line-2);background:var(--panel);color:var(--ink);
     font-family:var(--mono);font-size:11.5px;border-radius:var(--r);outline:none;cursor:pointer}
   .gran select:focus{border-color:var(--blue)}
@@ -448,7 +453,7 @@
   .totp-qr{display:flex;align-items:center;gap:14px}
   .totp-qr img{border:1px solid var(--line);background:#fff;padding:6px}
   /* 窄屏放不下时横向滚动：宁可滚，也别把「请求/采样」挤成竖排四行 */
-  .tabs{display:flex;gap:20px;height:100%;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+  .tabs{display:flex;gap:20px;height:32px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
   .tabs::-webkit-scrollbar{display:none}
   .tab{position:relative;border:0;background:none;padding:0;height:100%;font-family:inherit;font-size:12.5px;color:var(--ink-2);cursor:pointer;white-space:nowrap;flex:0 0 auto}
   .tab.active{color:var(--blue);font-weight:600}
@@ -480,7 +485,16 @@
   .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
   .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
   @media (max-width:1200px){ .grid3{grid-template-columns:repeat(2,minmax(0,1fr))} }
-  @media (max-width:900px){ .grid2,.grid3{grid-template-columns:minmax(0,1fr)} .kpi-strip{grid-template-columns:repeat(2,minmax(0,1fr))} }
+  @media (max-width:900px){
+    .grid2,.grid3{grid-template-columns:minmax(0,1fr)}
+    .kpi-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+    /* 2 列 KPI：边框按 2 列重排，否则第 3/5 行首列会多一条左竖线 */
+    .kpi:nth-child(4n+1){border-left:1px solid var(--line)}
+    .kpi:nth-child(odd){border-left:0}
+    .kpi:nth-child(n+3){border-top:1px solid var(--line)}
+    /* 分析页指标卡：手机上 2 列网格，别把 5 张卡竖着铺满整屏 */
+    .an-side{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  }
 
   .toolbar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
   .toolbar-right{margin-left:auto;display:flex;align-items:center;gap:8px}
@@ -488,11 +502,15 @@
     font-family:inherit;font-size:12.5px;color:var(--ink);background:var(--panel);outline:none}
   .search:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(0,82,217,.1)}
 
-  .tblwrap{overflow-x:auto}
+  .tblwrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
   .tbl{width:100%;border-collapse:collapse;table-layout:fixed}
   .tbl.min{min-width:1120px}
-  /* 分组表列少但固定列总和 476px，容器不够时 table-layout:fixed 会把弹性列压成 0 */
-  .tbl.sm{min-width:640px}
+  /* 分组表固定列合计 622px：640 只给「备注」留 18px（竖排一个字一行），
+     拉到 780 让弹性列有 130px 出头可用 */
+  .tbl.sm{min-width:780px}
+  .tbl.waf-hr-tbl{min-width:960px}
+  .tbl.snap-tbl{min-width:760px}
+  .tbl.audit-tbl{min-width:940px}
   .tbl th{text-align:left;font-size:11.5px;font-weight:500;color:var(--ink-3);background:var(--thead);
     border-bottom:1px solid var(--line);padding:8px 10px;white-space:nowrap;
     overflow:hidden;text-overflow:ellipsis}
@@ -606,6 +624,13 @@
     .rank-tools .sec-hint{flex-basis:100%;order:9}
     .filter-bar{padding:8px 12px}
     .tabs{gap:14px}
+    /* 图表头部：标签页独占一行，控件一行，说明文字再一行并正常折行——
+       以前挤成一行，粒度/范围被压成竖排单字、说明文字竖着溢出卡片 */
+    .chart-head{padding:8px 12px;row-gap:8px}
+    .chart-head .tabs{flex:1 1 100%;gap:14px}
+    .chart-ctl{flex:1 1 100%;justify-content:flex-start;row-gap:6px}
+    .chart-note{flex:1 1 100%;max-width:none;white-space:normal;overflow:visible;text-overflow:clip;
+      text-align:left;overflow-wrap:anywhere}
   }
   @media (max-width:680px){
     /* 侧栏收成底部导航栏：竖屏手机上 76px 侧栏太奢侈 */
@@ -628,6 +653,31 @@
     .topbar-right .live{display:none}
     .btn-sm{padding:5px 9px;font-size:12px}
     .iconbtn{width:28px;height:28px}
+    /* 表单在窄屏统一单列：.agrid 的 auto-fill 在 390px 会被算成 232px+86px 两列，
+       右列只剩 86px，下拉框和占位符全被挤扁；配置页两列长占位符也一样截断 */
+    .agrid{grid-template-columns:minmax(0,1fr)!important}
+    /* 单列下如果子项还写着 grid-column:span 2，Grid 会凭空造出第二列（auto 宽度），
+       表单又变两列且右列窄得离谱——统一压成整行 */
+    .agrid > *{grid-column:1/-1!important}
+    #p-config .fields{grid-template-columns:1fr}
+    .formfoot{flex-wrap:wrap;row-gap:8px}
+    .formfoot .note{flex:1 1 100%;min-width:0;order:5}
+    .formfoot .spacer{display:none}
+    .toolbar-right{flex-wrap:wrap;max-width:100%}
+    .card-head > div{flex-wrap:wrap}
+    .search{width:auto;flex:1 1 150px;min-width:0;max-width:100%}
+    .acl-row{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center}
+    .acl-row select[data-ak="action"]{flex:0 0 76px}
+    .acl-row input[data-ak="cidr"]{flex:1 1 140px;min-width:0}
+    .acl-row select[data-ak="enabled"]{flex:0 0 68px}
+    .acl-row input[data-ak="note"]{flex:1 1 100%;order:5;min-width:0}
+    .acl-row .btn{flex:0 0 auto}
+    .tls-up-head{flex-wrap:wrap}
+    .an-tile{padding:8px 10px;min-width:0}
+    .an-tile .t{font-size:11px;gap:6px}
+    .an-tile .v{font-size:16px;margin:1px 0 3px}
+    .an-tile .spark,.an-tile .sp{height:26px}
+    .an-tile:last-child:nth-child(odd){grid-column:1/-1}
     /* 规则编辑器：匹配行、头部别挤成一团 */
     .mrow{flex-wrap:wrap}
     .mrow select,.mrow input{min-width:0}
@@ -657,6 +707,26 @@
        column-reverse 让新弹的贴在最顶上，旧的往下推。 */
     #toast{top:10px;right:10px;left:10px;bottom:auto;flex-direction:column-reverse}
     .toast{max-width:none}
+  }
+  @media (max-width:520px){
+    /* 顶栏在 390 以下挤不下「安装应用」+ 四个按钮：安装收进浏览器菜单，
+       品牌面包屑允许省略，按钮间距收紧 */
+    #btn-install{display:none!important}
+    .topbar-right{gap:4px;flex:0 0 auto}
+    .topbar-right .btn-sm{padding:5px 7px;font-size:11.5px}
+    .crumb{flex:1 1 auto;min-width:0;overflow:hidden;white-space:nowrap}
+    .crumb b{overflow:hidden;text-overflow:ellipsis}
+  }
+  @media (max-width:420px){
+    .topbar{padding:0 8px}
+    .topbar-right .btn-sm{padding:5px 6px;font-size:11px}
+  }
+  @media (max-width:360px){
+    /* ≤360：两列短字段（WAF/ACL/安全）也开始挤，退成单列 */
+    .fields{grid-template-columns:1fr}
+    .pie-wrap{flex-wrap:wrap}
+    .pie-legend{overflow:hidden}
+    .pie-legend .lg-row{min-width:0;overflow:hidden}
   }
 </style>
 </head>
@@ -820,14 +890,14 @@
               <button class="tab" data-k="cache" data-i18n="ov.tab.cache">缓存</button>
               <button class="tab" data-k="blocks" data-i18n="ov.tab.block">拦截</button>
             </div>
-            <div style="display:flex;align-items:center;gap:10px">
+            <div class="chart-ctl">
               <label class="gran"><span data-i18n="ov.gran">粒度</span>
                 <select id="gran-sel"></select>
               </label>
               <label class="gran"><span data-i18n="ov.range">范围</span>
                 <select id="range-sel"></select>
               </label>
-              <span class="sec-hint" id="chart-note">—</span>
+              <span class="sec-hint chart-note" id="chart-note">—</span>
             </div>
           </div>
           <div class="chart-wrap">
@@ -1076,13 +1146,13 @@
               <button class="btn btn-primary btn-sm" id="btn-hr-save" data-i18n="btn.save">保存</button>
             </div>
           </div>
-          <table class="tbl">
+          <div class="tblwrap"><table class="tbl waf-hr-tbl">
             <colgroup><col style="width:34px"><col style="width:80px"><col style="width:80px"><col style="width:16%">
               <col><col style="width:14%"><col style="width:70px"><col style="width:52px"></colgroup>
             <thead><tr><th class="c" data-i18n="th.on">启用</th><th data-i18n="th.phase">阶段</th><th data-i18n="th.action">动作</th><th data-i18n="th.hname">头名</th><th data-i18n="th.value">值</th>
               <th data-i18n="th.matchpath">匹配路径</th><th data-i18n="th.status">状态码</th><th></th></tr></thead>
             <tbody id="header-rules"></tbody>
-          </table>
+          </table></div>
         </div>
       </section>
 
@@ -1516,11 +1586,11 @@
         <div class="card">
           <div class="card-head"><h3 data-i18n="hs.snap">快照</h3>
             <span class="sec-hint" id="hs-quota"></span></div>
-          <table class="tbl">
+          <div class="tblwrap"><table class="tbl snap-tbl">
             <colgroup><col style="width:210px"><col style="width:90px"><col style="width:110px"><col><col style="width:130px"></colgroup>
             <thead><tr><th data-i18n="th.id">ID</th><th data-i18n="th.size">大小</th><th data-i18n="th.reason">原因</th><th data-i18n="th.preview">摘要</th><th></th></tr></thead>
             <tbody id="snapshots"></tbody>
-          </table>
+          </table></div>
         </div>
         <div class="card">
           <div class="card-head">
@@ -1530,11 +1600,11 @@
               <button class="btn btn-sm" id="btn-audit-clear" data-i18n="hs.clear">清空</button>
             </div>
           </div>
-          <table class="tbl">
+          <div class="tblwrap"><table class="tbl audit-tbl">
             <colgroup><col style="width:150px"><col style="width:100px"><col style="width:150px"><col><col></colgroup>
             <thead><tr><th data-i18n="th.time">时间</th><th data-i18n="th.kind">类型</th><th data-i18n="th.rule">规则</th><th data-i18n="th.path">路径</th><th data-i18n="th.detail">详情</th></tr></thead>
             <tbody id="audit"></tbody>
-          </table>
+          </table></div>
         </div>
       </section>
 
@@ -3074,9 +3144,12 @@
              ' <b class="lv">'+esc(txt)+'</b></span>';
     }).join("");
 
-    $("chart-note").textContent = (peak ? (t("ov.chart.peak") + " " + (isBytes ? fmtBytes(peak) + bsuffix : peak)) : "—") +
+    var noteText = (peak ? (t("ov.chart.peak") + " " + (isBytes ? fmtBytes(peak) + bsuffix : peak)) : "—") +
       (hi != null && n ? (" · " + xLabel(pts[hi].t)) : "") + (state.histNote || "") +
       (n > 0 && n < 3 ? t("ov.toofew") : "");
+    var noteEl = $("chart-note");
+    noteEl.textContent = noteText;
+    noteEl.title = noteText;
   }
 
   function showTip(ev, idx, n){
