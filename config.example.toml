@@ -344,6 +344,8 @@ footer = "Optical"
 enabled = true
 mode = "block"               # block | monitor（monitor 只记录不拦）
 score_threshold = 4          # 4 = 单条高置信规则即可拦；1~3 的弱信号需叠加
+# 绕过：前面挂了其他云厂商 CDN 时可在 [[apps]] / [[sites]] 里设 bypass_waf = true，
+# 或用规则 actions.bypass_waf = true/false 按 host/路径精确覆盖
 
 [waf.dos]
 enabled = true

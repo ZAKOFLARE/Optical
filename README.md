@@ -54,6 +54,7 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 39 | 端口转发（L4 反代） | `[[forwards]]`：TCP / UDP / both 原始字节转发（监听 IP:端口 → 目标 host:端口），不经过 HTTP 管线/WAF/规则/缓存；独立任务按配置指纹热对齐（2 秒内生效、删除即停、绑定失败显示原因并每 3 秒重试）；每项统计连接数/活跃数/上下行字节；`/api/forwards`、WS 查询、快照推送、`/api/health` 不受影响；WebUI 在「路由」页下方 | ✅ |
 | 40 | 外观增强 | 个性化资源默认 gzip（`appearance.gzip` 可关，SVG/CSS 等文本资源生效，已压缩位图不再二次压）；支持上传/编辑**自定义 CSS**（`branding/custom.css`，≤512 KB，`/api/branding/css` 外链注入，保存即生效、自动启用外观） | ✅ |
 | 41 | 排行榜导出扩展 | 导出 CSV / TXT 可选「详细数据」或「仅列表（一行一个 key，无表头无 BOM）」——列表可直接粘进 IP 黑白名单导入框 | ✅ |
+| 47 | 绕过 WAF（0.3.82） | 前面挂了其他云厂商 CDN 时网关侧 WAF 收益低还烧 CPU，新增分级绕过开关：动态项目 `apps[].bypass_waf = true`、静态站点 `sites[].bypass_waf = true`、规则动作 `actions.bypass_waf = true/false`（None 跟随项目，`true` 绕过，`false` 强制走 WAF——可在开了绕过的项目里把 `/admin` 拉回）。绕过时连 body 检查缓冲、`dos-body-size` 闸门与帧响应头一起跳过；优先级：全局 `waf.enabled=false` 一票否决 > 规则（后者覆盖前者）> 命中项目/站点 > 全局开 | ✅ |
 | 46 | 吞吐性能（0.3.81） | release 构建换 `opt-level = 3` + fat LTO + `codegen-units = 1`；Linux 全局分配器换 **mimalloc**（musl 自带 malloc 是全局锁，热点里 malloc/free/`__lock` 曾占两成 CPU）；网关 / TLS / 管理面 accept 后补 `TCP_NODELAY`；UA/IP 计数命中已有键时不再每请求分配 String | ✅ |
 | 45 | IPv6 管理面与自签证书（0.3.80） | 裸 IPv6 监听自动补端口（端口跟随对应 IPv4 监听）；`listen_is_loopback` 正确识别裸 IPv6，v6 非回环触发管理面自动 HTTPS；自签证书 SAN 增加出口 IPv6，并在 SAN 变化时自动重签（旧证书不会在换 IP 后一直复用）；后台校验报错给出 `[IPv6]:端口` 示例 | ✅ |
 | 44 | 安全与正确性修复（0.3.79） | ① WAF Cookie 压缩比方向纠正（正常压缩不再 403，炸弹真拦，顶到 64 KiB 也算）② chunked/无 Content-Length 请求体纳入 WAF 检查与 `max_body_bytes` 闸门 ③ Turnstile 归一化 Host 去端口 ④ 静态站点方法白名单只对真实文件生效 ⑤ 远程 IP 订阅固定按封禁生效 ⑥ 管理面 CORS 同源需同端口 + `/api/ws` 校验 Origin ⑦ 登录限速按 IP 原子预占、错用户名不跑 Argon2、Argon2 移出 async 线程 ⑧ TLS 生产 acceptor 补 ALPN(h2/http1.1) 与会话复用配置 ⑨ App CORS `*.example.com` 按 `.` 边界 ⑩ 守护降权先 `initgroups` 清附属组 + App 崩溃退避真暂停 5 秒 ⑪ 路由 `path_prefix` 以 `/` 结尾可匹配子路径 ⑫ 共享缓存补齐 Vary/Cookie/max-age=0/Content-Encoding 否决，命中时照常压缩 | ✅ |
@@ -300,6 +301,13 @@ Unix 写进 `~/.bashrc`/`~/.zshrc`，Windows 只改用户 PATH（用 `[Environme
 ---
 
 ## WAF 语义
+
+**绕过 WAF**：流量先过其他云厂商 CDN（已做过滤）时，网关侧 WAF 收益低、每请求评分还占 CPU，
+可分级关闭：`[[apps]]` / `[[sites]]` 里设 `bypass_waf = true`；或用规则 `actions.bypass_waf = true`
+按 host/路径精确绕过。规则写 `bypass_waf = false` 可在已绕过的项目里把某条路径（如 `/admin`）
+拉回 WAF。优先级：全局 `[waf] enabled = false` 一票否决 > 规则动作（后命中覆盖前者）
+> 命中的动态项目/静态站点 > 全局开。绕过时该请求不缓冲请求体、不评分、不做
+`max_body_bytes` 413 闸门、不加帧响应头（Turnstile 是独立功能不受影响）。
 
 **评分制**：每个命中项带 severity（1~5），累计值 ≥ `waf.score_threshold`（默认 4）才处置。
 

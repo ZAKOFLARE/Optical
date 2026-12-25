@@ -124,6 +124,9 @@ pub struct AppConfig {
     /// 探测路径；空 = 不探
     pub health_path: String,
     pub cors: CorsConfig,
+    /// 绕过 WAF：前面挂了其他云厂商 CDN（已做人机/攻击过滤）时，
+    /// 网关再做 WAF 评分既收益低又白烧 CPU。true = 这个项目不跑 WAF。
+    pub bypass_waf: bool,
 }
 
 impl Default for AppConfig {
@@ -145,6 +148,7 @@ impl Default for AppConfig {
             strip_prefix: false,
             health_path: String::new(),
             cors: CorsConfig::default(),
+            bypass_waf: false,
         }
     }
 }

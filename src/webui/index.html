@@ -1867,6 +1867,7 @@
       "st.f.edge_cache":"边缘缓存（秒）","st.f.edge_cache.ph":"留空 = 不下发 s-maxage",
       "st.f.methods":"允许的请求方法","st.f.methods.hint":"不勾 = 只放 GET/HEAD",
       "st.f.server":"Server 头","st.f.server.ph":"留空跟随全局",
+      "st.f.bypass_waf":"绕过 WAF",
       "st.empty":"还没有站点。点右上角「新增站点」，填域名和根目录即可（例如 optical.zakoflare.com → /srv/www/optical）。",
       "cmd.failed":"操作失败","cmd.timeout":"网关没有回执（8 秒），请检查连接后重试",
       "gs.title":"全局检索","gs.go":"跳过去","gs.ph":"搜规则、路由、站点、应用、后端…（输入即筛）",
@@ -1903,6 +1904,7 @@
       "ap.f.restart":"崩溃自动重启","ap.f.strip_prefix":"剥离路径前缀",
       "ap.f.cors":"跨域（CORS）","ap.f.cors_origins":"允许的来源","ap.f.cors_methods":"允许的方法",
       "ap.f.cors_credentials":"允许携带凭据",
+      "ap.f.bypass_waf":"绕过 WAF",
       "dm.title":"进程守护","dm.hint":"像 Supervisor 一样托管单一二进制：指定用户、目录、份数与环境变量，挂了自动拉起",
       "dm.add":"+ 新增守护","dm.save":"保存守护","dm.saved":"守护配置已保存",
       "dm.order":"只负责把命令跑稳，不做端口映射和域名绑定；需要对外提供服务请用上面的「动态项目」。每个子进程都能读到 PROCESS_NUM（0 起）与 PROCESS_COUNT，多份部署时应用可据此分片或选端口。",
@@ -1973,7 +1975,7 @@
       "act.cache_ttl":"节点缓存 TTL（秒）","act.browser_ttl":"浏览器缓存 TTL（秒）",
       "act.cache_key":"自定义 cache key","act.server":"响应 Server 头","act.force_https":"强制 HTTPS",
       "act.ws":"WebSocket","act.max_upload":"最大上传（字节）","act.timeout":"回源总超时（ms）",
-      "act.origin_group":"源站组","act.upstream":"回源 URL","act.expose_rule":"响应头输出规则名","act.gzip":"gzip 压缩","act.brotli":"brotli 压缩","act.scheme":"回源协议（禁用源站组）","act.port":"回源端口（禁用源站组）",
+      "act.origin_group":"源站组","act.upstream":"回源 URL","act.expose_rule":"响应头输出规则名","act.gzip":"gzip 压缩","act.brotli":"brotli 压缩","act.bypass_waf":"绕过 WAF","act.scheme":"回源协议（禁用源站组）","act.port":"回源端口（禁用源站组）",
       "act.rate_qps":"限速 QPS","act.rate_burst":"突发上限","act.rate_key":"限速维度",
       "act.inflight_limit":"在途上限","act.inflight_key":"在途维度","act.connect_timeout":"建连超时（ms）",
       "lk.client_ip":"按客户端 IP","lk.rule":"按规则总额","lk.rule_ip":"按规则 + IP",
@@ -2099,6 +2101,8 @@
       "waf.tip.mode":"block：命中即拒绝；monitor：只记录不拦，适合上线前观测误杀。",
       "waf.tip.threshold":"单请求累计 severity ≥ 该值即处置。4 表示单条高置信规则即可拦，1~3 的弱信号需要叠加。",
       "waf.tip.inspect":"仅当 Content-Length 已知且不超过该值时才缓冲 body 检查；chunked 或超限直接跳过并计入 waf_skipped。",
+      "tip.bypasswaf":"When on, this project/site skips gateway WAF entirely (no scoring, no body buffering, no frame headers). Useful behind another vendor's CDN to save CPU; per-path rules can override it.",
+      "tip.bypasswaf":"开启后该项目/站点不跑网关侧 WAF（不评分、不缓冲请求体、不加帧头）。前面挂了其他云厂商 CDN 时建议开启，省 CPU；规则动作里的「绕过 WAF」可按路径单独覆盖。",
       "waf.fam.dos.desc":"按 header / cookie / URL / body 体积与单 IP 连接行为拦截放大与慢速攻击。",
       "waf.fam.xml.desc":"检查 DOCTYPE、外部实体、XInclude 与嵌套深度，拦截 XXE 与实体炸弹。",
       "waf.fam.jwt.desc":"解析 token 的 header/claims，检查 alg、kid、exp；不做签名验签（网关没有签发方密钥）。",
@@ -2303,6 +2307,7 @@
       "st.f.edge_cache":"Edge cache (s)","st.f.edge_cache.ph":"empty = no s-maxage",
       "st.f.methods":"Allowed methods","st.f.methods.hint":"none checked = GET/HEAD only",
       "st.f.server":"Server header","st.f.server.ph":"empty = follow global",
+      "st.f.bypass_waf":"Bypass WAF",
       "st.empty":"No sites yet. Click \"New site\", fill host and root (e.g. optical.example.com → /srv/www/optical).",
       "cmd.failed":"Operation failed","cmd.timeout":"No reply from the gateway (8s) — check the connection",
       "gs.title":"Search","gs.go":"Go","gs.ph":"Search rules, routes, sites, apps, backends…",
@@ -2339,6 +2344,7 @@
       "ap.f.restart":"Restart on crash","ap.f.strip_prefix":"Strip prefix",
       "ap.f.cors":"CORS","ap.f.cors_origins":"CORS origins","ap.f.cors_methods":"CORS methods",
       "ap.f.cors_credentials":"CORS credentials",
+      "ap.f.bypass_waf":"Bypass WAF",
       "dm.title":"Process supervisor","dm.hint":"Supervisor-style hosting for a single binary: run user, directory, instances and env vars, auto-restart on crash",
       "dm.add":"+ New daemon","dm.save":"Save daemons","dm.saved":"Daemons saved",
       "dm.order":"Only keeps the command running — no port mapping or host binding (use Dynamic apps above for that). Every child gets PROCESS_NUM (from 0) and PROCESS_COUNT so it can shard or pick a port.",
@@ -2409,7 +2415,7 @@
       "act.cache_ttl":"Edge cache TTL (s)","act.browser_ttl":"Browser TTL (s)",
       "act.cache_key":"Custom cache key","act.server":"Response Server header","act.force_https":"Force HTTPS",
       "act.ws":"WebSocket","act.max_upload":"Max upload (bytes)","act.timeout":"Origin timeout (ms)",
-      "act.origin_group":"Origin group","act.upstream":"Upstream URL","act.expose_rule":"Expose rule name in header","act.gzip":"gzip","act.brotli":"brotli","act.scheme":"Upstream scheme (disables group)","act.port":"Upstream port (disables group)",
+      "act.origin_group":"Origin group","act.upstream":"Upstream URL","act.expose_rule":"Expose rule name in header","act.gzip":"gzip","act.brotli":"brotli","act.bypass_waf":"Bypass WAF","act.scheme":"Upstream scheme (disables group)","act.port":"Upstream port (disables group)",
       "act.rate_qps":"Rate limit QPS","act.rate_burst":"Burst","act.rate_key":"Rate limit key",
       "act.inflight_limit":"In-flight cap","act.inflight_key":"In-flight key","act.connect_timeout":"Connect timeout (ms)",
       "lk.client_ip":"per client IP","lk.rule":"per rule","lk.rule_ip":"per rule + IP",
@@ -3828,7 +3834,7 @@
   function blankSite(){
     return {
       name:"", enabled:true, hosts:[""], root:"public",
-      index:["index.html"], spa:false, cache_secs:0, edge_cache_secs:null, immutable:false, compress:null, headers:[]
+      index:["index.html"], spa:false, cache_secs:0, edge_cache_secs:null, immutable:false, compress:null, bypass_waf:false, headers:[]
     };
   }
 
@@ -3902,6 +3908,7 @@
           '<option value="br"'+(cmp==="br"?" selected":"")+'>'+esc(t("st.f.compress.br"))+'</option>'+
           '<option value="off"'+(cmp==="off"?" selected":"")+'>'+esc(t("st.f.compress.off"))+'</option>'+
         '</select></label>'+
+        '<label class="af"><span>'+esc(t("st.f.bypass_waf"))+'<i class="q" data-i18n-tip="tip.bypasswaf">?</i></span><select data-si="'+i+'" data-sk="bypass_waf"><option value="0"'+(site.bypass_waf?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(site.bypass_waf?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
       '</div></div>'+
     '</div>';
   }
@@ -3977,7 +3984,7 @@
         site[k] = el.value === "" ? null : Math.max(0, Number(el.value) || 0);
       } else if (k === "enabled"){
         site[k] = el.checked;
-      } else if (k === "spa" || k === "immutable"){
+      } else if (k === "spa" || k === "immutable" || k === "bypass_waf"){
         site[k] = el.value === "1";
       } else if (k === "method"){
         var mv = (el.getAttribute("data-mo") || "").toUpperCase();
@@ -4053,7 +4060,7 @@
     return {
       name:"", enabled:true, autostart:false, restart:true, kind:"python",
       cwd:"", command:"", entry:"", args:[], env:[], port:3000,
-      hosts:["*"], path_prefix:"/", strip_prefix:false, health_path:"",
+      hosts:["*"], path_prefix:"/", strip_prefix:false, health_path:"", bypass_waf:false,
       cors:{enabled:false, origins:["*"], methods:["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"],
             headers:[], expose:[], credentials:false, max_age:600}
     };
@@ -4120,6 +4127,7 @@
         '<label class="af"><span>'+esc(t("ap.f.autostart"))+'</span><select data-ai="'+i+'" data-ak="autostart"><option value="0"'+(app.autostart?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(app.autostart?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
         '<label class="af"><span>'+esc(t("ap.f.restart"))+'</span><select data-ai="'+i+'" data-ak="restart"><option value="0"'+(app.restart===false?" selected":"")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(app.restart===false?"":" selected")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
         '<label class="af"><span>'+esc(t("ap.f.strip_prefix"))+'</span><select data-ai="'+i+'" data-ak="strip_prefix"><option value="0"'+(app.strip_prefix?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(app.strip_prefix?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
+        '<label class="af"><span>'+esc(t("ap.f.bypass_waf"))+'<i class="q" data-i18n-tip="tip.bypasswaf">?</i></span><select data-ai="'+i+'" data-ak="bypass_waf"><option value="0"'+(app.bypass_waf?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(app.bypass_waf?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
         '<label class="af"><span>'+esc(t("ap.f.cors"))+'</span><select data-ai="'+i+'" data-ak="cors.enabled"><option value="0"'+(c.enabled?"":" selected")+'>'+esc(t("rl.no"))+'</option><option value="1"'+(c.enabled?" selected":"")+'>'+esc(t("rl.yes"))+'</option></select></label>'+
         '<label class="af"><span>'+esc(t("ap.f.cors_origins"))+'</span><input type="text" data-ai="'+i+'" data-ak="cors.origins" value="'+esc((c.origins||[]).join(", "))+'" placeholder="*, https://a.example.com"></label>'+
         '<label class="af"><span>'+esc(t("ap.f.cors_methods"))+'</span><input type="text" data-ai="'+i+'" data-ak="cors.methods" value="'+esc((c.methods||[]).join(","))+'" placeholder="GET,POST"></label>'+
@@ -4249,7 +4257,7 @@
       } else if (k === "port"){
         v = Number(v) || 0;
       } else if (k === "enabled" || k === "autostart" || k === "restart" || k === "strip_prefix"
-                 || k === "cors.enabled" || k === "cors.credentials"){
+                 || k === "bypass_waf" || k === "cors.enabled" || k === "cors.credentials"){
         v = el.value === "1";
       }
       setPath(app, k, v);
@@ -5061,6 +5069,7 @@
           actionField(r, i, "actions.ws", t("act.ws"), "select")+
           actionField(r, i, "actions.max_upload_bytes", t("act.max_upload"), "num", t("act.ph.upload"))+
           actionField(r, i, "actions.expose_rule_header", t("act.expose_rule"), "select")+
+          actionField(r, i, "actions.bypass_waf", t("act.bypass_waf"), "select")+
           actionField(r, i, "actions.redirect.status", t("act.redirect_status"), "num", "301")+
           actionField(r, i, "actions.redirect.to", t("act.redirect_to"), "text", "https://{host}{uri}")+
           actionField(r, i, "actions.custom_response.status", t("act.custom_status"), "num", "200")+
@@ -5089,6 +5098,7 @@
           actionField(r, i, "else_actions.gzip", t("act.gzip"), "select")+
           actionField(r, i, "else_actions.brotli", t("act.brotli"), "select")+
           actionField(r, i, "else_actions.expose_rule_header", t("act.expose_rule"), "select")+
+          actionField(r, i, "else_actions.bypass_waf", t("act.bypass_waf"), "select")+
         '</div>'+
       '</div>'+
       // 面板展开状态存在 state 里，不是只挂在 DOM 上：

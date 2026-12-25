@@ -237,6 +237,8 @@ pub struct SiteConfig {
     pub server_header: Option<String>,
     /// 额外响应头
     pub headers: Vec<(String, String)>,
+    /// 绕过 WAF：CDN 已经过滤过流量的站点关闭网关侧 WAF 评分，省 CPU。
+    pub bypass_waf: bool,
 }
 
 impl Default for SiteConfig {
@@ -255,6 +257,7 @@ impl Default for SiteConfig {
             allow_methods: Vec::new(),
             server_header: None,
             headers: Vec::new(),
+            bypass_waf: false,
         }
     }
 }

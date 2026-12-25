@@ -120,6 +120,10 @@ pub struct Actions {
     pub gzip: Option<bool>,
     /// 同上，brotli。None = 跟随全局 compression.brotli。
     pub brotli: Option<bool>,
+    /// 该规则命中的请求是否绕过 WAF（不评分、不缓冲 body、不加帧策略）。
+    /// None = 跟随项目/全局；Some(true) = 绕过；Some(false) = 强制走 WAF
+    /// （可在开了 bypass 的项目里把 /admin 这类路径单独拉回 WAF）。
+    pub bypass_waf: Option<bool>,
     /// 回源 URL 重写，支持 {path} {query} {uri}
     pub upstream_url_rewrite: Option<String>,
     /// URL 重定向：目标地址 + 状态码（301/302/307/308）
@@ -478,6 +482,9 @@ fn merge(dst: &mut Actions, src: &Actions) {
     if src.brotli.is_some() {
         dst.brotli = src.brotli;
     }
+    if src.bypass_waf.is_some() {
+        dst.bypass_waf = src.bypass_waf;
+    }
     if src.browser_ttl_secs.is_some() {
         dst.browser_ttl_secs = src.browser_ttl_secs;
     }
@@ -572,6 +579,24 @@ mod tests {
             actions,
             else_actions: None,
         }
+    }
+
+    #[test]
+    fn bypass_waf_action_merges_with_last_rule_wins() {
+        let h = http::HeaderMap::new();
+        let f = facts(&h);
+        let on = rule(
+            vec![m(MatchKind::Path, MatchOp::Prefix, "/static")],
+            Actions { bypass_waf: Some(true), ..Default::default() },
+        );
+        let out = resolve(&[on.clone()], &f);
+        assert_eq!(out.actions.bypass_waf, Some(true), "命中规则应带出 bypass_waf");
+        let off = rule(
+            vec![m(MatchKind::Path, MatchOp::Prefix, "/static")],
+            Actions { bypass_waf: Some(false), ..Default::default() },
+        );
+        let out = resolve(&[on, off], &f);
+        assert_eq!(out.actions.bypass_waf, Some(false), "后命中的规则覆盖前者");
     }
 
     #[test]

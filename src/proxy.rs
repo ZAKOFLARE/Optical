@@ -553,8 +553,13 @@ where
         method: &method_str,
     };
 
+    // ---- WAF 总开关（含绕过）----
+    // 身后已经挂了其他云厂商 CDN 时，WAF 收益低、每请求评分还白烧 CPU；
+    // 项目（app/site）或规则可显式绕过：规则 > 项目 > 全局 enabled。
+    let waf_on = waf_active(&cfg, act, &host_str, &path);
+
     // ---- DoS 体积闸门（读 body 之前就拦）----
-    let body_gate = if cfg.waf.enabled && cfg.waf.dos.enabled && cfg.waf.dos.max_body_bytes > 0 {
+    let body_gate = if waf_on && cfg.waf.dos.enabled && cfg.waf.dos.max_body_bytes > 0 {
         Some(cfg.waf.dos.max_body_bytes)
     } else {
         None
@@ -597,7 +602,8 @@ where
     //   max(检查窗口, 体积闸门)），边读边执行 max_body_bytes，超过检查窗口就停止
     //   缓冲、带着已读前缀继续流式转发。以前这类请求直接透传，WAF body 检查与
     //   max_body_bytes 闸门全被绕开——chunked 一挂就什么都不查了。
-    let inspect_limit = cfg.server.max_inspect_bytes;
+    // 绕过 WAF 时也不缓冲 body：没人看检查窗口，读了纯属浪费 CPU 和内存
+    let inspect_limit = if waf_on { cfg.server.max_inspect_bytes } else { 0 };
     let mut body_over_window = false;
     let (body_bytes, forward_body): (Option<Bytes>, ProxyBody) = if !is_ws
         && has_cl.is_some_and(|cl| cl > 0 && cl <= inspect_limit)
@@ -792,7 +798,7 @@ where
     }
 
     // ---- WAF ----
-    if cfg.waf.enabled {
+    if waf_on {
         let identity = jwt_identity(&parts.headers).unwrap_or_else(|| ip_str.clone());
         let view = RequestView {
             method: &parts.method,
@@ -1513,7 +1519,7 @@ where
     apply_server_header(&cfg, &mut rparts.headers);
 
     // ---- 帧限制 ----
-    if cfg.waf.enabled {
+    if waf_on {
         // 帧策略只打响应头，不参与"规则命中"统计，否则它会永远霸占 Top 榜
         waf::apply_frame_policy(&cfg.waf.frame, &mut rparts.headers);
     }
@@ -2047,6 +2053,30 @@ fn is_html_navigation(method: &Method, h: &http::HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|a| a.contains("text/html"))
         .unwrap_or(false)
+}
+
+/// 本请求是否需要走 WAF。false = 完全绕过：不缓冲 body、不评分、不做 dos 体积闸门、
+/// 不加帧响应头。优先级：全局 waf.enabled=false 一票否决；规则动作 Some(true)/Some(false)
+/// 可以明确绕过或拉回；都没指定时看命中的动态项目 / 静态站点有没有开 bypass_waf。
+fn waf_active(cfg: &Config, act: &crate::rules::Actions, host: &str, path: &str) -> bool {
+    if !cfg.waf.enabled {
+        return false;
+    }
+    match act.bypass_waf {
+        Some(true) => return false,
+        Some(false) => return true,
+        None => {}
+    }
+    // 只有真的配了 bypass 的项目才去走 pick（pick 里有大小写归一化分配），
+    // 默认配置下这里是两个几乎零成本的长度判断/短路。
+    let site_bypass = cfg.sites.iter().any(|s| s.enabled && s.bypass_waf)
+        && crate::sites::pick(&cfg.sites, host).is_some_and(|s| s.bypass_waf);
+    if site_bypass {
+        return false;
+    }
+    let app_bypass = cfg.apps.iter().any(|a| a.enabled && a.bypass_waf)
+        && crate::apps::pick(&cfg.apps, host, path).is_some_and(|a| a.bypass_waf);
+    !app_bypass
 }
 
 fn is_websocket_upgrade(h: &http::HeaderMap) -> bool {
@@ -2882,6 +2912,46 @@ mod tests {
         let peer: std::net::IpAddr = "10.0.0.9".parse().unwrap();
         let trusted = vec!["10.0.0.0/8".to_string()];
         assert_eq!(client_ip(&h, peer, &trusted, false).to_string(), "198.51.100.7");
+    }
+
+    #[test]
+    fn waf_can_be_bypassed_per_project_site_or_rule() {
+        let mut cfg = Config::default();
+        cfg.waf.enabled = true;
+        let none = crate::rules::Actions::default();
+        assert!(waf_active(&cfg, &none, "example.com", "/"), "默认走 WAF");
+
+        // 站点级绕过：只对该站点生效，其它域名照旧走 WAF
+        let mut site = crate::sites::SiteConfig::default();
+        site.name = "cdn-site".into();
+        site.hosts = vec!["cdn.example.com".into()];
+        site.bypass_waf = true;
+        cfg.sites.push(site);
+        assert!(!waf_active(&cfg, &none, "cdn.example.com", "/index.html"));
+        assert!(!waf_active(&cfg, &none, "cdn.example.com:443", "/"));
+        assert!(waf_active(&cfg, &none, "www.example.com", "/"));
+
+        // 站点开着 bypass 时，规则可以把某条路径单独拉回 WAF
+        let force_on = crate::rules::Actions { bypass_waf: Some(false), ..Default::default() };
+        assert!(waf_active(&cfg, &force_on, "cdn.example.com", "/admin"));
+
+        // 项目（app）级绕过：按 host + path_prefix 命中
+        let mut app = crate::apps::AppConfig::default();
+        app.name = "api".into();
+        app.hosts = vec!["api.example.com".into()];
+        app.path_prefix = "/v1".into();
+        app.bypass_waf = true;
+        cfg.apps.push(app);
+        assert!(!waf_active(&cfg, &none, "api.example.com", "/v1/users"));
+        assert!(waf_active(&cfg, &none, "api.example.com", "/other"));
+
+        // 规则级绕过：任何域名任何路径都能明确关掉
+        let skip = crate::rules::Actions { bypass_waf: Some(true), ..Default::default() };
+        assert!(!waf_active(&cfg, &skip, "www.example.com", "/"));
+
+        // 全局关掉时规则 Some(false) 也不能把它打开
+        cfg.waf.enabled = false;
+        assert!(!waf_active(&cfg, &force_on, "www.example.com", "/"));
     }
 
     #[test]
