@@ -143,6 +143,11 @@ pub struct ServerConfig {
     /// 默认 32。
     #[serde(default = "default_upstream_pool_max_idle")]
     pub upstream_pool_max_idle: usize,
+    /// 数据面 worker 数（每核一个 current_thread 运行时 + 独立 SO_REUSEPORT 监听）。
+    /// 0 = 自动（CPU 核数，受 CPU 亲和性与 cgroup 配额约束）。Windows 等不支持
+    /// SO_REUSEPORT 的平台忽略此项，退回单监听多线程运行时。
+    #[serde(default)]
+    pub worker_threads: usize,
 }
 
 fn default_true() -> bool {
@@ -981,6 +986,7 @@ impl Default for ServerConfig {
             upstream_keepalive_secs: default_upstream_keepalive(),
             upstream_pool_idle_secs: default_upstream_keepalive(),
             upstream_pool_max_idle: default_upstream_pool_max_idle(),
+            worker_threads: 0,
         }
     }
 }
@@ -2001,6 +2007,9 @@ impl Config {
 
         if self.server.heap_trim_secs > 3600 {
             errs.push("server.heap_trim_secs 必须在 0~3600 之间（0 = 关闭）".to_string());
+        }
+        if self.server.worker_threads > 256 {
+            errs.push("server.worker_threads 必须是 0（自动）或 ≤ 256".to_string());
         }
 
         if !(MIN_SAMPLE_MS..=MAX_SAMPLE_MS).contains(&self.metrics.sample_interval_ms) {

@@ -208,7 +208,8 @@ impl AppConfig {
 
 /// 命中哪个动态项目。精确域名优先于 `*`，路径前缀长的优先于短的。
 pub fn pick<'a>(apps: &'a [AppConfig], host: &str, path: &str) -> Option<&'a AppConfig> {
-    let h = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    // 每请求热路径：host 不再小写化分配，直接大小写不敏感比较
+    let h = host.split(':').next().unwrap_or(host);
     let mut best: Option<&AppConfig> = None;
     for app in apps.iter().filter(|a| a.enabled) {
         let prefix = if app.path_prefix.trim().is_empty() {
@@ -222,7 +223,7 @@ pub fn pick<'a>(apps: &'a [AppConfig], host: &str, path: &str) -> Option<&'a App
         let host_hit = app
             .hosts
             .iter()
-            .any(|p| p == "*" || p.split(':').next().unwrap_or(p).eq_ignore_ascii_case(&h));
+            .any(|p| p == "*" || p.split(':').next().unwrap_or(p).eq_ignore_ascii_case(h));
         if !host_hit {
             continue;
         }

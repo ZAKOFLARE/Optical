@@ -252,6 +252,118 @@ pub async fn serve_with_scheme(
     }
 }
 
+/// 数据面 worker 线程模型：每个监听器独占一个 OS 线程 + current_thread 运行时。
+///
+/// - SO_REUSEPORT 让内核在 SYN 阶段就把连接按四元组哈希分给各监听器，
+///   每个 worker 自己 accept 自己的连接，不再有一把全局 accept 队列；
+/// - current_thread 运行时保证一条连接的 future 永远只在本核被 poll，
+///   不会像多线程运行时那样被 work-stealing 在核间搬来搬去（连接本地的
+///   buffer、hyper 状态、线程本地统计分片都留在本核缓存里）；
+/// - 只有一个 worker 时（Windows / 不支持 SO_REUSEPORT / 显式 1 线程）
+///   退回调用方运行时里的普通路径，行为与原来一致。
+pub(crate) async fn run_worker_threads<F, Fut>(
+    state: Arc<AppState>,
+    name: &'static str,
+    mut factories: Vec<F>,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if factories.is_empty() {
+        anyhow::bail!("没有可用监听器");
+    }
+    if factories.len() == 1 {
+        return factories.pop().expect("len == 1")() .await;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Error>();
+    for (idx, make) in factories.into_iter().enumerate() {
+        let st = state.clone();
+        let tx = tx.clone();
+        std::thread::Builder::new()
+            .name(format!("optical-{name}-{idx}"))
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    // 每核一个阻塞池；热路径已不再用 spawn_blocking，
+                    // 留 32 个给冷路径（缓存未命中的读盘 / canonicalize）足够。
+                    .max_blocking_threads(32)
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = tx.send(anyhow::anyhow!("{name} worker 运行时创建失败: {e}"));
+                        return;
+                    }
+                };
+                let tx_inner = tx.clone();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rt.block_on(async move {
+                        match make().await {
+                            Err(e) => {
+                                let _ = tx_inner.send(e);
+                            }
+                            Ok(()) => {
+                                // 优雅排空：accept 循环退出后不能立刻 drop 运行时（会掐断在途连接），
+                                // 等在途连接归零或兜底超时再退出。
+                                let deadline =
+                                    tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+                                while st.active_conns() > 0 && tokio::time::Instant::now() < deadline {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                            }
+                        }
+                    });
+                }));
+                if let Err(_) = res {
+                    let _ = tx.send(anyhow::anyhow!("{name} worker 线程异常退出"));
+                }
+            })?;
+    }
+    drop(tx);
+    loop {
+        tokio::select! {
+            err = rx.recv() => {
+                match err {
+                    Some(e) => return Err(e),
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if state.is_draining() {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+                    while state.active_conns() > 0 && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 网关多监听器启动（每个 SO_REUSEPORT 监听器一个 worker 线程）。
+pub async fn serve_multi(
+    state: Arc<AppState>,
+    listeners: Vec<TcpListener>,
+    scheme: &'static str,
+) -> anyhow::Result<()> {
+    let factories: Vec<_> = listeners
+        .into_iter()
+        .map(|listener| {
+            let st = state.clone();
+            move || {
+                let st = st.clone();
+                async move { serve_with_scheme(st, listener, scheme).await }
+            }
+        })
+        .collect();
+    let name = if scheme == "https" { "https" } else { "http" };
+    run_worker_threads(state, name, factories).await
+}
+
 /// 单请求处理。
 /// 请求处理主链路。body 泛型化是为了让 HTTP/1.1、h2 和 HTTP/3 走同一套逻辑：
 /// hyper 给的是 `Incoming`，QUIC 给的是自定义 body，除此之外一行都不该分叉。
@@ -1002,7 +1114,6 @@ where
     // 没命中（或没这个文件）才继续走 routes，两条路互不干扰。
     if !cfg.sites.is_empty() && !is_ws {
         if let Some(site) = crate::sites::pick(&cfg.sites, &host_str) {
-            let site_name = site.display_name().to_string();
             let accept_enc = parts
                 .headers
                 .get(http::header::ACCEPT_ENCODING)
@@ -1059,7 +1170,7 @@ where
                         &ip_str,
                         resp.status().as_u16(),
                         crate::stats::ReqDims {
-                            route: &format!("site:{site_name}"),
+                            route: &format!("site:{}", site.display_name()),
                             backend: "",
                             host: &host_str,
                         },
@@ -2952,6 +3063,65 @@ mod tests {
         // 全局关掉时规则 Some(false) 也不能把它打开
         cfg.waf.enabled = false;
         assert!(!waf_active(&cfg, &force_on, "www.example.com", "/"));
+    }
+
+    #[tokio::test]
+    async fn worker_threads_propagate_errors_and_drain() {
+        let dir = std::env::temp_dir().join(format!("optical-workers-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mk_state = || {
+            Arc::new(AppState::new(
+                Config::default(),
+                dir.join("optical.toml"),
+                crate::config::Overrides::default(),
+            ))
+        };
+
+        // 任一 worker 报错，主运行时必须收到（不能静默挂着）
+        let st = mk_state();
+        let factories: Vec<_> = (0..2u8)
+            .map(|i| {
+                move || async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    if i == 0 {
+                        anyhow::bail!("boom from worker")
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    Ok(())
+                }
+            })
+            .collect();
+        let err = run_worker_threads(st, "testerr", factories)
+            .await
+            .expect_err("worker 报错必须冒泡");
+        assert!(err.to_string().contains("boom from worker"), "{err}");
+
+        // 排空：draining 置位后 worker 退出、主 future 收尾返回 Ok
+        let st = mk_state();
+        let st_for_factory = st.clone();
+        let factories: Vec<_> = (0..2)
+            .map(|_| {
+                let st = st_for_factory.clone();
+                move || {
+                    let st = st.clone();
+                    async move {
+                        while !st.is_draining() {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        Ok(())
+                    }
+                }
+            })
+            .collect();
+        let st2 = st.clone();
+        let h = tokio::spawn(async move { run_worker_threads(st2, "testdrain", factories).await });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        st.begin_drain();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(3), h)
+            .await
+            .expect("排空不应超时")
+            .unwrap();
+        assert!(res.is_ok(), "{res:?}");
     }
 
     #[test]

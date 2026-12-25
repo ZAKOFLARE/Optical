@@ -13,14 +13,15 @@ use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED
 use http::{Method, Response, StatusCode};
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// 静态文件内容缓存（按 mtime+size 失效，LRU + 字节预算淘汰）。
-/// 命中后零文件 IO：canonicalize×2 + read 这几个 spawn_blocking 在高并发下会把
-/// tokio 的 blocking 池（默认 512）打满——同一台机器上转发是绿的、静态页却卡 2s，
-/// 根因就在这里。只缓存 ≤1 MiB 的文件，大文件照旧读盘。
+/// 命中后零读盘（只剩一次同步 stat 校验 mtime/大小）：canonicalize×2 + read 这几个
+/// spawn_blocking 在高并发下会把 tokio 的 blocking 池（默认 512）打满——同一台机器上
+/// 转发是绿的、静态页却卡 2s，根因就在这里。只缓存 ≤1 MiB 的文件，大文件照旧读盘。
 ///
 /// 键里带编码：同一文件可能同时有 identity 和 gzip/br 两个变体，分别缓存，
 /// 避免「命中原始字节后每个请求再压一遍」的 CPU 热点。
@@ -39,45 +40,115 @@ struct CachedBody {
     mtime: u128,
     len: u64,
     body: bytes::Bytes,
-    /// 最近一次命中的序号。淘汰按它挑最小的——命中只写原子变量，
-    /// 不需要拿写锁，读并发不受影响。
+    /// 原始 ETag 基串（不含编码后缀）。编码变体的 ETag 由它派生。
+    base_etag: String,
+    /// 已经算好的响应 ETag（编码变体已带 `-gzip`/`-br` 后缀）：
+    /// 命中时直接 clone HeaderValue，不再每请求重新格式化 httpdate/ETag。
+    etag: http::HeaderValue,
+    lm: Option<http::HeaderValue>,
+    /// 最近一次命中的秒级时间戳（粗粒度，够 LRU 用；不再用一个全局原子计数器，
+    /// 8 核下每个请求 fetch_add 同一缓存行本身就是争用源）。
     used: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct FileCacheInner {
-    map: HashMap<CacheKey, CachedBody>,
+    map: HashMap<CacheKey, Arc<CachedBody>>,
     bytes: usize,
 }
 
 static FILE_CACHE: OnceLock<RwLock<FileCacheInner>> = OnceLock::new();
 
-/// 单调递增的命中序号，只用于 LRU 比较大小
-static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// 每工作线程一条"上次命中"快照：热点文件完全绕过 RwLock 与 HashMap 查找。
+/// 8 核压测时同一个 index.html 被所有核同时读，全局 RwLock 的读锁也在一条
+/// 共享缓存行上原子加减；线程本地快照把这个也省掉。
+struct HotFile {
+    key: CacheKey,
+    mtime: u128,
+    len: u64,
+    entry: Arc<CachedBody>,
+}
 
-fn tick() -> u64 {
-    CACHE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+thread_local! {
+    static HOT_FILE: RefCell<Option<HotFile>> = const { RefCell::new(None) };
+}
+
+fn now_secs() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs()
 }
 
 fn file_cache() -> &'static RwLock<FileCacheInner> {
     FILE_CACHE.get_or_init(|| RwLock::new(FileCacheInner::default()))
 }
 
-fn cache_get(key: &CacheKey, mtime: u128, len: u64) -> Option<bytes::Bytes> {
-    let g = file_cache().read().unwrap_or_else(|e| e.into_inner());
-    g.map
-        .get(key)
-        .filter(|c| c.mtime == mtime && c.len == len)
-        .map(|c| {
-            c.used.store(tick(), std::sync::atomic::Ordering::Relaxed);
-            c.body.clone()
-        })
+fn etag_value(base: &str, enc: Option<Enc>) -> http::HeaderValue {
+    let s = match enc {
+        Some(e) => format!("{}-{}\"", base.trim_end_matches('"'), e.as_str()),
+        None => base.to_string(),
+    };
+    http::HeaderValue::from_str(&s).unwrap_or_else(|_| http::HeaderValue::from_static("\"0\""))
 }
 
-fn cache_put(key: CacheKey, mtime: u128, len: u64, body: bytes::Bytes) {
+fn cache_get(key: &CacheKey, mtime: u128, len: u64) -> Option<Arc<CachedBody>> {
+    // 线程本地快照：键/大小/mtime 都没变就直接返回
+    if let Some(hit) = HOT_FILE.with(|cell| {
+        let g = cell.borrow();
+        g.as_ref()
+            .filter(|h| h.mtime == mtime && h.len == len && h.key == *key)
+            .map(|h| h.entry.clone())
+    }) {
+        return Some(hit);
+    }
+    let entry = {
+        let g = file_cache().read().unwrap_or_else(|e| e.into_inner());
+        let e = g
+            .map
+            .get(key)
+            .filter(|c| c.mtime == mtime && c.len == len)
+            .cloned()?;
+        // 只在秒级变化时写一次；其余请求只读（共享态，不触发缓存行失效）
+        let now = now_secs();
+        if e.used.load(std::sync::atomic::Ordering::Relaxed) != now {
+            e.used.store(now, std::sync::atomic::Ordering::Relaxed);
+        }
+        e
+    };
+    HOT_FILE.with(|cell| {
+        *cell.borrow_mut() = Some(HotFile {
+            key: key.clone(),
+            mtime,
+            len,
+            entry: entry.clone(),
+        });
+    });
+    Some(entry)
+}
+
+fn cache_put(
+    key: CacheKey,
+    mtime: u128,
+    len: u64,
+    body: bytes::Bytes,
+    base_etag: &str,
+    lm: Option<http::HeaderValue>,
+    enc: Option<Enc>,
+) {
     if body.is_empty() || body.len() > FILE_CACHE_MAX_FILE_BYTES {
         return;
     }
+    let etag = etag_value(base_etag, enc);
+    // 同键覆盖时把本线程的上一命中快照作废（同 mtime/len 的新内容不能读到旧快照）
+    HOT_FILE.with(|cell| {
+        let stale = cell
+            .borrow()
+            .as_ref()
+            .map(|h| h.key == key)
+            .unwrap_or(false);
+        if stale {
+            *cell.borrow_mut() = None;
+        }
+    });
     let mut g = file_cache().write().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = g.map.remove(&key) {
         g.bytes = g.bytes.saturating_sub(old.body.len());
@@ -85,16 +156,17 @@ fn cache_put(key: CacheKey, mtime: u128, len: u64, body: bytes::Bytes) {
     g.bytes += body.len();
     g.map.insert(
         key,
-        CachedBody {
+        Arc::new(CachedBody {
             mtime,
             len,
             body,
-            used: std::sync::atomic::AtomicU64::new(tick()),
-        },
+            base_etag: base_etag.to_string(),
+            etag,
+            lm,
+            used: std::sync::atomic::AtomicU64::new(now_secs()),
+        }),
     );
     // LRU + 字节预算：超限就挑"最久没被命中"的那个逐出，直到回到预算内。
-    // 逐出是低频动作（只有写入时可能触发），O(n) 扫描换来的是真正的 LRU——
-    // 按插入顺序淘汰（FIFO）会把热点文件在冷文件轮换时挤掉。
     while (g.bytes > FILE_CACHE_MAX_BYTES || g.map.len() > FILE_CACHE_MAX_ENTRIES)
         && g.map.len() > 1
     {
@@ -295,6 +367,28 @@ impl SiteConfig {
         out
     }
 
+    /// 热路径用：判断某个方法是否放行，不构造 Vec<Method>（每请求都调）。
+    pub fn allows_method(&self, method: &Method) -> bool {
+        let m = method.as_str();
+        let mut any = false;
+        for raw in &self.allow_methods {
+            let s = raw.trim();
+            if s.is_empty() {
+                continue;
+            }
+            any = true;
+            if s.eq_ignore_ascii_case(m)
+                || (*method == Method::HEAD && s.eq_ignore_ascii_case("GET"))
+            {
+                return true;
+            }
+        }
+        if !any {
+            return *method == Method::GET || *method == Method::HEAD;
+        }
+        false
+    }
+
     /// 405 响应里的 `Allow:` 值，顺序稳定便于测试与人工核对
     pub fn allow_header_value(&self) -> String {
         self.allowed_methods()
@@ -328,16 +422,16 @@ fn strip_port(host: &str) -> &str {
 
 /// 命中哪个站点。精确域名优先于 `*`，避免兜底站点抢走真实域名的请求。
 pub fn pick<'a>(sites: &'a [SiteConfig], host: &str) -> Option<&'a SiteConfig> {
-    let h = strip_port(host).to_ascii_lowercase();
+    // 每请求都调用：不再给 host 和每个站点域名分配小写 String，直接大小写不敏感比较
+    let h = strip_port(host);
     let mut wildcard = None;
     for s in sites.iter().filter(|s| s.enabled) {
         for p in &s.hosts {
-            let p = strip_port(p).to_ascii_lowercase();
-            if p == h && p != "*" {
-                return Some(s);
-            }
+            let p = strip_port(p);
             if p == "*" {
                 wildcard = Some(s);
+            } else if p.eq_ignore_ascii_case(h) {
+                return Some(s);
             }
         }
     }
@@ -382,36 +476,65 @@ fn safe_rel(path: &str) -> Option<PathBuf> {
 }
 
 fn mime_of(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "ico" => "image/x-icon",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "txt" | "md" => "text/plain; charset=utf-8",
-        "xml" => "application/xml; charset=utf-8",
-        "pdf" => "application/pdf",
-        "wasm" => "application/wasm",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mp3" => "audio/mpeg",
-        _ => "application/octet-stream",
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let eq = |s: &str| ext.eq_ignore_ascii_case(s);
+    if eq("html") || eq("htm") {
+        "text/html; charset=utf-8"
+    } else if eq("css") {
+        "text/css; charset=utf-8"
+    } else if eq("js") || eq("mjs") {
+        "text/javascript; charset=utf-8"
+    } else if eq("json") {
+        "application/json; charset=utf-8"
+    } else if eq("svg") {
+        "image/svg+xml"
+    } else if eq("png") {
+        "image/png"
+    } else if eq("jpg") || eq("jpeg") {
+        "image/jpeg"
+    } else if eq("gif") {
+        "image/gif"
+    } else if eq("webp") {
+        "image/webp"
+    } else if eq("avif") {
+        "image/avif"
+    } else if eq("ico") {
+        "image/x-icon"
+    } else if eq("woff") {
+        "font/woff"
+    } else if eq("woff2") {
+        "font/woff2"
+    } else if eq("ttf") {
+        "font/ttf"
+    } else if eq("otf") {
+        "font/otf"
+    } else if eq("txt") || eq("md") {
+        "text/plain; charset=utf-8"
+    } else if eq("xml") {
+        "application/xml; charset=utf-8"
+    } else if eq("pdf") {
+        "application/pdf"
+    } else if eq("wasm") {
+        "application/wasm"
+    } else if eq("mp4") {
+        "video/mp4"
+    } else if eq("webm") {
+        "video/webm"
+    } else if eq("mp3") {
+        "audio/mpeg"
+    } else {
+        "application/octet-stream"
     }
+}
+
+/// 已经是压缩产物 / 本身不可压的扩展名：不再二次压缩。
+fn is_precompressed(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    const EXTS: &[&str] = &[
+        "gz", "br", "zst", "zip", "7z", "xz", "bz2", "tgz", "rar", "jpg", "jpeg", "png", "webp",
+        "avif", "mp4", "webm", "mp3", "woff2", "woff",
+    ];
+    EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 /// 文件元信息 → (ETag, Last-Modified)
@@ -459,7 +582,7 @@ fn build(
     status: StatusCode,
     body: bytes::Bytes,
     mime: &str,
-    etag: Option<String>,
+    etag: Option<HeaderValue>,
     lm: Option<HeaderValue>,
     site: &SiteConfig,
 ) -> Response<ProxyBody> {
@@ -477,6 +600,12 @@ fn build(
     // Cache-Control 分两层：max-age 管浏览器，s-maxage 管中间的共享缓存（CDN/边缘）。
     // 站点在 EdgeOne 后面时，这两个数字往往是分开调的：页面让浏览器每次回源验证，
     // 但允许边缘扛住流量；反之也可以让浏览器长缓存、边缘短缓存。
+    // 最常见的默认（cache_secs=0 且无边缘缓存）直接静态 HeaderValue，不再每请求 format
+    let cc_static: Option<&'static str> = if site.cache_secs == 0 && site.edge_cache_secs.is_none() {
+        Some("no-cache")
+    } else {
+        None
+    };
     let cc = match (site.cache_secs, site.edge_cache_secs) {
         (0, None) => "no-cache".to_string(),
         // 只配了边缘缓存：浏览器每次验证，边缘可以存
@@ -492,7 +621,10 @@ fn build(
         }
         (n, Some(e)) => format!("public, max-age={n}, s-maxage={e}"),
     };
-    b = b.header(CACHE_CONTROL, cc);
+    b = match cc_static {
+        Some(v) => b.header(CACHE_CONTROL, v),
+        None => b.header(CACHE_CONTROL, cc),
+    };
     for (k, v) in &site.headers {
         if let (Ok(n), Ok(val)) = (
             http::header::HeaderName::from_bytes(k.as_bytes()),
@@ -528,13 +660,14 @@ async fn resolve_file(
     site: &SiteConfig,
 ) -> Option<(PathBuf, std::fs::Metadata)> {
     let full = root.join(rel);
-    // 只用 async metadata：std::path 的 is_dir()/is_file() 是同步阻塞 syscall，
-    // 在 async 里直接跑会把 worker 堵死；顺手把 metadata 带出去，后面不再重复 stat。
-    let meta = tokio::fs::metadata(&full).await.ok()?;
+    // 直接同步 stat：元数据命中页缓存只要 ~1µs，而 tokio::fs::metadata 每次都要
+    // spawn_blocking 派发到阻塞线程池再唤醒回来（几十 µs + 线程暴涨到 512）。
+    // 静态文件热路径上按请求一次，这个"省 worker 阻塞"的代价远大于收益。
+    let meta = std::fs::metadata(&full).ok()?;
     if meta.is_dir() {
         for name in &site.index {
             let cand = full.join(name);
-            if let Ok(m) = tokio::fs::metadata(&cand).await {
+            if let Ok(m) = std::fs::metadata(&cand) {
                 if m.is_file() {
                     return Some((cand, m));
                 }
@@ -565,7 +698,7 @@ pub async fn serve_site(
     // 方法白名单只对"这个站点里真实存在的文件"生效。以前顺序反了：先判方法再找文件，
     // 同域名下 `/api/xxx` 的 POST/PUT/DELETE 还没轮到路由就被站点回了 405。
     // 路径不对应站点文件时返回 None，交给后面的 routes / 上游处理。
-    if !site.allowed_methods().iter().any(|m| m == method) {
+    if !site.allows_method(method) {
         if found.is_none() {
             return None;
         }
@@ -583,7 +716,7 @@ pub async fn serve_site(
         // SPA 路由：没有扩展名就当它是前端路由，回首页
         for name in &site.index {
             let cand = root.join(name);
-            if let Ok(m) = tokio::fs::metadata(&cand).await {
+            if let Ok(m) = std::fs::metadata(&cand) {
                 if m.is_file() {
                     resolved = Some((cand, m));
                     break;
@@ -619,15 +752,7 @@ pub async fn serve_site(
     // 命中后既不读盘也不重新压缩。
     // 已经是压缩产物（或本身不可压）的扩展名再压一遍只会更大，
     // 而且会让 Content-Encoding 与文件真实内容对不上
-    let precompressed = matches!(
-        file.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .as_str(),
-        "gz" | "br" | "zst" | "zip" | "7z" | "xz" | "bz2" | "tgz" | "rar" | "jpg" | "jpeg"
-            | "png" | "webp" | "avif" | "mp4" | "webm" | "mp3" | "woff2" | "woff"
-    );
+    let precompressed = is_precompressed(&file);
     let enc_eligible: Option<Enc> = if method != Method::HEAD && !precompressed {
         accept_encoding
             .and_then(|a| negotiate(a, &effective))
@@ -659,7 +784,14 @@ pub async fn serve_site(
         )
         .boxed();
         let (base_etag, lm) = validators(&meta);
-        let mut resp = build(StatusCode::OK, bytes::Bytes::new(), mime, Some(base_etag), lm, site);
+        let mut resp = build(
+            StatusCode::OK,
+            bytes::Bytes::new(),
+            mime,
+            Some(etag_value(&base_etag, None)),
+            lm,
+            site,
+        );
         // build 里按空 body 算的长度是 0，这里改回真实文件大小
         resp.headers_mut().insert(
             http::header::CONTENT_LENGTH,
@@ -677,47 +809,70 @@ pub async fn serve_site(
         return Some(resp);
     }
 
-    let (mut body, enc_used): (bytes::Bytes, Option<Enc>) = if let Some(b) = cache_get(&key, mtime, len) {
-        (b, enc_eligible)
-    } else {
-        // 未命中才做安全校验（软链接不得穿出根目录）并读盘。
-        // 先试 identity 变体，避免只为补一个编码变体就重新读一遍盘。
-        let identity_key = CacheKey { path: file.clone(), enc: None };
-        let raw = if let Some(b) = cache_get(&identity_key, mtime, len) {
-            b
+    let (mut body, enc_used, etag_hdr, lm_hdr): (bytes::Bytes, Option<Enc>, HeaderValue, Option<HeaderValue>) =
+        if let Some(hit) = cache_get(&key, mtime, len) {
+            (hit.body.clone(), enc_eligible, hit.etag.clone(), hit.lm.clone())
         } else {
-            let canon_root = tokio::fs::canonicalize(&root).await.ok();
-            let canon = match tokio::fs::canonicalize(&file).await {
-                Ok(c) => c,
-                Err(_) => return None,
-            };
-            if let Some(cr) = canon_root {
-                if !canon.starts_with(&cr) {
-                    return None;
-                }
-            }
-            if method == Method::HEAD {
-                bytes::Bytes::new()
-            } else {
-                let raw = bytes::Bytes::from(tokio::fs::read(&canon).await.ok()?);
-                cache_put(identity_key, mtime, len, raw.clone());
-                raw
+            // 未命中才做安全校验（软链接不得穿出根目录）并读盘。
+            // 先试 identity 变体，避免只为补一个编码变体就重新读一遍盘。
+            let identity_key = CacheKey { path: file.clone(), enc: None };
+            let (raw, base_etag, lm_hdr): (bytes::Bytes, String, Option<HeaderValue>) =
+                if let Some(hit) = cache_get(&identity_key, mtime, len) {
+                    (hit.body.clone(), hit.base_etag.clone(), hit.lm.clone())
+                } else {
+                    let canon_root = tokio::fs::canonicalize(&root).await.ok();
+                    let canon = match tokio::fs::canonicalize(&file).await {
+                        Ok(c) => c,
+                        Err(_) => return None,
+                    };
+                    if let Some(cr) = canon_root {
+                        if !canon.starts_with(&cr) {
+                            return None;
+                        }
+                    }
+                    // validators 只在读盘时算一次，之后命中缓存直接复用
+                    let (b, lm) = validators(&meta);
+                    let raw = if method == Method::HEAD {
+                        bytes::Bytes::new()
+                    } else {
+                        let raw = bytes::Bytes::from(tokio::fs::read(&canon).await.ok()?);
+                        cache_put(
+                            identity_key,
+                            mtime,
+                            len,
+                            raw.clone(),
+                            &b,
+                            lm.clone(),
+                            None,
+                        );
+                        raw
+                    };
+                    (raw, b, lm)
+                };
+
+            match enc_eligible {
+                Some(enc) => match encode(enc, &raw, effective.level) {
+                    // 压完反而更大（小文件常见）就直传，别为了"压过"而变大
+                    Ok(z) if z.len() < raw.len() => {
+                        let zb = bytes::Bytes::from(z);
+                        if !zb.is_empty() {
+                            cache_put(
+                                key.clone(),
+                                mtime,
+                                len,
+                                zb.clone(),
+                                &base_etag,
+                                lm_hdr.clone(),
+                                Some(enc),
+                            );
+                        }
+                        (zb, Some(enc), etag_value(&base_etag, Some(enc)), lm_hdr)
+                    }
+                    _ => (raw, None, etag_value(&base_etag, None), lm_hdr),
+                },
+                None => (raw, None, etag_value(&base_etag, None), lm_hdr),
             }
         };
-
-        match enc_eligible {
-            Some(enc) => match encode(enc, &raw, effective.level) {
-                // 压完反而更大（小文件常见）就直传，别为了"压过"而变大
-                Ok(z) if z.len() < raw.len() => {
-                    let zb = bytes::Bytes::from(z);
-                    cache_put(key, mtime, len, zb.clone());
-                    (zb, Some(enc))
-                }
-                _ => (raw, None),
-            },
-            None => (raw, None),
-        }
-    };
 
     // HEAD 只回头部。命中缓存时上面会把整块字节带出来，这里必须清空——
     // 否则 HEAD 响应会带上实体（Content-Length 还会被下面改回文件大小，长度与实体对不上）。
@@ -725,15 +880,8 @@ pub async fn serve_site(
         body = bytes::Bytes::new();
     }
 
-    let (base_etag, lm) = validators(&meta);
-    // ETag 必须区分编码，否则缓存会把 gzip 的字节配上原来未压缩的标签，
-    // 客户端条件请求就会 304 到错的表示。
-    let etag = match enc_used {
-        Some(enc) => format!("{}-{}\"", base_etag.trim_end_matches('"'), enc.as_str()),
-        None => base_etag,
-    };
-
-    let mut resp = build(StatusCode::OK, body, mime, Some(etag), lm, site);
+    // ETag 必须区分编码：key 按编码分开缓存，命中时 etag_hdr 已经是对应变体的标签
+    let mut resp = build(StatusCode::OK, body, mime, Some(etag_hdr), lm_hdr, site);
     if let Some(enc) = enc_used {
         resp.headers_mut().insert(
             http::header::CONTENT_ENCODING,
@@ -939,11 +1087,11 @@ mod tests {
         let p = PathBuf::from("C:/cache-test/variants.txt");
         let identity = CacheKey { path: p.clone(), enc: None };
         let gz = CacheKey { path: p.clone(), enc: Some(Enc::Gzip) };
-        cache_put(identity.clone(), 1, 3, bytes::Bytes::from_static(b"raw"));
-        cache_put(gz.clone(), 1, 3, bytes::Bytes::from_static(b"gz!"));
+        cache_put(identity.clone(), 1, 3, bytes::Bytes::from_static(b"raw"), "\"e1\"", None, None);
+        cache_put(gz.clone(), 1, 3, bytes::Bytes::from_static(b"gz!"), "\"e1\"", None, Some(Enc::Gzip));
 
-        assert_eq!(cache_get(&identity, 1, 3).unwrap(), &b"raw"[..]);
-        assert_eq!(cache_get(&gz, 1, 3).unwrap(), &b"gz!"[..]);
+        assert_eq!(cache_get(&identity, 1, 3).unwrap().body, &b"raw"[..]);
+        assert_eq!(cache_get(&gz, 1, 3).unwrap().body, &b"gz!"[..]);
         // mtime 或大小变了就不算命中
         assert!(cache_get(&identity, 2, 3).is_none());
         assert!(cache_get(&identity, 1, 99).is_none());
@@ -953,12 +1101,12 @@ mod tests {
     fn cache_refuses_empty_and_oversized_bodies() {
         // 空体绝不能进缓存：HEAD 走的就是空体，写进去会让后续 GET 命中 0 字节
         let empty = CacheKey { path: PathBuf::from("C:/cache-test/empty"), enc: None };
-        cache_put(empty.clone(), 1, 0, bytes::Bytes::new());
+        cache_put(empty.clone(), 1, 0, bytes::Bytes::new(), "\"e\"", None, None);
         assert!(cache_get(&empty, 1, 0).is_none());
 
         let big = CacheKey { path: PathBuf::from("C:/cache-test/big"), enc: None };
         let oversized = bytes::Bytes::from(vec![7u8; FILE_CACHE_MAX_FILE_BYTES + 1]);
-        cache_put(big.clone(), 1, 1, oversized);
+        cache_put(big.clone(), 1, 1, oversized, "\"e\"", None, None);
         assert!(cache_get(&big, 1, 1).is_none());
     }
 

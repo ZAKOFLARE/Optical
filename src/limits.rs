@@ -11,8 +11,9 @@
 //!   在被打的时候，这张表本身就会变成新的内存漏洞——防 DoS 的组件不能
 //!   自己成为 DoS 入口。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,33 +32,70 @@ impl Verdict {
     }
 }
 
+/// 按键计数的分片数。默认配置（全局 4096 / 单 IP 128）走的就是按键计数，
+/// 原来单 IP 压测每请求要两次抢同一把全局锁 + 分配一个 String，8 核下直接串死。
+const INFLIGHT_SHARDS: usize = 16;
+
+struct KeyCounter {
+    count: AtomicUsize,
+}
+
 /// 在途计数。总上限与"按键上限"可以同时用，也可以只用其中一个（0 = 不限）。
-#[derive(Default)]
 pub struct InFlight {
+    /// 实例编号：区分线程本地"上一把键"缓存属于哪个 InFlight
+    /// （backpressure 与 rule_inflight 共用同一个 TLS 槽）。
+    id: u64,
     total: AtomicUsize,
     /// 按键计数。键是"规则名|客户端 IP"或纯 IP，取决于调用方。
-    per_key: Mutex<HashMap<String, usize>>,
+    /// 分片 + Arc<AtomicUsize>：命中键零分配，归还时只做一次原子减，不抢锁。
+    shards: Vec<Mutex<HashMap<String, Arc<KeyCounter>>>>,
+}
+
+impl Default for InFlight {
+    fn default() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            total: AtomicUsize::new(0),
+            shards: (0..INFLIGHT_SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+        }
+    }
+}
+
+/// 线程本地热键缓存：单 IP 压测 / 同 IP 连续请求命中时，连分片锁和哈希都不碰。
+/// 占用很小（每线程一条键），键切换时才会分配一次 String。
+struct HotKey {
+    owner: u64,
+    key: String,
+    counter: Arc<KeyCounter>,
+}
+
+thread_local! {
+    static HOT_KEY: RefCell<Option<HotKey>> = const { RefCell::new(None) };
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// 在途凭证。Drop 时自动归还——所有提前 return 的路径都不会漏减计数。
 pub struct InFlightGuard {
     owner: Arc<InFlight>,
-    key: Option<String>,
+    key: Option<Arc<KeyCounter>>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.owner.total.fetch_sub(1, Ordering::Relaxed);
         if let Some(k) = self.key.take() {
-            let mut g = self.owner.per_key.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = g.get_mut(&k) {
-                *n = n.saturating_sub(1);
-                // 归零就删键：不移除的话，这张表会随着访问过的 IP 数量无限增长，
-                // 那正是我们要防的东西。
-                if *n == 0 {
-                    g.remove(&k);
-                }
-            }
+            // 只减原子计数：不抢锁、不哈希、不分配。键归零后的表项由低概率的
+            // 容量清理回收（见 acquire_counter），内存仍有上界。
+            k.count.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -71,6 +109,43 @@ impl InFlight {
         self.total.load(Ordering::Relaxed)
     }
 
+    fn acquire_counter(&self, key: &str) -> Arc<KeyCounter> {
+        if let Some(c) = HOT_KEY.with(|cell| {
+            let g = cell.borrow();
+            g.as_ref()
+                .filter(|h| h.owner == self.id && h.key == key)
+                .map(|h| h.counter.clone())
+        }) {
+            return c;
+        }
+        let idx = (fnv1a(key) as usize) & (INFLIGHT_SHARDS - 1);
+        let mut g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        let counter = match g.get(key) {
+            Some(c) => c.clone(),
+            None => {
+                // 表长到阈值才清一次：删掉计数归零且没有线程本地缓存的键，
+                // 避免「访问过的 IP 把防 DoS 的表自己撑爆」。
+                if g.len() >= 2048 {
+                    g.retain(|_, v| {
+                        v.count.load(Ordering::Relaxed) > 0 || Arc::strong_count(v) > 1
+                    });
+                }
+                let c = Arc::new(KeyCounter { count: AtomicUsize::new(0) });
+                g.insert(key.to_string(), c.clone());
+                c
+            }
+        };
+        drop(g);
+        HOT_KEY.with(|cell| {
+            *cell.borrow_mut() = Some(HotKey {
+                owner: self.id,
+                key: key.to_string(),
+                counter: counter.clone(),
+            });
+        });
+        counter
+    }
+
     /// 尝试进入。`max_total` / `max_per_key` 为 0 表示该项不限。
     pub fn try_enter(
         self: &Arc<Self>,
@@ -78,32 +153,62 @@ impl InFlight {
         max_total: usize,
         max_per_key: usize,
     ) -> Option<InFlightGuard> {
-        // 总闸：纯原子读，不需要碰 per_key 锁
-        if max_total > 0 && self.total.load(Ordering::Relaxed) >= max_total {
-            return None;
-        }
-        // per-key 计数只在需要 per-key 限时才维护。很多部署只开全局上限，
-        // 这里就不该为每个请求白抢一把 Mutex——快路径零锁。
-        let track_key = max_per_key > 0;
-        if track_key {
-            let mut g = self.per_key.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(k) = key {
-                if g.get(k).copied().unwrap_or(0) >= max_per_key {
-                    return None;
-                }
-            }
-            self.total.fetch_add(1, Ordering::Relaxed);
-            if let Some(k) = key {
-                *g.entry(k.to_string()).or_insert(0) += 1;
+        // 总闸：原子预占（超限立刻退回），避免 load-then-add 的并发超卖。
+        if max_total > 0 {
+            let prev = self.total.fetch_add(1, Ordering::Relaxed);
+            if prev >= max_total {
+                self.total.fetch_sub(1, Ordering::Relaxed);
+                return None;
             }
         } else {
             self.total.fetch_add(1, Ordering::Relaxed);
         }
+        // 单键上限在「总量上限 <= 单键上限」时被总闸蕴含（总量已封顶，
+        // 任一键不可能先到单键线），没必要为它维护计数表——这也正好把
+        // 「总量 / 单 IP 都放开到大数」的压测场景变成纯原子快路径。
+        let track_key =
+            max_per_key > 0 && key.is_some() && (max_total == 0 || max_per_key < max_total);
+        if !track_key {
+            return Some(InFlightGuard { owner: self.clone(), key: None });
+        }
+        let k = key.unwrap();
+        let counter = self.acquire_counter(k);
+        let prev = counter.count.fetch_add(1, Ordering::Relaxed);
+        if prev >= max_per_key {
+            counter.count.fetch_sub(1, Ordering::Relaxed);
+            self.total.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
         Some(InFlightGuard {
             owner: self.clone(),
-            // 不跟踪键就传 None，Drop 时也不会去抢锁归还
-            key: if track_key { key.map(str::to_string) } else { None },
+            key: Some(counter),
         })
+    }
+
+    #[cfg(test)]
+    fn key_count(&self, key: &str) -> Option<usize> {
+        let idx = (fnv1a(key) as usize) & (INFLIGHT_SHARDS - 1);
+        let g = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        g.get(key).map(|c| c.count.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    fn evict_idle_for_test(&self) -> usize {
+        // 先清掉线程本地缓存（它持有 Arc，会让 strong_count > 1）
+        HOT_KEY.with(|cell| {
+            let mut g = cell.borrow_mut();
+            if g.as_ref().map(|h| h.owner == self.id).unwrap_or(false) {
+                *g = None;
+            }
+        });
+        let mut removed = 0;
+        for sh in &self.shards {
+            let mut g = sh.lock().unwrap_or_else(|e| e.into_inner());
+            let before = g.len();
+            g.retain(|_, v| v.count.load(Ordering::Relaxed) > 0);
+            removed += before - g.len();
+        }
+        removed
     }
 }
 
@@ -219,7 +324,7 @@ mod tests {
         assert_eq!(bp.current(), 3);
         drop(a);
         assert_eq!(bp.current(), 2);
-        assert_eq!(*bp.per_key.lock().unwrap().get("1.1.1.1").unwrap(), 1);
+        assert_eq!(bp.key_count("1.1.1.1"), Some(1));
     }
 
     #[test]
@@ -235,9 +340,51 @@ mod tests {
         // 这条是防"防 DoS 的组件自己变成内存漏洞"：键必须能自己消失
         let bp: Arc<InFlight> = Arc::new(InFlight::new());
         let g = bp.try_enter(Some("9.9.9.9"), 0, 5).unwrap();
-        assert_eq!(*bp.per_key.lock().unwrap().get("9.9.9.9").unwrap(), 1);
+        assert_eq!(bp.key_count("9.9.9.9"), Some(1));
         drop(g);
-        assert!(bp.per_key.lock().unwrap().is_empty(), "归零的键要删掉");
+        assert_eq!(bp.key_count("9.9.9.9"), Some(0), "归零后计数回到 0");
+        // 清理后表项必须能收回：否则表会随访问过的 IP 无限增长
+        assert_eq!(bp.evict_idle_for_test(), 1);
+        assert_eq!(bp.key_count("9.9.9.9"), None, "归零的键要能被回收");
+    }
+
+    #[test]
+    fn per_key_tracking_is_skipped_when_total_cap_implies_it() {
+        // 总量 1000 / 单键 1000：单键约束被总闸蕴含，不该再维护键表
+        let bp: Arc<InFlight> = Arc::new(InFlight::new());
+        let _g = bp.try_enter(Some("7.7.7.7"), 1000, 1000).unwrap();
+        assert_eq!(bp.key_count("7.7.7.7"), None, "不应为被总闸蕴含的单键限制建表");
+        // 总量 1000 / 单键 10：必须真的按键限
+        let bp2: Arc<InFlight> = Arc::new(InFlight::new());
+        let mut held = Vec::new();
+        for _ in 0..10 {
+            held.push(bp2.try_enter(Some("8.8.8.8"), 1000, 10).unwrap());
+        }
+        assert!(bp2.try_enter(Some("8.8.8.8"), 1000, 10).is_none(), "单键到上限要拒");
+        assert!(bp2.try_enter(Some("9.9.9.9"), 1000, 10).is_some(), "别的键不受影响");
+    }
+
+    #[test]
+    fn concurrent_in_flight_never_exceeds_total_cap() {
+        let bp: Arc<InFlight> = Arc::new(InFlight::new());
+        let mut threads = Vec::new();
+        for t in 0..8 {
+            let bp = bp.clone();
+            threads.push(std::thread::spawn(move || {
+                let mut kept = Vec::new();
+                for i in 0..2000 {
+                    let key = format!("10.0.0.{}", (t * 13 + i) % 200);
+                    if let Some(g) = bp.try_enter(Some(&key), 64, 0) {
+                        kept.push(g);
+                    }
+                }
+                kept
+            }));
+        }
+        let kept: Vec<_> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        assert!(bp.current() <= 64, "在途数超卖: {}", bp.current());
+        drop(kept);
+        assert_eq!(bp.current(), 0);
     }
 
     #[test]

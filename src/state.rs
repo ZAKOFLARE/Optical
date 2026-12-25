@@ -26,64 +26,144 @@ use tokio::sync::RwLock;
 /// 计数器上限，防止被扫描器刷爆内存
 const MAX_TRACKED_KEYS: usize = 2048;
 
-#[derive(Debug, Default)]
-pub struct Metrics {
-    pub requests: AtomicU64,
-    pub errors: AtomicU64,
-    pub upstream_ms: AtomicU64,
-    pub reloads: AtomicU64,
-    pub bytes_in: AtomicU64,
-    pub bytes_out: AtomicU64,
-    pub cache_hit: AtomicU64,
-    pub cache_miss: AtomicU64,
-    pub waf_hits: AtomicU64,
-    pub waf_blocks: AtomicU64,
-    pub waf_skipped: AtomicU64,
-    /// 被 IP 名单挡掉的请求数（与 WAF 拦截分开算，混在一起就说不清查的是什么）
-    pub ip_blocks: AtomicU64,
-    /// 被背压拒掉的请求数（在途上限）。和 WAF 拦截分开：
-    /// 这个数是"资源不够"而不是"请求可疑"，处理方式完全不同。
-    pub backpressure_rejects: AtomicU64,
-    /// 被规则限速拒掉的请求数（QPS 令牌桶）
-    pub rate_limited: AtomicU64,
-    pub ws_upgrades: AtomicU64,
-    /// 当前管理面 WebSocket 连接数（0 = 前端已回退到轮询）
-    pub ws_clients: AtomicU64,
-    pub tls_handshakes: AtomicU64,
-    /// 压缩省下的字节数（原长 - 压缩后），用来回答"这功能到底值不值得开"
-    pub bytes_saved: AtomicU64,
-    /// UA 计数
-    pub ua: Mutex<HashMap<String, u64>>,
-    /// 客户端 IP 计数
-    pub ip: Mutex<HashMap<String, u64>>,
-    /// 规则命中计数
-    pub rules: Mutex<HashMap<String, u64>>,
-    /// 状态码分布
-    pub status: Mutex<HashMap<u16, u64>>,
+/// 统计分片数。每请求的 UA/IP/状态码/排行榜聚合以前全挤在一把全局 Mutex 上，
+/// 8 核压测时这把锁把吞吐卡在 ~18 万 req/s（再多核也只是排队）。
+/// 按工作线程固定分片后各核写各自的分片，锁基本不再跨核争用。
+/// 必须是 2 的幂（取模用位与）。
+const STATS_SHARDS: usize = 16;
+const MAX_TRACKED_KEYS_PER_SHARD: usize = {
+    let n = MAX_TRACKED_KEYS / STATS_SHARDS;
+    if n == 0 { 1 } else { n }
+};
+
+static NEXT_STATS_SHARD: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// 当前线程固定落入的统计分片：线程首次访问时领一个编号。
+    /// 数据面每核一个常驻 worker 线程，8 核刚好各拿一个独立分片，天然零争用。
+    static STATS_SHARD: usize =
+        (NEXT_STATS_SHARD.fetch_add(1, Ordering::Relaxed) as usize) & (STATS_SHARDS - 1);
 }
 
-fn bump(map: &Mutex<HashMap<String, u64>>, key: &str) {
+#[inline]
+fn shard_index() -> usize {
+    STATS_SHARD.with(|v| *v)
+}
+
+/// 按工作线程分片的计数器，接口与 `AtomicU64` 的热路径子集一致
+/// （fetch_add / load / store），调用点不用改。
+/// 8 核下 `requests` / `bytes_in` 每请求各写一次同一条缓存行，跨核 RMW
+/// 会把整行来回抢；分片后各核只写自己的槽，读的时候求和。
+pub struct Counter {
+    shards: [AtomicU64; STATS_SHARDS],
+}
+
+impl Default for Counter {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl std::fmt::Debug for Counter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Counter").field(&self.load(Ordering::Relaxed)).finish()
+    }
+}
+
+impl Counter {
+    #[inline]
+    pub fn fetch_add(&self, n: u64, _order: Ordering) -> u64 {
+        self.shards[shard_index()].fetch_add(n, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn fetch_sub(&self, n: u64, _order: Ordering) -> u64 {
+        self.shards[shard_index()].fetch_sub(n, Ordering::Relaxed)
+    }
+
+    pub fn load(&self, _order: Ordering) -> u64 {
+        let mut sum = 0u64;
+        for s in &self.shards {
+            sum = sum.wrapping_add(s.load(Ordering::Relaxed));
+        }
+        sum
+    }
+
+    /// 测试/恢复用：把值放到 0 号槽并清空其它槽。
+    pub fn store(&self, v: u64, _order: Ordering) {
+        for (i, s) in self.shards.iter().enumerate() {
+            s.store(if i == 0 { v } else { 0 }, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 单个统计分片：画像计数（UA/IP/状态码/规则）+ 排行榜聚合。
+/// 放在同一把锁里——record_hit 每请求只加一次锁。
+#[derive(Default)]
+struct ShardStats {
+    ua: HashMap<String, u64>,
+    ip: HashMap<String, u64>,
+    rules: HashMap<String, u64>,
+    status: HashMap<u16, u64>,
+    store: crate::stats::StatsStore,
+}
+
+/// 每请求都会写的原子计数器隔到独立缓存行：8 核下 requests / bytes_in / bytes_out
+/// 原本挤在一条 64B 线上，各核写各自的字段也会互相把整行打回共享态再抢独占。
+/// 热字段后补 7 个 u64（56B），下一个字段正好落在下一条缓存行。
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct Metrics {
+    pub requests: Counter,
+    _pad_requests: [u64; 7],
+    pub errors: Counter,
+    _pad_errors: [u64; 7],
+    pub upstream_ms: Counter,
+    _pad_upstream: [u64; 7],
+    pub reloads: Counter,
+    _pad_reloads: [u64; 7],
+    pub bytes_in: Counter,
+    _pad_bytes_in: [u64; 7],
+    pub bytes_out: Counter,
+    _pad_bytes_out: [u64; 7],
+    _pad_after_out: [u64; 7],
+    pub cache_hit: Counter,
+    _pad_cache_hit: [u64; 7],
+    pub cache_miss: Counter,
+    _pad_cache_miss: [u64; 7],
+    pub waf_hits: Counter,
+    _pad_waf_hits: [u64; 7],
+    pub waf_blocks: Counter,
+    pub waf_skipped: Counter,
+    /// 被 IP 名单挡掉的请求数（与 WAF 拦截分开算，混在一起就说不清查的是什么）
+    pub ip_blocks: Counter,
+    /// 被背压拒掉的请求数（在途上限）。和 WAF 拦截分开：
+    /// 这个数是"资源不够"而不是"请求可疑"，处理方式完全不同。
+    pub backpressure_rejects: Counter,
+    /// 被规则限速拒掉的请求数（QPS 令牌桶）
+    pub rate_limited: Counter,
+    pub ws_upgrades: Counter,
+    /// 当前管理面 WebSocket 连接数（0 = 前端已回退到轮询）
+    pub ws_clients: Counter,
+    pub tls_handshakes: Counter,
+    /// 压缩省下的字节数（原长 - 压缩后），用来回答"这功能到底值不值得开"
+    pub bytes_saved: Counter,
+}
+
+/// 只在已持锁的分片里调用：命中已有键零分配。
+fn bump_map(map: &mut HashMap<String, u64>, key: &str) {
     if key.is_empty() {
         return;
     }
-    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-    // 热路径：命中已有键时不要再分配一个 String（每请求两次 bump，省两次堆分配）
-    if let Some(v) = g.get_mut(key) {
+    if let Some(v) = map.get_mut(key) {
         *v += 1;
         return;
     }
-    if g.len() >= MAX_TRACKED_KEYS {
-        return;
+    if map.len() < MAX_TRACKED_KEYS_PER_SHARD {
+        map.insert(key.to_string(), 1);
     }
-    g.insert(key.to_string(), 1);
-}
-
-pub fn top_of(map: &Mutex<HashMap<String, u64>>, n: usize) -> Vec<(String, u64)> {
-    let g = map.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v: Vec<(String, u64)> = g.iter().map(|(k, c)| (k.clone(), *c)).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    v.truncate(n);
-    v
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -149,7 +229,11 @@ struct ConnStat {
 }
 
 pub struct AppState {
-    config: RwLock<Arc<Config>>,
+    /// 每请求热读的配置快照。用 ArcSwap 无锁读：8 核并发下 tokio RwLock 的读锁
+    /// 也是在一条共享缓存行上做原子加减，每请求一次会把各核串到同一条线上。
+    config: arc_swap::ArcSwap<Config>,
+    /// 写配置时串行化（管理面提交 / 热重载 / 回溯），保证「读-改-写」不打架。
+    config_write: tokio::sync::Mutex<()>,
     pub config_path: PathBuf,
     /// 配置版本号：每次成功写盘/重载自增，用于管理面乐观锁，防止旧页面覆盖新配置
     config_rev: AtomicU64,
@@ -159,8 +243,8 @@ pub struct AppState {
     pub started_at: Instant,
     pub metrics: Metrics,
     history: Mutex<crate::history::History>,
-    /// 排行榜聚合（按维度 × 时间窗）
-    stats: Mutex<crate::stats::StatsStore>,
+    /// 分片统计（UA/IP/状态码/规则 + 排行榜聚合），每工作线程一片
+    shards: Vec<Mutex<ShardStats>>,
     /// 统计总开关（metrics.enabled）。关掉时 record_hit 直接短路，省掉全部采集开销。
     stats_enabled: std::sync::atomic::AtomicBool,
     /// 关闭排空标记：置位后各监听 accept 循环停止接入，在途连接继续跑完
@@ -174,7 +258,7 @@ pub struct AppState {
     /// 采样序列版本号：每采一个点 +1，WS 据此决定要不要重算历史
     pub sample_rev: AtomicU64,
     /// 统计版本号：每记一次请求 +1，没流量时 WS 不必反复算排行榜
-    pub stats_rev: AtomicU64,
+    pub stats_rev: Counter,
     /// 进程 CPU 时间的上一次采样（算百分比用）
     sys_prev: Mutex<Option<(f64, std::time::Instant)>>,
     /// 动态项目的进程管理（启停 / 日志 / 自动拉起）
@@ -258,7 +342,8 @@ impl AppState {
         Self {
             conf_history: ConfigHistory::with_dir(paths.config_history.clone()),
             audit: AuditLog::with_file(paths.audit_file.clone()),
-            config: RwLock::new(Arc::new(config)),
+            config: arc_swap::ArcSwap::new(Arc::new(config)),
+            config_write: tokio::sync::Mutex::new(()),
             config_rev: AtomicU64::new(1),
             config_path,
             paths,
@@ -266,9 +351,9 @@ impl AppState {
             started_at: Instant::now(),
             metrics: Metrics::default(),
             history: Mutex::new(crate::history::History::new(sample_ms, history_points)),
-            stats: Mutex::new(crate::stats::StatsStore::default()),
+            shards: (0..STATS_SHARDS).map(|_| Mutex::new(ShardStats::default())).collect(),
             sample_rev: AtomicU64::new(0),
-            stats_rev: AtomicU64::new(0),
+            stats_rev: Counter::default(),
             stats_enabled: std::sync::atomic::AtomicBool::new(stats_on),
             draining: std::sync::atomic::AtomicBool::new(false),
             admin_https: std::sync::atomic::AtomicBool::new(false),
@@ -312,17 +397,17 @@ impl AppState {
     }
 
     pub async fn snapshot(&self) -> Config {
-        self.config.read().await.as_ref().clone()
+        self.config.load().as_ref().clone()
     }
 
     /// 请求共享不可变配置；热重载替换 Arc，已经在途的请求继续使用同一版本。
     pub async fn request_config(&self) -> Arc<Config> {
-        Arc::clone(&*self.config.read().await)
+        self.config.load_full()
     }
 
-    /// 非阻塞取配置：accept 热路径用，拿不到锁就用默认值。
+    /// 同步取当前配置快照（无锁）。
     pub fn try_config(&self) -> Option<Arc<Config>> {
-        self.config.try_read().ok().map(|g| Arc::clone(&*g))
+        Some(self.config.load_full())
     }
 
     pub async fn uptime_secs(&self) -> u64 {
@@ -337,7 +422,8 @@ impl AppState {
     pub async fn apply(&self, cfg: Config) -> anyhow::Result<()> {
         cfg.validate_ok_in(self.base_dir())?;
         let text = cfg.to_toml();
-        let storage = self.config.read().await.storage.clone();
+        let _wg = self.config_write.lock().await;
+        let storage = self.config.load().storage.clone();
         self.conf_history.record(&text, "apply", &storage)?;
         cfg.save(&self.config_path)?;
 
@@ -349,7 +435,7 @@ impl AppState {
         effective.validate_ok_in(self.base_dir())?;
         self.stats_enabled
             .store(effective.metrics.enabled, std::sync::atomic::Ordering::Relaxed);
-        *self.config.write().await = Arc::new(effective);
+        self.config.store(Arc::new(effective));
         // 版本号必须**在这里**同步自增，不能等热重载。
         // 以前的实现只有 watcher 自增：保存后页面立刻 GET 拿到的是旧版本号，
         // 1 秒后 watcher 再 +1，用户下一次保存就被自己的热重载顶成 409——
@@ -374,11 +460,12 @@ impl AppState {
     pub async fn reload_from_disk(&self) -> anyhow::Result<()> {
         let mut cfg = Config::load(&self.config_path)?;
         cfg.validate_ok_in(self.base_dir())?;
+        let _wg = self.config_write.lock().await;
         self.overrides.read().await.apply(&mut cfg);
         cfg.expand_apps();
         self.stats_enabled
             .store(cfg.metrics.enabled, std::sync::atomic::Ordering::Relaxed);
-        *self.config.write().await = Arc::new(cfg);
+        self.config.store(Arc::new(cfg));
         self.config_rev.fetch_add(1, Ordering::Relaxed);
         self.metrics.reloads.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -394,7 +481,8 @@ impl AppState {
             .join("\n");
         let mut cfg: Config = toml::from_str(&body)?;
         cfg.validate_ok_in(self.base_dir())?;
-        let storage = self.config.read().await.storage.clone();
+        let _wg = self.config_write.lock().await;
+        let storage = self.config.load().storage.clone();
         self.conf_history
             .record(&cfg.to_toml(), &format!("restore-{}", id[..13.min(id.len())].replace('-', "")), &storage)?;
         cfg.save(&self.config_path)?;
@@ -404,7 +492,7 @@ impl AppState {
         cfg.expand_apps();
         self.stats_enabled
             .store(cfg.metrics.enabled, Ordering::Relaxed);
-        *self.config.write().await = Arc::new(cfg);
+        self.config.store(Arc::new(cfg));
         self.config_rev.fetch_add(1, Ordering::Relaxed);
         self.metrics.reloads.fetch_add(1, Ordering::Relaxed);
         self.audit.push(
@@ -435,8 +523,14 @@ impl AppState {
         let miss = self.metrics.cache_miss.load(Ordering::Relaxed);
         let waf_hits = self.metrics.waf_hits.load(Ordering::Relaxed);
         let status = {
-            let g = self.metrics.status.lock().unwrap_or_else(|e| e.into_inner());
-            let mut v: Vec<(u16, u64)> = g.iter().map(|(k, c)| (*k, *c)).collect();
+            let mut acc: HashMap<u16, u64> = HashMap::new();
+            for shard in &self.shards {
+                let g = shard.lock().unwrap_or_else(|e| e.into_inner());
+                for (k, c) in g.status.iter() {
+                    *acc.entry(*k).or_insert(0) += *c;
+                }
+            }
+            let mut v: Vec<(u16, u64)> = acc.into_iter().collect();
             v.sort_by_key(|(k, _)| *k);
             v
         };
@@ -473,14 +567,28 @@ impl AppState {
         }
     }
 
+    fn top_shard_map(&self, n: usize, pick: impl Fn(&ShardStats) -> &HashMap<String, u64>) -> Vec<(String, u64)> {
+        let mut acc: HashMap<String, u64> = HashMap::new();
+        for shard in &self.shards {
+            let g = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, c) in pick(&g).iter() {
+                *acc.entry(k.clone()).or_insert(0) += *c;
+            }
+        }
+        let mut v: Vec<(String, u64)> = acc.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
+
     pub fn top_ua(&self, n: usize) -> Vec<(String, u64)> {
-        top_of(&self.metrics.ua, n)
+        self.top_shard_map(n, |s| &s.ua)
     }
     pub fn top_ip(&self, n: usize) -> Vec<(String, u64)> {
-        top_of(&self.metrics.ip, n)
+        self.top_shard_map(n, |s| &s.ip)
     }
     pub fn top_rules(&self, n: usize) -> Vec<(String, u64)> {
-        top_of(&self.metrics.rules, n)
+        self.top_shard_map(n, |s| &s.rules)
     }
 
     pub fn record_upstream(&self, elapsed: Duration) {
@@ -505,12 +613,6 @@ impl AppState {
         if !self.stats_enabled.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        bump(&self.metrics.ua, ua);
-        bump(&self.metrics.ip, ip);
-        let mut g = self.metrics.status.lock().unwrap_or_else(|e| e.into_inner());
-        *g.entry(status).or_insert(0) += 1;
-        drop(g);
-
         let mut counters = crate::stats::Counters {
             requests: 1,
             errors: u32::from(status >= 400),
@@ -519,10 +621,14 @@ impl AppState {
         };
         counters.push_latency(upstream_us);
         let minute = now_ms() / 60_000;
-        self.stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_request(minute, dims, status, &counters, ua, ip);
+        // 整个请求只取本线程分片这一把锁：画像 + 排行榜一起记完
+        {
+            let mut g = self.shards[shard_index()].lock().unwrap_or_else(|e| e.into_inner());
+            bump_map(&mut g.ua, ua);
+            bump_map(&mut g.ip, ip);
+            *g.status.entry(status).or_insert(0) += 1;
+            g.store.record_request(minute, dims, status, &counters, ua, ip);
+        }
         self.stats_rev.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -565,10 +671,18 @@ impl AppState {
         filters: &[crate::stats::Filter],
         limit: usize,
     ) -> crate::stats::Ranking {
-        self.stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .query(range_secs, by, filters, limit)
+        let parts: Vec<crate::stats::Ranking> = self
+            .shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .store
+                    .query(range_secs, by, filters, 0)
+            })
+            .collect();
+        crate::stats::merge_rankings(parts, limit)
     }
 
     /// 数据面入口的 IP 判定。配置版本或远程名单版本变了会自动重编译。
@@ -657,15 +771,12 @@ impl AppState {
             return;
         }
         {
-            let mut g = self.metrics.rules.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.shards[shard_index()].lock().unwrap_or_else(|e| e.into_inner());
             for r in &rules {
-                *g.entry(r.clone()).or_insert(0) += 1;
+                *g.rules.entry(r.clone()).or_insert(0) += 1;
             }
+            g.store.record_rules(now_ms() / 60_000, &rules);
         }
-        self.stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_rules(now_ms() / 60_000, &rules);
         self.stats_rev.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -675,20 +786,18 @@ impl AppState {
         if findings.is_empty() {
             return;
         }
-        let mut g = self.metrics.rules.lock().unwrap_or_else(|e| e.into_inner());
         let mut names = Vec::with_capacity(findings.len() * 2);
-        for f in findings {
-            *g.entry(f.rule.to_string()).or_insert(0) += 1;
-            *g.entry(format!("family:{}", f.family)).or_insert(0) += 1;
-            names.push(f.rule.to_string());
+        {
+            let mut g = self.shards[shard_index()].lock().unwrap_or_else(|e| e.into_inner());
+            for f in findings {
+                *g.rules.entry(f.rule.to_string()).or_insert(0) += 1;
+                *g.rules.entry(format!("family:{}", f.family)).or_insert(0) += 1;
+                names.push(f.rule.to_string());
+            }
+            // 走 record_waf 而不是 record_rules：`rules` 那张表现在只装自定义规则，
+            // WAF 的检测项混进去会让「自定义规则」这一栏彻底失真。
+            g.store.record_waf(now_ms() / 60_000, &names);
         }
-        drop(g);
-        // 走 record_waf 而不是 record_rules：`rules` 那张表现在只装自定义规则，
-        // WAF 的检测项混进去会让「自定义规则」这一栏彻底失真。
-        self.stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_waf(now_ms() / 60_000, &names);
         self.stats_rev.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -799,10 +908,13 @@ impl AppState {
     /// 清空统计桶（手动"清空统计数据"）。版本号跟着 +1，
     /// 否则 WebUI 会以为没变化，继续显示上一秒算出来的排行榜。
     pub fn clear_stats(&self) {
-        self.stats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        for shard in &self.shards {
+            shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .store
+                .clear();
+        }
         self.stats_rev.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1117,8 +1229,9 @@ pub fn spawn_watcher(state: Arc<AppState>) {
                         // 自己写盘也会触发 mtime 变化。如果读出来跟内存里一模一样，
                         // 就只是"回声"：**不能**动版本号，否则页面刚保存完、
                         // 下一次保存就会撞乐观锁，表现就是"必须刷新页面才能再存一次"。
+                        let _wg = state.config_write.lock().await;
                         {
-                            let cur = state.config.read().await;
+                            let cur = state.config.load();
                             if cur.to_toml() == cfg.to_toml() {
                                 tracing::debug!("配置文件内容与内存一致，跳过重载与版本号自增");
                                 continue;
@@ -1126,7 +1239,7 @@ pub fn spawn_watcher(state: Arc<AppState>) {
                         }
                         let routes = cfg.routes.len();
                         let listen = cfg.server.listen.clone();
-                        *state.config.write().await = Arc::new(cfg);
+                        state.config.store(Arc::new(cfg));
                         state.config_rev.fetch_add(1, Ordering::Relaxed);
                         state.metrics.reloads.fetch_add(1, Ordering::Relaxed);
                         tracing::info!(routes, listen = %listen, "配置已热重载");
@@ -1237,6 +1350,44 @@ mod tests {
         let b = s.sample_once();
         assert_eq!(b.requests, 5);
         assert_eq!(b.bytes_out, 0);
+    }
+
+    #[test]
+    fn sharded_stats_aggregate_across_threads() {
+        let s = state();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = s.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..500u16 {
+                    s.record_hit(
+                        "curl/8",
+                        "1.2.3.4",
+                        if i % 2 == 0 { 200 } else { 404 },
+                        crate::stats::ReqDims {
+                            route: "r",
+                            backend: "b",
+                            host: "h",
+                        },
+                        10,
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(s.top_ua(1), vec![("curl/8".to_string(), 4000)]);
+        assert_eq!(s.top_ip(1), vec![("1.2.3.4".to_string(), 4000)]);
+        let snap = s.metrics_snapshot();
+        let total: u64 = snap.status.iter().map(|(_, c)| *c).sum();
+        assert_eq!(total, 4000, "状态码要跨分片汇总");
+        // 排行榜跨分片合并：总数 / 行计数 / 延迟直方图都要回来
+        let r = s.stats_query(3600, crate::stats::Dim::Host, &[], 10);
+        assert_eq!(r.total, 4000);
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0].0, "h");
+        assert_eq!(r.rows[0].1.requests, 4000);
     }
 
     #[test]

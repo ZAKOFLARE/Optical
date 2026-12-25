@@ -726,6 +726,27 @@ fn alt_svc_value(cfg: &TlsConfig) -> Option<HeaderValue> {
     HeaderValue::from_str(&format!("h3=\":{port}\"; ma={}", cfg.alt_svc_max_age)).ok()
 }
 
+/// TLS 多监听器启动：每核一个 worker 线程 + 独立 SO_REUSEPORT 监听。
+pub async fn serve_multi(
+    state: Arc<AppState>,
+    listeners: Vec<TcpListener>,
+    hot: Arc<HotAcceptor>,
+) -> Result<()> {
+    let factories: Vec<_> = listeners
+        .into_iter()
+        .map(|listener| {
+            let st = state.clone();
+            let hot = hot.clone();
+            move || {
+                let st = st.clone();
+                let hot = hot.clone();
+                async move { serve(st, listener, hot).await }
+            }
+        })
+        .collect();
+    crate::proxy::run_worker_threads(state, "https", factories).await
+}
+
 pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcceptor>) -> Result<()> {
     let cfg = state.request_config().await;
     let clients = Clients::new(

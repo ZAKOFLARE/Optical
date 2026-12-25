@@ -4,6 +4,10 @@
 [server]
 listen = "0.0.0.0:8080"
 admin_listen = "127.0.0.1:9100"
+# 数据面 worker 数（每核一个 current_thread 运行时 + 独立 SO_REUSEPORT 监听）
+# 0 = 自动：CPU 核数，并受 cgroup cpu.max 配额约束（2c 配额只起 2 个 worker）
+# Windows 等不支持 SO_REUSEPORT 的平台忽略此项，自动退回单监听多线程运行时
+worker_threads = 0
 # 可选 IPv6 监听：留空 = 不监听。公网 v6 请务必配合防火墙限制来源
 # 写法：[IPv6]:端口（如 [::]:8080）；也可只填 IPv6 地址（如 :: 或 240b:...:8ec1），
 # 端口自动跟随对应的 IPv4 监听（listen / admin_listen / tls.listen）

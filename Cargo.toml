@@ -1,6 +1,6 @@
 [package]
 name = "optical"
-version = "0.3.82"
+version = "0.3.83"
 edition = "2021"
 rust-version = "1.75"
 description = "Optical - 跨平台网关：转发/路由 + WAF + TLS + 双操作面"
@@ -60,7 +60,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 anyhow = "1"
 # 只为一件事：v6 监听显式打 IPV6_V6ONLY（tokio 的 TcpSocket 没这个开关）
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
+# 配置热读：每请求取 Config 走无锁 ArcSwap，不再抢 tokio RwLock（8 核下是共享缓存行抖动源）
+arc-swap = "1"
 
 # TLS / 证书
 # aws_lc_rs 才有后量子混合密钥交换（X25519MLKEM768 等）；ring 继续留着，

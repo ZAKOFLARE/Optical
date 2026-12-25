@@ -214,7 +214,45 @@ pub struct ReqDims<'a> {
     pub host: &'a str,
 }
 
-type Combo = (String, String, String, u16);
+/// 组合维度用驻留 ID 而非 owned String：每请求原来要分配 3×2 个 String 拼
+/// (route, backend, host)，现在查一次驻留表（命中零分配），键只有 14 字节。
+type Combo = (u32, u32, u32, u16);
+
+#[derive(Default)]
+struct Interner {
+    map: HashMap<String, u32>,
+    names: Vec<String>,
+}
+
+/// 驻留表上限：Host 等维度来自请求头，扫随机 Host 的攻击者不能把驻留表撑成内存泄漏；
+/// 超上限后的新字符串统一归到「…」占位行（和原来每桶超容量裁长尾的语义一致）。
+const INTERN_CAP: usize = 4096;
+
+impl Interner {
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        if self.names.len() >= INTERN_CAP {
+            let overflow = "…";
+            if let Some(&id) = self.map.get(overflow) {
+                return id;
+            }
+            let id = self.names.len() as u32;
+            self.names.push(overflow.to_string());
+            self.map.insert(overflow.to_string(), id);
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(s.to_string());
+        self.map.insert(s.to_string(), id);
+        id
+    }
+
+    fn get(&self, id: u32) -> &str {
+        self.names.get(id as usize).map(String::as_str).unwrap_or("—")
+    }
+}
 
 #[derive(Default)]
 struct Bucket {
@@ -340,6 +378,64 @@ pub struct Ranking {
     pub latency_p90_us: u64,
     pub latency_p99_us: u64,
     pub latency_p999_us: u64,
+    /// 整窗延迟直方图（合并多分片时用，不序列化）
+    pub(crate) global: Counters,
+}
+
+impl Ranking {
+    fn refresh_latency(&mut self) {
+        self.latency_p50_us = self.global.percentile_us(0.5);
+        self.latency_p90_us = self.global.percentile_us(0.9);
+        self.latency_p99_us = self.global.percentile_us(0.99);
+        self.latency_p999_us = self.global.percentile_us(0.999);
+    }
+}
+
+/// 合并多个统计分片的查询结果。各分片都以 `limit = 0` 查出全量，
+/// 这里按键累加 Counters、合并延迟直方图，再统一排序截断。
+pub fn merge_rankings(parts: Vec<Ranking>, limit: usize) -> Ranking {
+    let mut acc: HashMap<String, Counters> = HashMap::new();
+    let mut dropped: Vec<&'static str> = Vec::new();
+    let mut trimmed = false;
+    let mut total = 0u64;
+    let mut global = Counters::default();
+    for r in parts {
+        total += r.total;
+        trimmed |= r.trimmed;
+        for d in r.dropped {
+            if !dropped.contains(&d) {
+                dropped.push(d);
+            }
+        }
+        global.add(&r.global);
+        for (k, c) in r.rows {
+            acc.entry(k).or_default().add(&c);
+        }
+    }
+    dropped.sort_unstable();
+    dropped.dedup();
+    let mut rows: Vec<(String, Counters)> = acc.into_iter().collect();
+    rows.sort_by(|a, b| {
+        b.1.requests
+            .cmp(&a.1.requests)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if limit > 0 {
+        rows.truncate(limit.min(MAX_RANK_ROWS));
+    }
+    let mut out = Ranking {
+        rows,
+        dropped,
+        total,
+        trimmed,
+        latency_p50_us: 0,
+        latency_p90_us: 0,
+        latency_p99_us: 0,
+        latency_p999_us: 0,
+        global,
+    };
+    out.refresh_latency();
+    out
 }
 
 pub struct StatsStore {
@@ -347,6 +443,8 @@ pub struct StatsStore {
     minute: Ring,
     /// 1 小时 × 168：近 7 天
     hour: Ring,
+    /// 维度字符串驻留表（route/backend/host → u32 组合键）
+    interner: Interner,
 }
 
 impl StatsStore {
@@ -355,6 +453,7 @@ impl StatsStore {
     pub fn clear(&mut self) {
         self.minute.clear();
         self.hour.clear();
+        self.interner = Interner::default();
     }
 }
 
@@ -363,6 +462,7 @@ impl Default for StatsStore {
         Self {
             minute: Ring::new(1, 120),
             hour: Ring::new(60, 168),
+            interner: Interner::default(),
         }
     }
 }
@@ -378,23 +478,45 @@ impl StatsStore {
         ua: &str,
         ip: &str,
     ) {
+        // 维度驻留：空串沿用原来的「—」占位；命中驻留表零分配
+        let key = (
+            self.interner.intern(if dims.route.is_empty() { "—" } else { dims.route }),
+            self.interner.intern(if dims.backend.is_empty() { "—" } else { dims.backend }),
+            self.interner.intern(if dims.host.is_empty() { "—" } else { dims.host }),
+            status,
+        );
         for ring in [&mut self.minute, &mut self.hour] {
             let b = ring.touch(minute);
-            let key = (
-                norm(dims.route),
-                norm(dims.backend),
-                norm(dims.host),
-                status,
-            );
-            b.combos.entry(key).or_default().add(c);
+            match b.combos.get_mut(&key) {
+                Some(e) => e.add(c),
+                None => {
+                    let mut e = Counters::default();
+                    e.add(c);
+                    b.combos.insert(key, e);
+                }
+            }
             b.trimmed |= trim(&mut b.combos, CAP_COMBOS, |v| v.requests as u64);
 
             if !ip.is_empty() {
-                b.ips.entry(ip.to_string()).or_default().add(c);
+                match b.ips.get_mut(ip) {
+                    Some(e) => e.add(c),
+                    None => {
+                        let mut e = Counters::default();
+                        e.add(c);
+                        b.ips.insert(ip.to_string(), e);
+                    }
+                }
                 b.trimmed |= trim(&mut b.ips, CAP_TEXT, |v| v.requests as u64);
             }
             if !ua.is_empty() {
-                b.uas.entry(ua.to_string()).or_default().add(c);
+                match b.uas.get_mut(ua) {
+                    Some(e) => e.add(c),
+                    None => {
+                        let mut e = Counters::default();
+                        e.add(c);
+                        b.uas.insert(ua.to_string(), e);
+                    }
+                }
                 b.trimmed |= trim(&mut b.uas, CAP_TEXT, |v| v.requests as u64);
             }
         }
@@ -482,14 +604,17 @@ impl StatsStore {
             }
             match by {
                 Dim::Route | Dim::Backend | Dim::Host | Dim::Status => {
-                    for ((route, backend, host, status), c) in b.combos.iter() {
+                    for ((rid, bid, hid, status), c) in b.combos.iter() {
+                        let route = self.interner.get(*rid);
+                        let backend = self.interner.get(*bid);
+                        let host = self.interner.get(*hid);
                         if !ok_combo(&usable, route, backend, host, *status) {
                             continue;
                         }
                         let key = match by {
-                            Dim::Route => route.clone(),
-                            Dim::Backend => backend.clone(),
-                            Dim::Host => host.clone(),
+                            Dim::Route => route.to_string(),
+                            Dim::Backend => backend.to_string(),
+                            Dim::Host => host.to_string(),
                             _ => status.to_string(),
                         };
                         acc.entry(key).or_default().add(c);
@@ -558,6 +683,7 @@ impl StatsStore {
             latency_p90_us: global.percentile_us(0.9),
             latency_p99_us: global.percentile_us(0.99),
             latency_p999_us: global.percentile_us(0.999),
+            global,
         }
     }
 }
@@ -573,13 +699,6 @@ fn ok_combo(filters: &[&Filter], route: &str, backend: &str, host: &str, status:
 }
 
 /// 空维度显示成可读占位，否则排行榜会出现一整行空白
-fn norm(s: &str) -> String {
-    if s.is_empty() {
-        "—".to_string()
-    } else {
-        s.to_string()
-    }
-}
 
 /// 超容量时砍掉最小的那些，保证内存不随长尾增长
 fn trim<K: std::hash::Hash + Eq + Clone, V>(

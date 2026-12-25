@@ -101,7 +101,10 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
         .auth
         .add_session(&cli_token, cfg.admin.session_ttl_secs.max(3600) * 24);
 
-    let gw_listener = bind(&cfg.server.listen, "网关").await?;
+    // 数据面 worker 数：默认每核一个，SO_REUSEPORT 把连接分给各核独立 accept，
+    // Windows / 不支持 reuse_port 时 bind_many 自动退回单监听。
+    let workers = data_workers(&cfg);
+    let gw_listeners = bind_many(&cfg.server.listen, "网关", workers).await?;
     let admin_listener = bind(&cfg.server.admin_listen, "管理面").await?;
 
     // 必需监听真正绑上之后再落 pid / token：以前在 bind 之前写，端口冲突或证书
@@ -119,7 +122,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     let gw_v6 = if cfg.server.listen_v6.trim().is_empty() {
         None
     } else {
-        Some(bind(&cfg.server.listen_v6, "网关 IPv6").await?)
+        Some(bind_many(&cfg.server.listen_v6, "网关 IPv6", workers).await?)
     };
     let admin_v6 = if cfg.server.admin_listen_v6.trim().is_empty() {
         None
@@ -128,7 +131,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     };
 
     let tls_setup = if cfg.tls.enabled {
-        match bind(&cfg.tls.listen, "HTTPS").await {
+        match bind_many(&cfg.tls.listen, "HTTPS", workers).await {
             Ok(l) => {
                 match crate::tls::build_acceptor(&cfg.tls, &state.paths.tls_dir, state.base_dir(), &cfg.tls_hosts()) {
                     Ok(m) => {
@@ -152,7 +155,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
                         let l6 = if cfg.tls.listen_v6.trim().is_empty() {
                             None
                         } else {
-                            match bind(&cfg.tls.listen_v6, "HTTPS IPv6").await {
+                            match bind_many(&cfg.tls.listen_v6, "HTTPS IPv6", workers).await {
                                 Ok(x) => Some(x),
                                 Err(e) => {
                                     tracing::error!(error = %e, "HTTPS IPv6 监听失败");
@@ -239,8 +242,9 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
         state.set_listener("https", true);
         let st = state.clone();
         let h = hot.clone();
+        let tls_listeners = listener;
         tokio::spawn(async move {
-            if let Err(e) = crate::tls::serve(st.clone(), listener, h).await {
+            if let Err(e) = crate::tls::serve_multi(st.clone(), tls_listeners, h).await {
                 tracing::error!(error = %e, "HTTPS 监听退出");
             }
             st.set_listener("https", false);
@@ -250,7 +254,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
             let st = state.clone();
             let h = hot;
             tokio::spawn(async move {
-                if let Err(e) = crate::tls::serve(st.clone(), l6, h).await {
+                if let Err(e) = crate::tls::serve_multi(st.clone(), l6, h).await {
                     tracing::error!(error = %e, "HTTPS IPv6 监听退出");
                 }
                 st.set_listener("https6", false);
@@ -262,7 +266,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
         state.set_listener("gw6", true);
         let st = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::proxy::serve(st.clone(), l6).await {
+            if let Err(e) = crate::proxy::serve_multi(st.clone(), l6, "http").await {
                 tracing::error!(error = %e, "网关 IPv6 监听退出");
             }
             st.set_listener("gw6", false);
@@ -419,7 +423,7 @@ pub async fn run_gateway(config_opt: Option<PathBuf>, args: crate::cli::RunArgs)
     tokio::select! {
         // 主网关 / 管理面监听意外退出仍是**致命**的：它们挂了服务就等于没了，
         // 硬撑着跑只会让探针误判健康（故障策略见 /api/health）。
-        r = crate::proxy::serve(state.clone(), gw_listener) => r?,
+        r = crate::proxy::serve_multi(state.clone(), gw_listeners, "http") => r?,
         r = admin_fut => r?,
         _ = shutdown_signal() => {
             tracing::info!("收到退出信号（SIGINT/SIGTERM）");
@@ -521,37 +525,118 @@ fn load_token(config_path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-async fn bind(addr: &str, label: &str) -> Result<tokio::net::TcpListener> {
-    use std::net::SocketAddr;
-    let sa: SocketAddr = addr
-        .parse()
-        .with_context(|| format!("{label}监听地址非法（{addr}），需要 IP:PORT"))?;
+/// 数据面 worker 数：配置显式指定优先，否则按可用并行度（Linux 上同时受
+/// CPU 亲和性与 cgroup 配额约束）。上限 64 防手滑。
+fn data_workers(cfg: &Config) -> usize {
+    if cfg.server.worker_threads > 0 {
+        return cfg.server.worker_threads.min(256);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 64);
+    // 容器 / systemd CPUQuota：亲和性看到 8 核但配额只有 2 核时，
+    // 起 8 个 worker 只会多出 8 条 epoll 线程互相抢 2 核配额。
+    // /sys/fs/cgroup/cpu.max 的 quota/period 就是实际可用核数上限。
+    match cgroup_cpu_quota() {
+        Some(q) => cpus.min(q).max(1),
+        None => cpus,
+    }
+}
 
-    // 统一走 socket2，IPv4 / IPv6 都设 SO_REUSEADDR。
-    //
-    // 之前 IPv4 直接 TcpListener::bind 没设这个，于是"重启后立刻再启"会撞上
-    // TIME_WAIT 里的旧 socket，报"端口已被占用"（IPv6 分支设了、IPv4 漏了——
-    // 同一套代码两种行为）。SO_REUSEADDR 让刚关掉的监听端口能立刻复用，
-    // 这是网关注定要"反复重启"场景下的必需品。
-    //
-    // v6 通配默认是双栈：`[::]:80` 会把 v4 的 0.0.0.0:80 一起占了，
-    // 于是同样配了 0.0.0.0:80 的进程直接 Address in use。
-    // 显式 V6ONLY 之后两族各管各的，v4 客户端也不会被 v6 通配悄悄吃掉。
+/// 读取 cgroup v2 `cpu.max` 的配额（向上取整到整核）。读不到 / 无配额返回 None。
+fn cgroup_cpu_quota() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/sys/fs/cgroup/cpu.max").ok()?;
+        let mut it = raw.split_whitespace();
+        let quota = it.next()?;
+        let period = it.next()?;
+        if quota != "max" {
+            let q: u64 = quota.parse().ok()?;
+            let p: u64 = period.parse().ok()?;
+            if q > 0 && p > 0 {
+                let cores = (q + p - 1) / p;
+                return Some(cores.clamp(1, 256) as usize);
+            }
+        }
+    }
+    None
+}
+
+/// 建一个监听 socket。`reuse_port` 在支持的平台打开 SO_REUSEPORT，
+/// 允许同一地址绑多个监听器（内核按四元组哈希把新连接分给其中一个）。
+fn make_listener(
+    sa: &std::net::SocketAddr,
+    label: &str,
+    addr: &str,
+    reuse_port: bool,
+) -> Result<tokio::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let domain = if sa.is_ipv6() { Domain::IPV6 } else { Domain::IPV4 };
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     if sa.is_ipv6() {
         sock.set_only_v6(true)?;
     }
+    // 统一走 socket2，IPv4 / IPv6 都设 SO_REUSEADDR：重启后能立刻复用 TIME_WAIT 端口
     sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    {
+        if reuse_port {
+            sock.set_reuse_port(true)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
     sock.set_nonblocking(true)?;
-    sock.bind(&sa.into())
+    sock.bind(&(*sa).into())
         .with_context(|| format!("{label}监听失败（{addr}），端口可能已被占用"))?;
     sock.listen(1024)
         .with_context(|| format!("{label}开始监听失败（{addr}）"))?;
     let std_listener: std::net::TcpListener = sock.into();
     tokio::net::TcpListener::from_std(std_listener)
         .with_context(|| format!("{label}注册到事件循环失败（{addr}）"))
+}
+
+async fn bind(addr: &str, label: &str) -> Result<tokio::net::TcpListener> {
+    let sa: std::net::SocketAddr = addr
+        .parse()
+        .with_context(|| format!("{label}监听地址非法（{addr}），需要 IP:PORT"))?;
+    make_listener(&sa, label, addr, false)
+}
+
+/// 绑 `n` 个共享同一地址的监听器（SO_REUSEPORT）。平台不支持/内核拒绝时
+/// 退回单个普通监听器（功能不受影响，只是退回多线程运行时模型）。
+async fn bind_many(addr: &str, label: &str, n: usize) -> Result<Vec<tokio::net::TcpListener>> {
+    let sa: std::net::SocketAddr = addr
+        .parse()
+        .with_context(|| format!("{label}监听地址非法（{addr}），需要 IP:PORT"))?;
+    let n = n.max(1);
+    if n > 1 {
+        #[cfg(unix)]
+        {
+            let mut out = Vec::with_capacity(n);
+            let mut failed = None;
+            for _ in 0..n {
+                match make_listener(&sa, label, addr, true) {
+                    Ok(l) => out.push(l),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            if failed.is_none() {
+                return Ok(out);
+            }
+            // 任一失败：全部释放后走普通单监听
+            drop(out);
+            if let Some(e) = failed {
+                tracing::warn!(error = %e, addr = %addr, "SO_REUSEPORT 绑定失败，退回单监听");
+            }
+        }
+    }
+    Ok(vec![make_listener(&sa, label, addr, false)?])
 }
 
 /// 从 TLS 材料里装出 QUIC 配置。单独抽出来是为了把"证书能装"和"端口能绑"
