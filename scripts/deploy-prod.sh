@@ -13,6 +13,8 @@
 #   BOOT=optical_boot.sh     启动脚本（默认 optical_boot.sh，在 DIR 下）
 #   HEALTH=http://127.0.0.1:19100/api/health   健康检查地址
 #   WAIT_EXIT=25             等旧进程退出的上限（秒）
+#   SUPERVISOR_PROGRAM=Optical:Optical_00   若服务由 supervisor 托管（如 1Panel），
+#                            改用 supervisorctl stop/start，不执行 pkill + boot 脚本
 set -uo pipefail
 
 HOST="${HOST:?需要 HOST（远端地址）}"
@@ -25,6 +27,7 @@ BOOT="${BOOT:-optical_boot.sh}"
 # 写死 http:// 只会让探针误判失败、触发不必要的回滚。
 HEALTH="${HEALTH:-127.0.0.1:19100/api/health}"
 WAIT_EXIT="${WAIT_EXIT:-25}"
+SUPERVISOR_PROGRAM="${SUPERVISOR_PROGRAM:-}"
 
 SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=20 -p "$PORT" "root@$HOST")
 SCP=(scp -i "$KEY" -o StrictHostKeyChecking=no -o BatchMode=yes -P "$PORT")
@@ -46,17 +49,26 @@ say "2/5 备份并替换"
 "${SSH[@]}" "set -e; cd $DIR; cp -a optical optical.bak.\$(date +%s); install -m755 optical.new optical; echo replaced" \
   || die "替换二进制失败（旧进程仍在跑，文件可能被占用）"
 
-# 关键一步：pkill 之后必须轮询到进程真的消失。优雅排空最长 10s，
+# 关键一步：停掉旧进程后必须轮询到它真的消失。优雅排空最长 10s，
 # 抢跑就会 bind 失败，新进程自己退出，线上留空。
-say "3/5 停旧进程并等待退出（上限 ${WAIT_EXIT}s）"
-"${SSH[@]}" "pkill -x optical 2>/dev/null; for i in \$(seq 1 $WAIT_EXIT); do pgrep -x optical >/dev/null || exit 0; sleep 1; done; echo 'still-running' >&2; exit 1" \
-  || die "旧进程 ${WAIT_EXIT}s 内未退出，已中止（不要强启，先查日志）"
+if [ -n "$SUPERVISOR_PROGRAM" ]; then
+  say "3/5 supervisor 停止 $SUPERVISOR_PROGRAM 并等待退出（上限 ${WAIT_EXIT}s）"
+  "${SSH[@]}" "supervisorctl stop '$SUPERVISOR_PROGRAM' >/dev/null 2>&1 || true; for i in \$(seq 1 $WAIT_EXIT); do pgrep -x optical >/dev/null || exit 0; sleep 1; done; echo 'still-running' >&2; exit 1" \
+    || die "旧进程 ${WAIT_EXIT}s 内未退出，已中止（不要强启，先查日志）"
 
-say "4/5 启动"
-# 用 heredoc 传脚本：内联引号里塞 `&`/重定向容易让 ssh 通道挂住，
-# 而且必须校验"恰好 1 个进程"——多起一个会撞 Address in use 然后自己死掉，
-# 顺手把上一个实例的日志覆盖掉，等于把现场毁了。
-"${SSH[@]}" bash -s <<REMOTE || die "启动失败，见远端 $DIR/optical.log"
+  say "4/5 supervisor 启动"
+  "${SSH[@]}" "supervisorctl start '$SUPERVISOR_PROGRAM' >/dev/null; sleep 3; n=\$(pgrep -x optical | wc -l); if [ \"\$n\" != \"1\" ]; then echo \"启动异常：optical 进程数 \$n（应为 1）\" >&2; exit 1; fi" \
+    || die "启动失败，见 supervisor 日志"
+else
+  say "3/5 停旧进程并等待退出（上限 ${WAIT_EXIT}s）"
+  "${SSH[@]}" "pkill -x optical 2>/dev/null; for i in \$(seq 1 $WAIT_EXIT); do pgrep -x optical >/dev/null || exit 0; sleep 1; done; echo 'still-running' >&2; exit 1" \
+    || die "旧进程 ${WAIT_EXIT}s 内未退出，已中止（不要强启，先查日志）"
+
+  say "4/5 启动"
+  # 用 heredoc 传脚本：内联引号里塞 `&`/重定向容易让 ssh 通道挂住，
+  # 而且必须校验"恰好 1 个进程"——多起一个会撞 Address in use 然后自己死掉，
+  # 顺手把上一个实例的日志覆盖掉，等于把现场毁了。
+  "${SSH[@]}" bash -s <<REMOTE || die "启动失败，见远端 $DIR/optical.log"
 set -e
 cd /
 setsid $DIR/$BOOT > $DIR/optical.log 2>&1 < /dev/null &
@@ -64,6 +76,7 @@ sleep 3
 n=\$(pgrep -x optical | wc -l)
 if [ "\$n" != "1" ]; then echo "启动异常：optical 进程数 \$n（应为 1）" >&2; exit 1; fi
 REMOTE
+fi
 
 say "5/5 健康校验"
 # 探针同时试 http 与 https：管理面可能已切到 TLS（admin.tls = auto），
@@ -83,7 +96,19 @@ fi
 
 # 回滚：健康不过就换回上一份备份，别让线上停在半死状态
 say "健康校验失败，回滚到上一份备份"
-"${SSH[@]}" bash -s <<REMOTE || true
+if [ -n "$SUPERVISOR_PROGRAM" ]; then
+  "${SSH[@]}" bash -s <<REMOTE || true
+cd $DIR
+PREV=\$(ls -t optical.bak.* 2>/dev/null | head -1)
+supervisorctl stop '$SUPERVISOR_PROGRAM' >/dev/null 2>&1 || true
+for i in \$(seq 1 $WAIT_EXIT); do pgrep -x optical >/dev/null || break; sleep 1; done
+[ -n "\$PREV" ] && install -m755 "\$PREV" optical
+supervisorctl start '$SUPERVISOR_PROGRAM' >/dev/null 2>&1 || true
+sleep 3
+{ curl -sf -m 3 http://$HEALTH >/dev/null || curl -sfk -m 3 https://$HEALTH >/dev/null; } && echo rolled-back-ok || echo rolled-back-but-unhealthy
+REMOTE
+else
+  "${SSH[@]}" bash -s <<REMOTE || true
 cd $DIR
 PREV=\$(ls -t optical.bak.* 2>/dev/null | head -1)
 [ -n "\$PREV" ] && install -m755 "\$PREV" optical
@@ -94,4 +119,5 @@ setsid $DIR/$BOOT > $DIR/optical.log 2>&1 < /dev/null &
 sleep 3
 { curl -sf -m 3 http://$HEALTH >/dev/null || curl -sfk -m 3 https://$HEALTH >/dev/null; } && echo rolled-back-ok || echo rolled-back-but-unhealthy
 REMOTE
+fi
 die "部署失败，已尝试回滚——请人工确认"
