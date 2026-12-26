@@ -23,7 +23,6 @@ use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -233,23 +232,60 @@ pub async fn serve_with_scheme(
             continue;
         };
 
-        let io = TokioIo::new(stream);
         let state = state.clone();
         let clients = clients.clone();
 
         tokio::spawn(async move {
-            let builder = auto::Builder::new(TokioExecutor::new());
+            // 协议分发不用 hyper-util 的 auto builder：它会先预读 24 字节再包一层 Rewind
+            // 交给 http1，http1 的读缓冲因此从 8KB 被 reserve 撑到 16KB（每连接白吃 8KB）。
+            // 用 MSG_PEEK 只看不取地嗅探 h2c 前言，流本身原样交给 http1 / http2。
+            let is_h2 = looks_like_h2c(&stream).await;
+            let io = TokioIo::new(stream);
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let state = state.clone();
                 let clients = clients.clone();
-                async move { Ok::<_, Infallible>(handle(req, state, clients, peer, scheme).await) }
+                // 服务 future 装箱：http1 的 Dispatcher 每条连接都会 Box<Option<S::Future>>，
+                // 不装箱时这个盒子按整个 handle 状态机大小（约 3.7KB）预留——即使连接空闲。
+                let fut: Pin<Box<dyn std::future::Future<Output = Result<Response<ProxyBody>, Infallible>> + Send>> =
+                    Box::pin(async move { Ok(handle(req, state, clients, peer, scheme).await) });
+                fut
             });
-            if let Err(err) = builder.serve_connection_with_upgrades(io, svc).await {
+            let res = if is_h2 {
+                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await
+            } else {
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .with_upgrades()
+                    .await
+            };
+            if let Err(err) = res {
                 tracing::debug!(%peer, error = %err, "连接结束");
             }
             drop(guard);
         });
     }
+}
+
+/// 只看不取地判断新连接是不是 HTTP/2 明文前导（h2c prior knowledge）。
+/// 用 `peek` 而不是先读一段再回放：读走再 Rewind 会让 http1 的读缓冲翻倍。
+async fn looks_like_h2c(stream: &TcpStream) -> bool {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let mut buf = [0u8; 24];
+    let mut n = 0;
+    while n < PREFACE.len() {
+        match stream.peek(&mut buf[n..]).await {
+            Ok(0) | Err(_) => return false,
+            Ok(k) => {
+                if &buf[n..n + k] != &PREFACE[n..n + k] {
+                    return false;
+                }
+                n += k;
+            }
+        }
+    }
+    true
 }
 
 /// 数据面 worker 线程模型：每个监听器独占一个 OS 线程 + current_thread 运行时。
@@ -3063,6 +3099,37 @@ mod tests {
         // 全局关掉时规则 Some(false) 也不能把它打开
         cfg.waf.enabled = false;
         assert!(!waf_active(&cfg, &force_on, "www.example.com", "/"));
+    }
+
+    #[tokio::test]
+    async fn h2c_preface_sniff_does_not_consume_bytes() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().await.unwrap();
+                let is_h2 = looks_like_h2c(&s).await;
+                let mut buf = [0u8; 64];
+                let n = s.read(&mut buf).await.unwrap();
+                out.push((is_h2, buf[..n].to_vec()));
+            }
+            out
+        });
+        // 先连 h1 再连 h2c：accept 顺序确定
+        let mut c1 = TcpStream::connect(addr).await.unwrap();
+        c1.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let mut c2 = TcpStream::connect(addr).await.unwrap();
+        c2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .expect("sniff 超时")
+            .unwrap();
+        assert!(!out[0].0, "HTTP/1 请求不应被认成 h2c");
+        assert_eq!(&out[0].1, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", "peek 不能消费字节");
+        assert!(out[1].0, "h2c 前导应被识别");
+        assert_eq!(&out[1].1, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", "h2c 字节也要完整留给 http2");
     }
 
     #[tokio::test]
