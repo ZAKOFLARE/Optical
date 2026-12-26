@@ -1766,6 +1766,8 @@
               <div class="fields">
                 <div class="field"><label data-i18n="cfg.admin.enabled">管理面认证</label>
                   <select id="f-admin-enabled"><option value="true">true</option><option value="false">false</option></select></div>
+                <div class="field"><label data-i18n="cfg.admin.tls">管理面 HTTPS 策略<i class="q" data-i18n-tip="tip.admintls">?</i></label>
+                  <select id="f-admin-tls"><option value="auto">auto</option><option value="on">on</option><option value="off">off</option></select></div>
                 <div class="field"><label data-i18n="cfg.admin.username">管理员用户名</label><input type="text" id="f-admin-user" placeholder="admin"></div>
                 <div class="field"><label data-i18n="cfg.session_ttl_secs">会话有效期（秒）</label><input type="number" id="f-admin-ttl" min="60" placeholder="3600"></div>
                 <div class="field"><label data-i18n="cfg.max_failed_attempts">最大失败次数</label><input type="number" id="f-admin-max" min="1" placeholder="5"></div>
@@ -1862,6 +1864,7 @@
   var I18N = {
     zh: {
       "cfg.admin.enabled":"管理面认证",
+      "cfg.admin.tls":"管理面 HTTPS 策略",
       "cfg.admin.username":"管理员用户名",
       "cfg.admin_listen":"管理面监听地址",
       "cfg.audit_enabled":"审计日志",
@@ -2079,6 +2082,7 @@
       "cf.degrade.self":"self-signed（证书坏了退回自签继续服务）",
       "cf.degrade.strict":"strict（证书不可用就不开 HTTPS）",
       "tip.tlsdegrade":"证书是更好的锁，不是门本身。默认 self-signed：证书路径写错、文件被删、私钥不配对时退回自签继续服务，原因写在日志、审计和这张卡片上；strict 则宁可不开 HTTPS。",
+      "tip.admintls":"只决定管理面（WebUI）走 HTTPS 还是明文：auto = 绑在非回环地址时自动签自签证书上 HTTPS，回环地址走明文；on = 强制 HTTPS；off = 明文 HTTP（公网暴露可被嗅探，慎用）。切换后监听协议不会原地变化，需重启进程生效。",
       "pt.tls.off":"未启用 TLS","pt.tls.self":"自签证书","pt.tls.ext":"外部证书","pt.tls.missing":"（文件缺失）",
       "pt.tls.expire":"到期时间","pt.tls.expired":"这张证书已经过期，浏览器会直接拒绝连接",
       "pt.up.title":"上传证书","pt.up.scope":"只负责挂上去：申请和续期交给 ACME 客户端或服务器运维面板",
@@ -2201,6 +2205,7 @@
       "cf.err.saved":"错误页配置已保存","cf.toml.saved":"TOML 已写入并生效","cf.cache.purged":"缓存已清空",
       "cf.clear.data":"清空示例数据","cf.clear.confirm":"清空所有路由、后端、分组与头改写规则？此操作会覆盖当前配置。","cf.clear.done":"示例数据已清空",
       "cf.restart.listen":"监听地址变更需重启进程","cf.restart.tls":"TLS 开关/端口变更需重启进程",
+      "cf.restart.admin_tls":"管理面 HTTPS 策略变更需重启进程生效",
       "cf.paths.resolved":"当前解析结果：data={data} · history={history} · audit={audit} · tls={tls} · errors={errors}",
       "cf.err.dir":"错误页目录：{dir}",
       "ph.autodir":"留空 = 配置文件所在目录","ph.subdir":"留空 = <data_dir>/子目录",
@@ -2315,6 +2320,7 @@
     },
     en: {
       "cfg.admin.enabled":"Admin auth",
+      "cfg.admin.tls":"Admin HTTPS policy",
       "cfg.admin.username":"Admin username",
       "cfg.admin_listen":"Admin listen address",
       "cfg.audit_enabled":"Audit log",
@@ -2532,6 +2538,7 @@
       "cf.degrade.self":"self-signed (fall back and keep serving)",
       "cf.degrade.strict":"strict (no HTTPS without a usable cert)",
       "tip.tlsdegrade":"A certificate is a better lock, not the door itself. With self-signed, a wrong path, deleted file or mismatched key falls back to self-signed and the reason lands in logs, audit and this card. strict refuses to start HTTPS instead.",
+      "tip.admintls":"Controls whether the admin console (WebUI) is served over HTTPS or plaintext: auto = self-signed HTTPS when bound to a non-loopback address, plaintext on loopback; on = force HTTPS; off = plaintext HTTP (sniffable on public networks). The listener cannot switch protocol in place — restart the process to apply.",
       "pt.tls.off":"TLS off","pt.tls.self":"self-signed","pt.tls.ext":"external","pt.tls.missing":" (missing)",
       "pt.tls.expire":"Expires","pt.tls.expired":"This certificate has expired; browsers refuse to connect",
       "pt.up.title":"Upload certificate","pt.up.scope":"Mount only: issuance and renewal belong to your ACME client or ops panel",
@@ -2654,6 +2661,7 @@
       "cf.err.saved":"Error pages saved","cf.toml.saved":"TOML applied","cf.cache.purged":"Cache purged",
       "cf.clear.data":"Clear sample data","cf.clear.confirm":"Remove all routes, backends, groups and header rules? This overwrites the current config.","cf.clear.done":"Sample data cleared",
       "cf.restart.listen":"Listen address changed; restart required","cf.restart.tls":"TLS toggle/port changed; restart required",
+      "cf.restart.admin_tls":"Admin HTTPS policy changed; restart required",
       "cf.paths.resolved":"Resolved: data={data} · history={history} · audit={audit} · tls={tls} · errors={errors}",
       "cf.err.dir":"Error page dir: {dir}",
       "ph.autodir":"Empty = config file directory","ph.subdir":"Empty = <data_dir>/subdir",
@@ -7240,7 +7248,8 @@
       tls: pp.tls_dir, errors: pp.error_pages_dir
     }) : "";
     $("err-dir-resolved").textContent = pp ? t("cf.err.dir", {dir: pp.error_pages_dir}) : "";
-    $("f-admin-enabled").value=String(!!c.admin.enabled); $("f-admin-user").value=c.admin.username;
+    $("f-admin-enabled").value=String(!!c.admin.enabled); $("f-admin-tls").value=c.admin.tls||"auto";
+    $("f-admin-user").value=c.admin.username;
     $("f-admin-ttl").value=c.admin.session_ttl_secs; $("f-admin-max").value=c.admin.max_failed_attempts;
     $("f-totp-enabled").value=String(!!c.admin.totp_enabled);
     $("f-totp-alg").value=c.admin.totp_algorithm||"sha1";
@@ -7338,6 +7347,7 @@
   $("btn-auth-save").addEventListener("click", function(){
     var cfg = clone();
     cfg.admin.enabled=$("f-admin-enabled").value==="true";
+    cfg.admin.tls=$("f-admin-tls").value;
     cfg.admin.username=$("f-admin-user").value.trim();
     cfg.admin.session_ttl_secs=Number($("f-admin-ttl").value)||3600;
     cfg.admin.max_failed_attempts=Number($("f-admin-max").value)||5;
@@ -7494,7 +7504,15 @@
     var th = {"content-type":"text/plain"};
     if (state.rev) th["x-optical-config-rev"] = String(state.rev);
     api("/api/config", {method:"PUT",headers:th,body:$("toml").value})
-      .then(function(){ toast(t("cf.toml.saved"), "ok"); return loadConfig(); })
+      .then(function(d){
+        toast(t("cf.toml.saved"), "ok");
+        // 原始 TOML 同样是“配置保存”入口，重启类字段不能吞掉提示——
+        // 否则改 admin.tls = off 后界面仍走 HTTPS，看起来像“关不掉”。
+        if (d && d.restart_required) toast(t("cf.restart.listen"), "warn");
+        if (d && d.tls_restart_required) toast(t("cf.restart.tls"), "warn");
+        if (d && d.admin_tls_restart_required) toast(t("cf.restart.admin_tls"), "warn");
+        return loadConfig();
+      })
       .catch(function(e){ toast(e.message,"err"); });
   });
   $("btn-toml-refresh").addEventListener("click", function(){ loadConfig(); });
@@ -7614,6 +7632,7 @@
         toast(msg || t("btn.save"), "ok");
         if (d.restart_required) toast(t("cf.restart.listen"), "warn");
         if (d.tls_restart_required) toast(t("cf.restart.tls"), "warn");
+        if (d.admin_tls_restart_required) toast(t("cf.restart.admin_tls"), "warn");
         return loadConfig();
       })
       .catch(function(e){

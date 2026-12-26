@@ -2980,6 +2980,10 @@ async fn apply_config_text(
     let restart_required =
         before.server.listen != cfg.server.listen || before.server.admin_listen != cfg.server.admin_listen;
     let tls_restart = before.tls.enabled != cfg.tls.enabled || before.tls.listen != cfg.tls.listen;
+    // 管理面自身跑 HTTP 还是 HTTPS 在启动时选定（监听器类型不同），运行期改 admin.tls
+    // 只能落盘、不能把正在跑的 TLS 监听原地换成明文；必须明确告诉前端“重启才生效”，
+    // 否则用户在配置页把 admin.tls 改成 off 后看起来毫无反应（“SSL 关不掉”）。
+    let admin_tls_restart = before.admin.tls != cfg.admin.tls;
 
     let fw_auto = cfg.firewall.enabled && cfg.firewall.auto_sync;
     let fw_cfg = cfg.clone();
@@ -3011,6 +3015,7 @@ async fn apply_config_text(
         "rev": st.config_rev(),
         "restart_required": restart_required,
         "tls_restart_required": tls_restart,
+        "admin_tls_restart_required": admin_tls_restart,
         "firewall": firewall,
     }))
 }

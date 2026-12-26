@@ -2578,8 +2578,8 @@ pub async fn setup_cmd(config_opt: Option<PathBuf>, args: crate::cli::SetupArgs)
         cfg.admin.tls = "off".into();
         cfg.save(&abs)?;
         println!("{}", crate::i18n::tf(
-            &format!("已关闭 WebUI 的 HTTPS（admin.tls = off）→ {}", abs.display()),
-            &format!("WebUI HTTPS disabled (admin.tls = off) → {}", abs.display()),
+            &format!("已关闭 WebUI 的 HTTPS（admin.tls = off）→ {}（重启实例后生效）", abs.display()),
+            &format!("WebUI HTTPS disabled (admin.tls = off); restart the instance to apply → {}", abs.display()),
         ));
         println!("{}", crate::i18n::tr(
             "注意：明文下会话 cookie 不加 Secure，公网暴露时可被嗅探。",
