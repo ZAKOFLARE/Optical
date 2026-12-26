@@ -44,6 +44,7 @@ mod state;
 mod storage;
 mod sys;
 mod tls;
+mod update;
 mod waf;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
@@ -96,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Restart(s) => commands::restart_cmd(args.config, s).await,
         Command::Passwd(p) => commands::passwd_cmd(args.config, p).await,
         Command::Install(i) => commands::install_cmd(args.config, i).await,
+        Command::Update(u) => commands::update_cmd(args.config, u).await,
         Command::Totp { cmd } => commands::totp_cmd(args.config, cmd).await,
         Command::UpstreamEcho(e) => {
             commands::init_logging("info");

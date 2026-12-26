@@ -54,7 +54,9 @@ TLS 1.2/1.3、WebSocket 隧道、gRPC 透传，配 CLI + WebUI 双操作面（�
 | 39 | 端口转发（L4 反代） | `[[forwards]]`：TCP / UDP / both 原始字节转发（监听 IP:端口 → 目标 host:端口），不经过 HTTP 管线/WAF/规则/缓存；独立任务按配置指纹热对齐（2 秒内生效、删除即停、绑定失败显示原因并每 3 秒重试）；每项统计连接数/活跃数/上下行字节；`/api/forwards`、WS 查询、快照推送、`/api/health` 不受影响；WebUI 在「路由」页下方 | ✅ |
 | 40 | 外观增强 | 个性化资源默认 gzip（`appearance.gzip` 可关，SVG/CSS 等文本资源生效，已压缩位图不再二次压）；支持上传/编辑**自定义 CSS**（`branding/custom.css`，≤512 KB，`/api/branding/css` 外链注入，保存即生效、自动启用外观） | ✅ |
 | 41 | 排行榜导出扩展 | 导出 CSV / TXT 可选「详细数据」或「仅列表（一行一个 key，无表头无 BOM）」——列表可直接粘进 IP 黑白名单导入框 | ✅ |
-| 50 | 每连接内存瘦身（0.3.85） | 4000 并发后内存爬升过快：① 网关/TLS 不再用 hyper-util auto builder —— 它先预读 24 字节再 Rewind 交给 http1，导致 http1 读缓冲被 reserve 从 8KB 撑到 16KB（每连接白吃 8KB）；改为网关用 `MSG_PEEK` 只看不取嗅探 h2c 前导、TLS 直接按 ALPN 选 http1/http2，流原样交给对应 builder ② 服务 future 装箱：http1 Dispatcher 每条连接会 `Box<Option<S::Future>>`，不装箱时按整个 handle 状态机大小（~3.7KB）为每条空闲连接预留；装箱后连接只占一个指针，盒子仅在请求在途时存在 | ✅ | 分析页：图表头部改为可换行（标签页独占一行、粒度/范围一行、峰值/降采样说明整行折行，不再被压成竖排单字或溢出卡片），指标卡改 2 列网格不再整屏竖排；全站表单：390px 下 `.agrid` 因 `span 2` 子项凭空造出第二列（232px+86px）的问题修复为单列，配置页长字段/占位符改单列，`≤360px` 其余窄字段也退单列；表格：后端分组表加宽最小宽（备注列不再被压成 18px 竖排）、WAF 头改写表与历史快照/审计表补横向滚动容器与最小宽（不再被裁切）；访问控制条目改两行 flex 布局；外观 CSS 页脚按钮/说明换行；顶栏窄屏隐藏安装按钮、品牌面包屑省略、按钮收紧；概览 2 列 KPI 边框修正、极窄屏饼图图例防溢出 | ✅ |
+| 49 | 全站移动端适配打磨（0.3.84） | 分析页：图表头部改为可换行（标签页独占一行、粒度/范围一行、峰值/降采样说明整行折行，不再被压成竖排单字或溢出卡片），指标卡改 2 列网格不再整屏竖排；全站表单：390px 下 `.agrid` 因 `span 2` 子项凭空造出第二列（232px+86px）的问题修复为单列，配置页长字段/占位符改单列，`≤360px` 其余窄字段也退单列；表格：后端分组表加宽最小宽（备注列不再被压成 18px 竖排）、WAF 头改写表与历史快照/审计表补横向滚动容器与最小宽（不再被裁切）；访问控制条目改两行 flex 布局；外观 CSS 页脚按钮/说明换行；顶栏窄屏隐藏安装按钮、品牌面包屑省略、按钮收紧；概览 2 列 KPI 边框修正、极窄屏饼图图例防溢出 | ✅ |
+| 50 | 每连接内存瘦身（0.3.85） | 4000 并发后内存爬升过快：① 网关/TLS 不再用 hyper-util auto builder —— 它先预读 24 字节再 Rewind 交给 http1，导致 http1 读缓冲被 reserve 从 8KB 撑到 16KB（每连接白吃 8KB）；改为网关用 `MSG_PEEK` 只看不取嗅探 h2c 前导、TLS 直接按 ALPN 选 http1/http2，流原样交给对应 builder ② 服务 future 装箱：http1 Dispatcher 每条连接会 `Box<Option<S::Future>>`，不装箱时按整个 handle 状态机大小（~3.7KB）为每条空闲连接预留；装箱后连接只占一个指针，盒子仅在请求在途时存在 | ✅ |
+| 51 | 自助更新（0.3.86） | WebUI 侧栏版本号点开「关于」弹层：圆角 logo、版本号、项目链接、当前二进制 SHA-256（点击复制）、在线更新入口（粘贴 release zip 链接：下载 → 校验 → 替换二进制 → 重启，重启后自动刷新）；CLI `optical update <url|zip>` 共用同一套流程；zip 解析手写（stored/deflate + CRC32，不引依赖），解压前按 OS/架构挑条目，替换前落 `*.new[.exe]` 跑 `--version` 验证，旧文件留 `*.old[.exe]` 备份、失败回滚；重启按 systemd / 独立进程分别处理，更新后同步 `optical install` 的 PATH 副本 | ✅ |
 | 48 | 多核扩展与线程模型（0.3.83） | ① **每核一个数据面 worker**：网关/TLS 用 SO_REUSEPORT 绑 N 个监听器，每个独占 OS 线程 + current_thread 运行时，连接 accept 后只在本核被 poll（不再被多线程运行时 work-stealing 在核间搬）；worker 数默认 CPU 核数并受 cgroup `cpu.max` 配额约束，可 `server.worker_threads` 覆盖，Windows/不支持 reuse_port 自动退回单监听 ② **统计分片**：UA/IP/状态码/规则计数 + 排行榜聚合从一把全局 Mutex 拆成 16 片按线程本地分片，`record_hit` 每请求只锁自己分片；`StatsStore` 维度键改驻留 u32 ID（每请求省 6 个 String 分配），查询跨片合并（含延迟直方图）③ **标量计数器分片**：`requests/bytes_in/bytes_out/...` 改按线程分片 Counter，不再每请求抢同一条缓存行 ④ **在途背压**：单键上限被总闸蕴含时跳过建表；按键计数分片 + 线程本地热键缓存 + `Arc<AtomicUsize>`，归还零锁零分配 ⑤ **配置热读**：`ArcSwap` 无锁读取取代每请求 tokio RwLock ⑥ **静态站点**：元数据改同步 stat（去掉每请求 spawn_blocking 派发到阻塞线程池），文件缓存每线程一条热点快照绕过 RwLock，ETag/Last-Modified/Cache-Control 缓存复用，host/mime/方法判定去分配 | ✅ |
 | 47 | 绕过 WAF（0.3.82） | 前面挂了其他云厂商 CDN 时网关侧 WAF 收益低还烧 CPU，新增分级绕过开关：动态项目 `apps[].bypass_waf = true`、静态站点 `sites[].bypass_waf = true`、规则动作 `actions.bypass_waf = true/false`（None 跟随项目，`true` 绕过，`false` 强制走 WAF——可在开了绕过的项目里把 `/admin` 拉回）。绕过时连 body 检查缓冲、`dos-body-size` 闸门与帧响应头一起跳过；优先级：全局 `waf.enabled=false` 一票否决 > 规则（后者覆盖前者）> 命中项目/站点 > 全局开 | ✅ |
 | 46 | 吞吐性能（0.3.81） | release 构建换 `opt-level = 3` + fat LTO + `codegen-units = 1`；Linux 全局分配器换 **mimalloc**（musl 自带 malloc 是全局锁，热点里 malloc/free/`__lock` 曾占两成 CPU）；网关 / TLS / 管理面 accept 后补 `TCP_NODELAY`；UA/IP 计数命中已有键时不再每请求分配 String | ✅ |
@@ -100,6 +102,7 @@ optical/
     ├── auth.rs                  argon2id + TOTP（可配摘要）+ 会话 + 限速
     ├── storage.rs               配置快照 + 审计日志（三重配额）
     ├── tls.rs                   rustls 终止 + 自签证书生成
+    ├── update.rs                自助更新：zip 解析/校验、原子替换二进制、重启助手
     ├── admin.rs                 管理面 REST + 认证中间件
     ├── echo.rs                  演示上游（含 /ws 升级端点）
     └── webui/index.html         单页控制台（14 个标签页，内嵌）
@@ -193,8 +196,16 @@ optical start [--wait 15] [--if-not-running] [RUN_ARGS…]   # 后台起，等�
 optical restart | reboot [--timeout 30]   # = stop + start
 optical upstream-echo --listen 127.0.0.1:8081
 optical install [--dir DIR] [--force] [--no-path]   # 把 optical 装进 PATH，任何目录都能敲
+optical update <url|zip> [--bin PATH] [--no-restart] # 从 release zip 更新：下载→校验→替换→重启
 optical totp status | off                           # 离线看/关 2FA（忘密钥时的应急出口）
 ```
+
+`optical update` 与 WebUI「关于 → 在线更新」共用同一套逻辑：下载 release zip（http/https，跟随 302）→
+手写 zip 解析（仅 stored/deflate，CRC32 校验）→ 按当前 OS/架构挑出 `optical` / `optical.exe` →
+先写到目标同目录的 `*.new[.exe]` 并跑 `--version` 验证能执行 → `target → *.old[.exe]` 备份后
+原子 rename 到位 → 重启实例（systemd 走 `systemctl restart`，否则停止旧进程后用新二进制拉起并等
+健康检查）。旧二进制留作回滚备份；WebUI 更新时管理面会短暂断开，重启后需要重新登录。关于弹层里
+显示的 SHA-256 同时出现在 `/api/status`（`sha256` 字段）。
 
 `status` 通过进程启动时写下的本地令牌（配置同目录、0600、退出即删）访问管理面，
 不靠"回环免登录"这种口子。

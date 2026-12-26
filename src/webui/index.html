@@ -109,7 +109,47 @@
   .rail-item:active{transform:scale(.96)}
   .rail-item.active{color:var(--blue);background:var(--blue-soft);font-weight:600}
   .rail-item.active::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--blue)}
-  .rail-foot{margin:8px 0 12px;font:400 10px/1 var(--mono);color:var(--ink-3);writing-mode:vertical-rl}
+  .rail-foot{margin:8px 0 12px;padding:2px 0;border:0;background:none;cursor:pointer;
+    font:400 10px/1 var(--mono);color:var(--ink-3);writing-mode:vertical-rl;letter-spacing:.5px;
+    transition:color .14s}
+  .rail-foot:hover{color:var(--blue)}
+  /* 关于/更新弹层：版本号点击后在侧栏右侧浮出，单列紧凑菜单 */
+  .about-pop{position:fixed;z-index:80;width:340px;max-width:calc(100vw - 20px);background:var(--panel);
+    border:1px solid var(--line);border-radius:8px;box-shadow:0 14px 40px rgba(16,24,40,.20);
+    padding:14px;font-size:12.5px;color:var(--ink);animation:sin .14s ease-out}
+  .about-pop[hidden]{display:none}
+  .about-head{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+  .about-logo{width:52px;height:52px;border-radius:12px;display:block;flex:0 0 auto;
+    border:1px solid var(--line);background:var(--bg)}
+  .about-id{flex:1;min-width:0}
+  .about-name{font-size:15px;font-weight:700;letter-spacing:.2px;line-height:1.2}
+  .about-ver{font:400 11.5px/1.5 var(--mono);color:var(--blue);margin-top:2px}
+  .about-x{width:24px;height:24px;border:1px solid transparent;background:none;color:var(--ink-3);
+    font-size:16px;line-height:1;cursor:pointer;border-radius:4px;flex:0 0 auto;align-self:flex-start;padding:0}
+  .about-x:hover{border-color:var(--line);color:var(--ink)}
+  .about-row{display:flex;align-items:center;gap:8px;padding:4px 0}
+  .about-k{flex:0 0 62px;color:var(--ink-3);font-size:11.5px}
+  .about-link{flex:1;min-width:0;color:var(--blue);text-decoration:none;font-size:12px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .about-link:hover{text-decoration:underline}
+  .about-hashrow{align-items:flex-start}
+  .about-hash{flex:1;min-width:0;font:400 10.5px/1.55 var(--mono);color:var(--ink-2);
+    word-break:break-all;background:var(--code);border:1px solid var(--line);border-radius:4px;
+    padding:4px 6px;cursor:pointer;user-select:all}
+  .about-hash:hover{border-color:var(--blue);color:var(--ink)}
+  .about-sep{height:1px;background:var(--line);margin:10px 0}
+  .about-upd-title{font-size:12px;font-weight:600;margin-bottom:3px}
+  .about-upd-hint{font-size:11px;line-height:1.55;color:var(--ink-3);margin-bottom:8px}
+  .about-upd-row{display:flex;gap:6px;align-items:center}
+  .about-upd-row input{flex:1;min-width:0;height:30px;border:1px solid var(--line-2);border-radius:var(--r);
+    background:var(--bg);color:var(--ink);padding:0 8px;font:400 11.5px/1 var(--mono);outline:none}
+  .about-upd-row input:focus{border-color:var(--blue);background:var(--panel)}
+  .about-upd-row .btn{flex:0 0 auto;height:30px;padding:0 12px;font-size:12px}
+  .about-msg{margin-top:8px;font-size:11.5px;line-height:1.5;color:var(--ink-3);word-break:break-word}
+  .about-msg:empty{display:none}
+  .about-msg.ok{color:var(--green)}
+  .about-msg.err{color:var(--red)}
+  .about-msg.busy{color:var(--ink-2)}
   .main{flex:1;min-width:0;display:flex;flex-direction:column;height:100%}
   .topbar{height:48px;flex:0 0 48px;background:var(--panel);border-bottom:1px solid var(--line);
     display:flex;align-items:center;justify-content:space-between;padding:0 20px;z-index:30}
@@ -804,8 +844,35 @@
         <span data-i18n="nav.look">外观</span>
       </button>
     </nav>
-    <div class="rail-foot" id="rail-ver">v0.3.0</div>
+    <button class="rail-foot" id="rail-ver" type="button" aria-haspopup="dialog" aria-controls="about-pop">v0.3.0</button>
   </aside>
+
+  <div class="about-pop" id="about-pop" role="dialog" aria-label="About Optical" hidden>
+    <div class="about-head">
+      <img class="about-logo" src="/logo-about.png" alt="Optical logo" width="52" height="52">
+      <div class="about-id">
+        <div class="about-name">Optical</div>
+        <div class="about-ver" id="about-ver">—</div>
+      </div>
+      <button class="about-x" id="about-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="about-row">
+      <span class="about-k" data-i18n="about.project">项目主页</span>
+      <a class="about-link" href="https://github.com/ZAKOFLARE/Optical" target="_blank" rel="noopener noreferrer" title="https://github.com/ZAKOFLARE/Optical">github.com/ZAKOFLARE/Optical ↗</a>
+    </div>
+    <div class="about-row about-hashrow">
+      <span class="about-k" data-i18n="about.sha">SHA-256</span>
+      <code class="about-hash" id="about-hash">—</code>
+    </div>
+    <div class="about-sep"></div>
+    <div class="about-upd-title" data-i18n="about.upd.title">在线更新</div>
+    <div class="about-upd-hint" data-i18n="about.upd.hint">粘贴 Release 里的 zip 压缩包链接：下载 → 校验 → 替换二进制 → 重启实例（重启后需要重新登录）。</div>
+    <div class="about-upd-row">
+      <input type="text" id="about-url" autocomplete="off" spellcheck="false" data-i18n-ph="about.upd.ph" placeholder="https://…/optical.zip">
+      <button class="btn btn-primary" id="about-go" type="button" data-i18n="about.upd.btn">更新</button>
+    </div>
+    <div class="about-msg" id="about-msg"></div>
+  </div>
 
   <div class="main">
     <header class="topbar">
@@ -1891,6 +1958,19 @@
       "look.css.size":"已保存 · {kb} KB","look.css.none":"尚未上传自定义 CSS","look.css.needon":"（外观总开关未开，暂未生效）",
       "look.dropped":"已移除，回到内置图标","look.drop.failed":"移除失败",
 
+      "about.project":"项目主页","about.sha":"SHA-256","about.copy.tip":"点击复制完整哈希",
+      "about.copied":"哈希已复制","about.copy.fail":"复制失败，请手动选择哈希",
+      "about.upd.title":"在线更新",
+      "about.upd.hint":"粘贴 Release 里的 zip 压缩包链接：下载 → 校验 → 替换二进制 → 重启实例（重启后需要重新登录）。",
+      "about.upd.ph":"https://…/optical.zip",
+      "about.upd.btn":"更新","about.upd.busy":"更新中…",
+      "about.upd.busy.msg":"正在下载并校验更新包（大文件可能需要一会儿）…",
+      "about.upd.confirm":"将下载并校验该压缩包、替换当前二进制，随后重启实例（管理面会短暂断开，需要重新登录）。继续？",
+      "about.upd.ok":"已替换：v{from} → v{to}","about.upd.same":"已重新替换 v{v}",
+      "about.upd.restarting":"正在重启实例，完成后自动刷新…",
+      "about.upd.err.empty":"请先粘贴 zip 链接","about.upd.err.scheme":"链接必须以 http:// 或 https:// 开头",
+      "about.upd.err.fail":"更新失败：{msg}",
+      "about.upd.err.timeout":"等待实例恢复超时，请手动刷新页面或检查进程状态",
       "btn.reload":"热重载","btn.logout":"退出","btn.save":"保存","btn.write":"写入",
       "btn.install":"安装应用","btn.installed":"已安装到主屏",
       "btn.restore":"恢复","btn.preview":"预览","btn.cancel":"取消","btn.saving":"保存中",
@@ -2331,6 +2411,19 @@
       "look.css.size":"Saved · {kb} KB","look.css.none":"No custom CSS yet","look.css.needon":"(appearance is off, not applied yet)",
       "look.dropped":"Removed, back to the built-in icon","look.drop.failed":"Remove failed",
 
+      "about.project":"Project","about.sha":"SHA-256","about.copy.tip":"Click to copy the full hash",
+      "about.copied":"Hash copied","about.copy.fail":"Copy failed — select the hash manually",
+      "about.upd.title":"Online update",
+      "about.upd.hint":"Paste the zip URL from a Release: download → verify → replace the binary → restart (you will need to sign in again).",
+      "about.upd.ph":"https://…/optical.zip",
+      "about.upd.btn":"Update","about.upd.busy":"Updating…",
+      "about.upd.busy.msg":"Downloading and verifying the package (large files may take a while)…",
+      "about.upd.confirm":"This will download and verify the zip, replace the current binary and restart the instance (the console disconnects briefly and you will need to sign in again). Continue?",
+      "about.upd.ok":"Replaced: v{from} → v{to}","about.upd.same":"Reinstalled v{v}",
+      "about.upd.restarting":"Restarting the instance, the page refreshes when it is back…",
+      "about.upd.err.empty":"Paste the zip URL first","about.upd.err.scheme":"The URL must start with http:// or https://",
+      "about.upd.err.fail":"Update failed: {msg}",
+      "about.upd.err.timeout":"Timed out waiting for the instance to come back — refresh or check the process manually",
       "btn.reload":"Reload","btn.logout":"Sign out","btn.save":"Save","btn.write":"Write",
       "btn.install":"Install app","btn.installed":"Installed to home screen",
       "btn.restore":"Restore","btn.preview":"Preview","btn.cancel":"Cancel","btn.saving":"Saving",
@@ -2813,6 +2906,7 @@
     document.querySelectorAll("[data-i18n-ph]").forEach(function(el){ el.placeholder = t(el.getAttribute("data-i18n-ph")); });
     document.querySelectorAll("[data-i18n-tip]").forEach(function(el){ el.setAttribute("data-tip", t(el.getAttribute("data-i18n-tip"))); });
     $("btn-lang").textContent = lang==="zh" ? "EN" : "中";
+    $("about-hash").title = t("about.copy.tip");
     document.title = t("app.title");
     var active = document.querySelector(".rail-item.active span");
     if (active) $("crumb-now").textContent = active.textContent;
@@ -6474,6 +6568,126 @@
     }
   }
 
+  // ---------- 关于 / 在线更新 ----------
+  function fillAbout(){
+    var s = state.status || {};
+    if (s.version){ $("rail-ver").textContent = "v" + s.version; $("about-ver").textContent = "v" + s.version; }
+    if (s.sha256) $("about-hash").textContent = s.sha256;
+  }
+  function setAboutMsg(text, cls){
+    var m = $("about-msg");
+    m.textContent = text || "";
+    m.className = "about-msg" + (cls ? " " + cls : "");
+  }
+  function copyAboutHash(){
+    var el = $("about-hash");
+    var h = (el.textContent || "").trim();
+    if (!h || h === "—") return;
+    var done = function(){ toast(t("about.copied"), "ok"); };
+    var fallback = function(){
+      var r = document.createRange(); r.selectNodeContents(el);
+      var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch(e){ ok = false; }
+      sel.removeAllRanges();
+      if (ok) done(); else toast(t("about.copy.fail"), "warn");
+    };
+    if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(h).then(done).catch(fallback);
+    } else fallback();
+  }
+  var updatePoll = null;
+  function waitUpdateBack(){
+    if (updatePoll) clearTimeout(updatePoll);
+    var started = Date.now();
+    function tick(){
+      // 至少等 2 秒再认"健康"：旧进程在重启助手接管前还会应答，太早看到 ok 会提前刷新
+      if (Date.now() - started < 2000){ updatePoll = setTimeout(tick, 400); return; }
+      fetch("/api/health", {cache:"no-store", credentials:"same-origin"}).then(function(r){
+        return r.ok ? r.json() : null;
+      }).then(function(j){
+        if (j && j.ok){
+          updatePoll = setTimeout(function(){ location.reload(); }, 400);
+          return;
+        }
+        if (Date.now() - started > 90000){
+          $("about-go").disabled = false;
+          $("about-go").textContent = t("about.upd.btn");
+          setAboutMsg(t("about.upd.err.timeout"), "err");
+          return;
+        }
+        updatePoll = setTimeout(tick, 800);
+      }).catch(function(){
+        if (Date.now() - started > 90000){
+          $("about-go").disabled = false;
+          $("about-go").textContent = t("about.upd.btn");
+          setAboutMsg(t("about.upd.err.timeout"), "err");
+          return;
+        }
+        updatePoll = setTimeout(tick, 800);
+      });
+    }
+    updatePoll = setTimeout(tick, 500);
+  }
+  function runUpdate(){
+    var go = $("about-go");
+    if (go.disabled) return;
+    var url = ($("about-url").value || "").trim();
+    if (!url){ setAboutMsg(t("about.upd.err.empty"), "err"); $("about-url").focus(); return; }
+    if (!/^https?:\/\//i.test(url)){ setAboutMsg(t("about.upd.err.scheme"), "err"); $("about-url").focus(); return; }
+    if (!confirm(t("about.upd.confirm"))) return;
+    go.disabled = true;
+    go.textContent = t("about.upd.busy");
+    setAboutMsg(t("about.upd.busy.msg"), "busy");
+    api("/api/system/update", {
+      method:"POST", headers:{"content-type":"application/json"},
+      body: JSON.stringify({url:url})
+    }).then(function(r){
+      var same = r.from_version === r.to_version;
+      setAboutMsg((same ? t("about.upd.same", {v:r.to_version}) : t("about.upd.ok", {from:r.from_version, to:r.to_version}))
+        + " · " + t("about.upd.restarting"), "ok");
+      waitUpdateBack();
+    }).catch(function(e){
+      go.disabled = false;
+      go.textContent = t("about.upd.btn");
+      setAboutMsg(t("about.upd.err.fail", {msg:(e && e.message) || ""}), "err");
+    });
+  }
+  function bindAbout(){
+    var pop = $("about-pop"), btn = $("rail-ver");
+    function close(){
+      pop.hidden = true;
+      if (updatePoll && !$("about-go").disabled){ clearTimeout(updatePoll); updatePoll = null; }
+    }
+    function open(){
+      fillAbout();
+      setAboutMsg("", "");
+      pop.hidden = false;
+      var rail = document.querySelector(".rail");
+      var rr = rail ? rail.getBoundingClientRect() : btn.getBoundingClientRect();
+      var pw = pop.offsetWidth || 340, ph = pop.offsetHeight || 320;
+      // 贴着侧栏右缘浮出：按版本号自己的 rect 会落到侧栏里盖上导航项
+      var left = Math.max(10, Math.min(rr.right + 8, window.innerWidth - pw - 10));
+      var top = Math.max(10, window.innerHeight - ph - 12);
+      pop.style.left = left + "px";
+      pop.style.top = top + "px";
+    }
+    btn.addEventListener("click", function(ev){
+      ev.stopPropagation();
+      if (pop.hidden) open(); else close();
+    });
+    $("about-close").addEventListener("click", function(ev){ ev.stopPropagation(); close(); });
+    document.addEventListener("click", function(ev){
+      if (!pop.hidden && !pop.contains(ev.target) && ev.target !== btn) close();
+    });
+    document.addEventListener("keydown", function(ev){
+      if (ev.key === "Escape" && !pop.hidden) close();
+    });
+    window.addEventListener("resize", function(){ if (!pop.hidden) close(); });
+    $("about-hash").addEventListener("click", copyAboutHash);
+    $("about-go").addEventListener("click", runUpdate);
+  }
+
   function renderOverview(){
     renderKpis();
     renderPies();
@@ -7519,7 +7733,7 @@
 
   function refresh(){
     return Promise.all([
-      api("/api/status").then(function(s){ state.status = s; if(s.version) $("rail-ver").textContent = "v" + s.version; fillViewSelects(); $("dot").className="on"; $("conn").textContent = t("status.live") + " · " + s.listen; renderOverview(); renderKpis(); })
+      api("/api/status").then(function(s){ state.status = s; fillAbout(); fillViewSelects(); $("dot").className="on"; $("conn").textContent = t("status.live") + " · " + s.listen; renderOverview(); renderKpis(); })
         .catch(function(e){
           $("dot").className="off";
           // 把原因带出来：只显示"离线"等于让人猜
@@ -7549,6 +7763,7 @@
 
   function applySnapshot(s){
     state.status = s;
+    fillAbout();
     if (s.apps){
       state.appStatus = { apps: s.apps };
       refreshAppsLive();
@@ -7738,7 +7953,7 @@
       [["bindCopy",bindCopy],["fillViewSelects",fillViewSelects],["bindRank",bindRank],
        ["bindRules",bindRules],["bindAnTiles",bindAnTiles],["bindSites",bindSites],
        ["bindApps",bindApps],["bindDaemons",bindDaemons],["bindForwards",bindForwards],["bindSearch",bindSearch],["bindPorts",bindPorts],
-       ["bindAcl",bindAcl],["bindLook",bindLook]].forEach(function(p){
+       ["bindAcl",bindAcl],["bindLook",bindLook],["bindAbout",bindAbout]].forEach(function(p){
         try { p[1](); } catch(e) { console.error("[boot] " + p[0] + " 绑定失败", e); }
       });
     }

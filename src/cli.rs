@@ -58,6 +58,8 @@ pub enum Command {
     Passwd(PasswdArgs),
     /// 把当前可执行文件装进 PATH，之后任何目录都能直接敲 optical
     Install(InstallArgs),
+    /// 从 release zip 更新二进制：下载 → 校验 → 替换 → 重启实例
+    Update(UpdateArgs),
     /// 管理工作面二次验证（离线应急：忘密钥/算法不对时关掉 2FA）
     Totp {
         #[command(subcommand)]
@@ -71,6 +73,20 @@ pub enum TotpCmd {
     Off,
     /// 显示当前 2FA 状态与算法（不打印密钥）
     Status,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct UpdateArgs {
+    /// release zip 的下载地址（http/https）；也支持本地 zip 路径
+    pub url: String,
+
+    /// 要替换的可执行文件（默认：运行中实例的二进制；没有实例时用当前程序）
+    #[arg(long, value_name = "PATH")]
+    pub bin: Option<PathBuf>,
+
+    /// 只替换文件，不重启实例
+    #[arg(long)]
+    pub no_restart: bool,
 }
 
 #[derive(Args, Debug, Default)]

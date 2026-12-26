@@ -21,6 +21,7 @@ const ABOUT: &[(&str, &str)] = &[
     ("upstream-echo", "Run a demo echo upstream (to verify forwarding)"),
     ("passwd", "Generate / write the admin password hash (argon2)"),
     ("install", "Install this binary into PATH"),
+    ("update", "Update the binary from a release zip: download → verify → replace → restart"),
     ("totp", "Manage admin two-factor auth (offline escape hatch)"),
 ];
 
@@ -52,6 +53,9 @@ const ARG_HELP: &[(&str, &str, &str)] = &[
     ("install", "dir", "Install directory (~/.local/bin; on Windows %LOCALAPPDATA%\\Programs\\Optical)"),
     ("install", "no_path", "Only copy the binary, don't touch PATH"),
     ("install", "force", "Overwrite the existing file"),
+    ("update", "url", "Release zip URL (http/https) or a local zip path"),
+    ("update", "bin", "Executable to replace (default: the running instance binary, else this program)"),
+    ("update", "no_restart", "Only replace the file, do not restart the instance"),
 ];
 
 fn apply_one(cmd: &mut Command, path: &str) {

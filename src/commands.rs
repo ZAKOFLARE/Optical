@@ -1758,9 +1758,22 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
     }
 
     let exe = std::env::current_exe().context("取不到当前可执行文件路径")?;
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("run").arg("--config").arg(&path);
-    cmd.args(&args.run_args);
+    let (pid, log_path) = spawn_gateway(&path, &exe, &args.run_args)?;
+    println!("{}", crate::i18n::tf(&format!("已启动（pid {pid}），日志 {}", log_path.display()), &format!("started (pid {pid}), log {}", log_path.display())));
+
+    // 等健康检查：光 spawn 成功不算数，端口可能被别人占着、证书可能炸了
+    if args.wait > 0 {
+        wait_started_healthy(&path, pid, &log_path, args.wait).await?;
+    }
+    Ok(())
+}
+
+/// 用指定可执行文件后台拉起网关（不查 systemd、不等健康），返回 (pid, 日志路径)。
+/// start_cmd 与 update_cmd 共用：更新后要用"新二进制所在的路径"启动，而不是 CLI 自己。
+fn spawn_gateway(path: &Path, exe: &Path, extra_args: &[String]) -> Result<(u32, PathBuf)> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("run").arg("--config").arg(path);
+    cmd.args(extra_args);
     // 脱离当前终端：输出进日志文件，stdin 断开，父子进程不共享信号
     let log_path = absolutize(&path.with_extension("out.log"));
     if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -1790,53 +1803,363 @@ pub async fn start_cmd(config_opt: Option<PathBuf>, args: crate::cli::StartArgs)
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd.spawn().with_context(|| format!("启动失败：{}", exe.display()))?;
-    println!("{}", crate::i18n::tf(&format!("已启动（pid {}），日志 {}", child.id(), log_path.display()), &format!("started (pid {}), log {}", child.id(), log_path.display())));
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("启动失败：{}", exe.display()))?;
+    Ok((child.id(), log_path))
+}
 
-    // 等健康检查：光 spawn 成功不算数，端口可能被别人占着、证书可能炸了
-    if args.wait > 0 {
+/// 等刚拉起的进程通过健康检查；期间进程死掉就把日志尾巴带出来。
+async fn wait_started_healthy(path: &Path, pid: u32, log_path: &Path, wait_secs: u64) -> Result<()> {
+    let admin = Config::load(path)
+        .map(|c| c.server.admin_listen)
+        .unwrap_or_else(|_| crate::config::DEFAULT_ADMIN_LISTEN.to_string());
+    let started = std::time::Instant::now();
+    loop {
+        // 先确认自己拉起来的那个进程还在：端口上有人应答 ≠ 是我们的进程。
+        // 之前旧实例占着同一端口时，健康检查会被旧进程"代答"，部署脚本
+        // 于是以为成功了，实际新进程早就 bind 失败退出。
+        if !pid_alive(pid) {
+            let tail = std::fs::read_to_string(log_path)
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("进程启动后立即退出，日志尾部：\n{tail}"),
+                    &format!("the process exited right after start; log tail://n{tail}"),
+                )
+            );
+        }
+        if health_ok(path, &admin).await {
+            println!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("健康检查通过（{:.1}s）", started.elapsed().as_secs_f64()),
+                    &format!("health check passed ({:.1}s)", started.elapsed().as_secs_f64()),
+                )
+            );
+            return Ok(());
+        }
+        if started.elapsed().as_secs() >= wait_secs {
+            bail!(
+                "启动后 {}s 内健康检查未通过，请看 {}",
+                wait_secs,
+                log_path.display()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
+// ---------------- 自助更新（optical update） ----------------
+
+/// 更新目标：显式 --bin > 运行中实例的真实 exe（Unix /proc/pid/exe）> 当前程序。
+fn resolve_update_target(explicit: Option<&Path>, running_pid: Option<u32>) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        let abs = absolutize(p);
+        if !abs.is_file() {
+            bail!("--bin 指向的文件不存在: {}", abs.display());
+        }
+        return Ok(abs);
+    }
+    #[cfg(unix)]
+    if let Some(pid) = running_pid {
+        if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            let text = link.to_string_lossy();
+            let real = text.strip_suffix(" (deleted)").unwrap_or(&text);
+            if !real.is_empty() {
+                return Ok(PathBuf::from(real));
+            }
+        }
+    }
+    let _ = running_pid;
+    std::env::current_exe().context("取不到当前可执行文件路径")
+}
+
+/// 若当前命令行来自 `optical install` 的 PATH 副本（旁边有指向同一份配置的
+/// optical.conf），把新二进制也同步过去——否则 `optical update` 更新了实例，
+/// 下次敲 `optical ...` 还是那个旧副本。
+fn sync_installed_copy(target: &Path, cfg_path: &Path, self_exe: Option<&Path>) {
+    let Some(cur) = self_exe.map(Path::to_path_buf) else { return };
+    if same_file_path(&cur, target) {
+        return;
+    }
+    let Some(dir) = cur.parent() else { return };
+    let pointer = dir.join(crate::config::INSTALL_CONF_POINTER);
+    let Ok(txt) = std::fs::read_to_string(&pointer) else { return };
+    let ptr_cfg = PathBuf::from(txt.trim());
+    if !same_file_path(&ptr_cfg, &absolutize(cfg_path)) {
+        return;
+    }
+    let tmp = crate::update::sibling_path(&cur, "new");
+    if std::fs::copy(target, &tmp).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    if crate::update::swap_binary(&cur, &tmp).is_ok() {
+        println!(
+            "{}",
+            crate::i18n::tf(
+                &format!("已同步命令行副本：{}", cur.display()),
+                &format!("also updated the CLI copy at {}", cur.display()),
+            )
+        );
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub async fn update_cmd(config_opt: Option<PathBuf>, args: crate::cli::UpdateArgs) -> Result<()> {
+    let path = crate::config::resolve_path(config_opt);
+    let running = find_instance_pid(&path);
+    // 必须在换二进制之前取：Unix 上正在运行的 exe 被改名后 /proc/self/exe 会跟着改名，
+    // 换完再取 current_exe() 就指向 .old 了。
+    let self_exe = std::env::current_exe().ok();
+    let target = resolve_update_target(args.bin.as_deref(), running)?;
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    println!(
+        "{}",
+        crate::i18n::tf(
+            &format!("目标二进制：{}（当前版本 v{cur_ver}）", target.display()),
+            &format!("target binary: {} (current v{cur_ver})", target.display()),
+        )
+    );
+    if let Some(pid) = running {
+        println!(
+            "{}",
+            crate::i18n::tf(
+                &format!("检测到运行中的实例（pid {pid}）"),
+                &format!("running instance detected (pid {pid})"),
+            )
+        );
+    }
+
+    // 压缩包：本地路径优先，否则走 http/https 下载
+    let src = args.url.trim().to_string();
+    if src.is_empty() {
+        bail!("需要给出 release zip 的下载链接（或本地 zip 路径）");
+    }
+    let mut temp_zip: Option<PathBuf> = None;
+    let zip_path: PathBuf = if Path::new(&src).is_file() {
+        absolutize(Path::new(&src))
+    } else {
+        let dest = crate::update::temp_zip_path("cli");
+        println!(
+            "{}",
+            crate::i18n::tf(
+                &format!("正在下载 {src} …"),
+                &format!("downloading {src} …"),
+            )
+        );
+        match crate::update::download_zip(&src, &dest).await {
+            Ok(n) => {
+                println!(
+                    "{}",
+                    crate::i18n::tf(
+                        &format!("下载完成（{:.2} MB）", n as f64 / 1048576.0),
+                        &format!("downloaded ({:.2} MB)", n as f64 / 1048576.0),
+                    )
+                );
+                temp_zip = Some(dest.clone());
+                dest
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e);
+            }
+        }
+    };
+
+    // 解压 + 校验 + 替换放到阻塞线程：sha256 / 解压是大二进制上的同步计算
+    let target_c = target.clone();
+    let zip_c = zip_path.clone();
+    let staged = tokio::task::spawn_blocking(move || -> Result<UpdateOutcome> {
+        let old_sha = crate::update::sha256_file(&target_c).unwrap_or_default();
+        let st = crate::update::stage_from_zip(&zip_c, &target_c)?;
+        let new_sha = crate::update::sha256_file(&st.new_bin).unwrap_or_default();
+        let backup = crate::update::swap_binary(&target_c, &st.new_bin)?;
+        Ok(UpdateOutcome {
+            staged: st,
+            backup,
+            old_sha,
+            new_sha,
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("更新任务异常：{e}"))?;
+    if let Some(z) = &temp_zip {
+        let _ = std::fs::remove_file(z);
+    }
+    let outcome = match staged {
+        Ok(o) => o,
+        Err(e) => return Err(e),
+    };
+    let short = |h: &str| -> String {
+        if h.len() > 12 {
+            format!("{}…", &h[..12])
+        } else {
+            h.to_string()
+        }
+    };
+    println!(
+        "{}",
+        crate::i18n::tf(
+            &format!(
+                "已替换二进制：v{cur_ver} → v{}（{}，{:.2} MB）",
+                outcome.staged.version,
+                outcome.staged.zip_entry,
+                outcome.staged.bytes as f64 / 1048576.0
+            ),
+            &format!(
+                "binary replaced: v{cur_ver} → v{} ({}, {:.2} MB)",
+                outcome.staged.version,
+                outcome.staged.zip_entry,
+                outcome.staged.bytes as f64 / 1048576.0
+            ),
+        )
+    );
+    println!(
+        "{}",
+        crate::i18n::tf(
+            &format!(
+                "  SHA-256  {} → {}
+  旧文件备份 {}",
+                short(&outcome.old_sha),
+                short(&outcome.new_sha),
+                outcome.backup.display()
+            ),
+            &format!(
+                "  SHA-256  {} → {}
+  backup {}",
+                short(&outcome.old_sha),
+                short(&outcome.new_sha),
+                outcome.backup.display()
+            ),
+        )
+    );
+    if outcome.staged.version == cur_ver {
+        println!(
+            "{}",
+            crate::i18n::tr(
+                "目标版本与当前版本相同（重装/覆盖）",
+                "target version equals the current one (reinstall/overwrite)",
+            )
+        );
+    }
+
+    sync_installed_copy(&target, &path, self_exe.as_deref());
+
+    let Some(pid) = running else {
+        println!(
+            "{}",
+            crate::i18n::tr(
+                "当前没有运行中的实例，下次启动即生效",
+                "no running instance; the new binary takes effect on next start",
+            )
+        );
+        return Ok(());
+    };
+    if args.no_restart {
+        println!(
+            "{}",
+            crate::i18n::tr(
+                "按 --no-restart 未重启实例；旧进程仍在跑旧版本，执行 `optical restart` 生效",
+                "not restarting (--no-restart); run `optical restart` to switch to the new binary",
+            )
+        );
+        return Ok(());
+    }
+
+    #[cfg(not(unix))]
+    let _ = pid;
+    #[cfg(unix)]
+    if let Some(unit) = systemd_unit_of(pid) {
+        println!(
+            "{}",
+            crate::i18n::tf(
+                &format!("实例由 systemd 托管（{unit}），改用 systemctl restart…"),
+                &format!("instance is managed by systemd ({unit}); using systemctl restart…"),
+            )
+        );
+        let st = std::process::Command::new("systemctl")
+            .args(["restart", &unit])
+            .status()
+            .with_context(|| format!("调用 systemctl restart {unit} 失败"))?;
+        if !st.success() {
+            bail!(
+                "{}",
+                crate::i18n::tf(
+                    &format!("systemctl restart {unit} 失败（退出码 {:?}）；请检查 journalctl -u {unit}", st.code()),
+                    &format!("systemctl restart {unit} failed (exit {:?}); check journalctl -u {unit}", st.code()),
+                )
+            );
+        }
         let admin = Config::load(&path)
             .map(|c| c.server.admin_listen)
             .unwrap_or_else(|_| crate::config::DEFAULT_ADMIN_LISTEN.to_string());
-        let started = std::time::Instant::now();
-        loop {
-            // 先确认自己拉起来的那个进程还在：端口上有人应答 ≠ 是我们的进程。
-            // 之前旧实例占着同一端口时，健康检查会被旧进程"代答"，部署脚本
-            // 于是以为成功了，实际新进程早就 bind 失败退出。
-            if !pid_alive(child.id()) {
-                let tail = std::fs::read_to_string(&log_path)
-                    .unwrap_or_default()
-                    .lines()
-                    .rev()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                bail!(
-                    "{}",
-                    crate::i18n::tf(
-                        &format!("进程启动后立即退出，日志尾部：\n{tail}"),
-                        &format!("the process exited right after start; log tail://n{tail}"),
-                    )
-                );
-            }
-            if health_ok(&path, &admin).await {
-                println!("{}", crate::i18n::tf(&format!("健康检查通过（{:.1}s）", started.elapsed().as_secs_f64()), &format!("health check passed ({:.1}s)", started.elapsed().as_secs_f64())));
-                return Ok(());
-            }
-            if started.elapsed().as_secs() >= args.wait {
-                bail!(
-                    "启动后 {}s 内健康检查未通过，请看 {}",
-                    args.wait,
-                    log_path.display()
-                );
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        }
+        wait_health(&path, &admin, 20).await?;
+        println!(
+            "{}",
+            crate::i18n::tf(
+                &format!("更新完成：v{cur_ver} → v{}", outcome.staged.version),
+                &format!("update complete: v{cur_ver} → v{}", outcome.staged.version),
+            )
+        );
+        return Ok(());
     }
+
+    println!(
+        "{}",
+        crate::i18n::tr(
+            "正在重启实例（停止旧进程 → 用新二进制拉起 → 等健康检查）…",
+            "restarting the instance (stop old → start new binary → wait for health)…",
+        )
+    );
+    stop_cmd(
+        Some(path.clone()),
+        crate::cli::StopArgs {
+            timeout: 30,
+            force: false,
+        },
+    )
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (new_pid, log_path) = spawn_gateway(&path, &target, &[])?;
+    println!(
+        "{}",
+        crate::i18n::tf(
+            &format!("已启动新版本（pid {new_pid}），日志 {}", log_path.display()),
+            &format!("started new version (pid {new_pid}), log {}", log_path.display()),
+        )
+    );
+    wait_started_healthy(&path, new_pid, &log_path, 15).await?;
+    println!(
+        "{}",
+        crate::i18n::tf(
+            &format!("更新完成：v{cur_ver} → v{}", outcome.staged.version),
+            &format!("update complete: v{cur_ver} → v{}", outcome.staged.version),
+        )
+    );
     Ok(())
+}
+
+struct UpdateOutcome {
+    staged: crate::update::Staged,
+    backup: PathBuf,
+    old_sha: String,
+    new_sha: String,
 }
 
 pub async fn restart_cmd(config_opt: Option<PathBuf>, args: crate::cli::StopArgs) -> Result<()> {

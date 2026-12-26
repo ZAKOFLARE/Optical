@@ -1064,7 +1064,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "optical"
-version = "0.3.85"
+version = "0.3.86"
 dependencies = [
  "anyhow",
  "arc-swap",

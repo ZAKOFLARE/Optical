@@ -27,6 +27,8 @@ const INDEX_HTML: &str = include_str!("webui/index.html");
 const PWA_MANIFEST: &str = include_str!("webui/manifest.webmanifest");
 const PWA_SW: &str = include_str!("webui/sw.js");
 const ICON_192: &[u8] = include_bytes!("webui/icon-192.png");
+// 关于/更新菜单里的圆角 logo（源图已做成透明圆角 PNG）
+const ABOUT_LOGO: &[u8] = include_bytes!("webui/logo-about.png");
 const ICON_512: &[u8] = include_bytes!("webui/icon-512.png");
 const ICON_MASKABLE_512: &[u8] = include_bytes!("webui/icon-maskable-512.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("webui/apple-touch-icon.png");
@@ -44,6 +46,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/icon-512.png", get(icon_512))
         .route("/icon-maskable-512.png", get(icon_maskable_512))
         .route("/apple-touch-icon.png", get(apple_touch_icon))
+        .route("/logo-about.png", get(about_logo))
         .route("/api/health", get(api_health))
         .route("/api/auth/me", get(api_me))
         .route("/api/auth/login", post(api_login))
@@ -73,6 +76,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/error-pages/preview", get(api_error_preview))
         .route("/api/ws", get(api_ws))
         .route("/api/admin/password", post(api_set_password))
+        .route("/api/system/update", post(api_system_update))
         .route("/api/backends", get(api_backends))
         .route("/api/apps", get(api_apps))
         .route("/api/apps/{name}/{action}", post(api_app_action))
@@ -689,6 +693,137 @@ struct PasswordReq {
 }
 
 /// 改口令：明文只在这一次请求里出现，落盘的是 argon2 哈希。
+/// 当前可执行文件的 SHA-256，进程内只算一次（17MB 左右，约几十毫秒）。
+fn exe_sha256() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| crate::update::sha256_file(&p))
+            .unwrap_or_default()
+    })
+}
+
+#[derive(Deserialize)]
+struct SystemUpdateReq {
+    #[serde(default)]
+    url: String,
+}
+
+/// 在线更新：下载 release zip → 解压校验 → 原子替换当前二进制 → 异步重启实例。
+/// 不在 handler 里重启：先把结果回给前端，随后由脱离会话的 `<exe> restart` 助手接管。
+async fn api_system_update(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<SystemUpdateReq>,
+) -> Result<Json<Value>, ApiError> {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let url = req.url.trim().to_string();
+    if url.is_empty() {
+        return Err(ApiError::bad(anyhow::anyhow!("请填写 release zip 的下载链接")));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(ApiError::bad(anyhow::anyhow!(
+            "只支持 http:// 或 https:// 链接（不接受本地路径）"
+        )));
+    }
+    if url.len() > 2048 {
+        return Err(ApiError::bad(anyhow::anyhow!("链接过长（上限 2048 字符）")));
+    }
+    if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "已有更新正在进行，请等当前任务结束".into(),
+        ));
+    }
+
+    let work = async {
+        let exe = std::env::current_exe().map_err(|e| anyhow::anyhow!("取不到当前可执行文件路径: {e}"))?;
+        let zip = crate::update::temp_zip_path("webui");
+        if let Err(e) = crate::update::download_zip(&url, &zip).await {
+            let _ = std::fs::remove_file(&zip);
+            return Err(e);
+        }
+        let exe_task = exe.clone();
+        let zip_task = zip.clone();
+        let out = tokio::task::spawn_blocking(move || -> anyhow::Result<UpdateOutcome> {
+            let old_sha = crate::update::sha256_file(&exe_task).unwrap_or_default();
+            let staged = crate::update::stage_from_zip(&zip_task, &exe_task)?;
+            let new_sha = crate::update::sha256_file(&staged.new_bin).unwrap_or_default();
+            let backup = crate::update::swap_binary(&exe_task, &staged.new_bin)?;
+            Ok(UpdateOutcome {
+                staged,
+                backup,
+                old_sha,
+                new_sha,
+                exe: exe_task,
+            })
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("更新任务异常：{e}"))?;
+        let _ = std::fs::remove_file(&zip);
+        out
+    };
+    match work.await {
+        Ok(o) => {
+            let cfg = st.snapshot().await;
+            let old_ver = env!("CARGO_PKG_VERSION");
+            let short = |h: &str| if h.len() > 12 { format!("{}…", &h[..12]) } else { h.to_string() };
+            st.audit.push(
+                &cfg.storage,
+                crate::storage::AuditEntry {
+                    ts_ms: crate::storage::now_ms(),
+                    kind: "system.update".into(),
+                    detail: format!(
+                        "在线更新 v{old_ver} → v{}（{}，{} B，sha256 {} → {}）",
+                        o.staged.version,
+                        o.staged.zip_entry,
+                        o.staged.bytes,
+                        short(&o.old_sha),
+                        short(&o.new_sha)
+                    ),
+                    identity: "admin".into(),
+                    path: "/api/system/update".into(),
+                    rule: "update".into(),
+                },
+            );
+            // 留出时间把响应写回浏览器，再让重启助手接管：
+            // systemd 托管走 systemctl restart；否则写停止文件等旧进程退出后拉起新进程。
+            let cfg_path = st.config_path.clone();
+            let exe = o.exe.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                if let Err(e) = crate::update::spawn_restart_helper(&exe, &cfg_path) {
+                    tracing::error!(error = %e, "更新完成但拉起重启助手失败，请手动重启实例");
+                    BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            Ok(Json(json!({
+                "ok": true,
+                "from_version": old_ver,
+                "to_version": o.staged.version,
+                "entry": o.staged.zip_entry,
+                "bytes": o.staged.bytes,
+                "sha256_old": o.old_sha,
+                "sha256_new": o.new_sha,
+                "backup": o.backup.display().to_string(),
+                "restarting": true,
+            })))
+        }
+        Err(e) => {
+            BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+            Err(ApiError::bad(e))
+        }
+    }
+}
+
+struct UpdateOutcome {
+    staged: crate::update::Staged,
+    backup: std::path::PathBuf,
+    old_sha: String,
+    new_sha: String,
+    exe: std::path::PathBuf,
+}
+
 async fn api_set_password(
     State(st): State<Arc<AppState>>,
     Json(req): Json<PasswordReq>,
@@ -787,6 +922,10 @@ async fn apple_touch_icon() -> impl IntoResponse {
     png_response(APPLE_TOUCH_ICON)
 }
 
+async fn about_logo() -> impl IntoResponse {
+    png_response(ABOUT_LOGO)
+}
+
 async fn not_found() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
@@ -829,6 +968,8 @@ async fn status_payload(st: &Arc<AppState>) -> Value {
         "ok": true,
         "name": "optical",
         "version": env!("CARGO_PKG_VERSION"),
+        // 当前运行中二进制的 SHA-256（关于菜单展示；懒计算，只在第一次取状态时读一遍 exe）
+        "sha256": exe_sha256(),
         "uptime_secs": st.uptime_secs().await,
         "listen": cfg.server.listen,
         "admin_listen": cfg.server.admin_listen,
