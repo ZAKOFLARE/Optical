@@ -14,14 +14,13 @@
 //! - WebSocket 的 `Upgrade` 在 h3 里属于 extended CONNECT，这里不实现，
 //!   升级请求会被明确拒掉，而不是挂在那里等超时。
 
-use crate::proxy::{self, Clients, ProxyBody};
+use crate::proxy::{Clients, ProxyBody};
 use crate::state::AppState;
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
 use http::{Response, StatusCode};
-use http_body_util::BodyExt;
-// http_body 没有作为直接依赖：从 hyper 的再导出拿，版本天然一致
-use hyper::body::{Body as HttpBody, Frame};
+use crate::body::BodyExt;
+use crate::body::{Frame, HttpBody};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -121,59 +120,21 @@ pub async fn serve(
     serve_with(state, socket, server_cfg, handler).await
 }
 
-/// 管理面入口：h3 请求进和管理面 TCP 完全相同的 axum Router。
+/// 管理面入口：h3 请求进和管理面 TCP 完全相同的内部 Router。
 /// 登录、会话、限速、审计全都复用，不因为是 UDP 就少一层校验。
 pub async fn serve_admin(
     state: Arc<AppState>,
     socket: UdpSocket,
     server_cfg: quinn::ServerConfig,
-    router: axum::Router,
+    router: crate::weblite::Router,
 ) -> Result<()> {
     let handler: Handler = Arc::new(move |req, peer, _st| {
         let router = router.clone();
         Box::pin(async move {
-            use tower::ServiceExt;
-            // ConnectInfo 必须补：登录限速与审计靠它拿真实来源，漏了会全记成"未知来源"
-            let mut req = req;
-            req.extensions_mut()
-                .insert(axum::extract::ConnectInfo(peer));
-            match router.oneshot(req).await {
-                Ok(resp) => {
-                    // 管理面响应都是 JSON/小页面：整体收下来再包 Full，
-                    // 规避 axum Body 不满足 Sync 导致 boxed() 不可用的问题，
-                    // 也省掉一层流式适配的复杂度。
-                    let (parts, body) = resp.into_parts();
-                    let bytes = match http_body_util::BodyExt::collect(body).await {
-                        Ok(c) => c.to_bytes(),
-                        Err(e) => Bytes::from(format!("读取响应体失败: {e}")),
-                    };
-                    let mut out = Response::new(
-                        http_body_util::Full::new(bytes)
-                            .map_err(|never| match never {})
-                            .boxed(),
-                    );
-                    *out.status_mut() = parts.status;
-                    *out.headers_mut() = parts.headers;
-                    out
-                }
-                Err(e) => {
-                    let msg = format!("{e}");
-                    Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(
-                            http_body_util::Full::new(Bytes::from(msg))
-                                .map_err(|never| match never {})
-                                .boxed(),
-                        )
-                        .unwrap_or_else(|_| {
-                            Response::new(
-                                http_body_util::Full::new(Bytes::new())
-                                    .map_err(|never| match never {})
-                                    .boxed(),
-                            )
-                        })
-                }
-            }
+            let (parts, body) = req.into_parts();
+            let body: crate::body::Body = body.boxed();
+            let req = http::Request::from_parts(parts, body);
+            router.call(req, peer).await
         })
     });
     serve_with(state, socket, server_cfg, handler).await
@@ -371,7 +332,7 @@ where
 }
 
 /// 把 mpsc 包成 http_body::Body
-struct H3Body {
+pub(crate) struct H3Body {
     rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
 }
 
@@ -399,7 +360,6 @@ impl HttpBody for H3Body {
 
 /// 临时响应体：几行纯文本，不值得开一条 ProxyBody 流水线
 fn text_body(s: &str) -> ProxyBody {
-    http_body_util::Full::new(Bytes::from(s.to_string()))
-        .map_err(|never| match never {})
+    crate::body::Full::new(Bytes::from(s.to_string()))
         .boxed()
 }

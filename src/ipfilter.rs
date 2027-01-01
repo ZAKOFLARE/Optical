@@ -388,19 +388,9 @@ fn decide(c: &Cell, ip: IpAddr) -> Decision {
     }
 }
 
-/// 用 hyper 的 legacy client + rustls 拉一个文本名单。
-/// 只做一件事：GET 回字符串，跟随最多 3 次跳转。
+/// 拉一个文本名单：GET 回字符串，跟随最多 3 次跳转。
 pub async fn fetch_text(url: &str) -> anyhow::Result<String> {
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
-    use http_body_util::{BodyExt, Empty};
-
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .build();
-    let client: Client<_, Empty<bytes::Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+    use crate::body::BodyExt;
 
     let mut target = url.to_string();
     for _ in 0..4 {
@@ -411,10 +401,9 @@ pub async fn fetch_text(url: &str) -> anyhow::Result<String> {
             .method(http::Method::GET)
             .uri(uri.clone())
             .header("user-agent", "Optical/ipfilter")
-            .body(Empty::new())
+            .body(crate::body::empty_body())
             .map_err(|e| anyhow::anyhow!("构造请求失败: {e}"))?;
-        let resp = client
-            .request(req)
+        let resp = crate::client::fetch(req)
             .await
             .map_err(|e| anyhow::anyhow!("拉取失败: {e}"))?;
         let status = resp.status();

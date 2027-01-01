@@ -1,6 +1,6 @@
 [package]
 name = "optical"
-version = "0.3.87"
+version = "0.3.88"
 edition = "2021"
 rust-version = "1.75"
 description = "Optical - 跨平台网关：转发/路由 + WAF + TLS + 双操作面"
@@ -34,26 +34,16 @@ tokio = { version = "1", features = [
     "process",
     "io-util",
 ] }
-hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+h2 = "0.4"
+http-body = "1"
+webpki-roots = "1"
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
-hyper-util = { version = "0.1", features = [
-    "server-auto",
-    "client-legacy",
-    "http1",
-    "http2",
-    "tokio",
-    # 管理面要自己套 TLS 层：hyper 手动 serve 时需要用 TowerToHyperService
-    "service",
-] }
 http = "1"
-http-body-util = "0.1"
 bytes = "1"
-axum = { version = "0.8", features = ["ws"] }
-# 管理面自己套 TLS 时直接调 Router::call / oneshot（axum 已经间接依赖它，这里只是显式化）
-tower = { version = "0.5", default-features = false, features = ["util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_urlencoded = "0.7"
 toml = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
@@ -93,12 +83,11 @@ rand = "0.8"
 # WAF：cookie 压缩比判定需要真的解压（带解压上限，防 zip bomb）
 flate2 = "1"
 x509-parser = { version = "0.18", default-features = false }
-hyper-rustls = { version = "0.27.7", default-features = false, features = ["http1", "ring", "webpki-tokio"] }
 brotli = { version = "9.1.1", default-features = false, features = ["std"] }
 
 [profile.release]
 # 吞吐优先：opt-level=3 + fat LTO + 单 codegen-unit，压测里比 opt-level="s" 快一截
-# （热点全在 hyper/tokio 的泛型代码里，跨 crate 内联收益明显）
+# （热点全在协议栈/tokio 的泛型代码里，跨 crate 内联收益明显）
 opt-level = 3
 lto = "fat"
 codegen-units = 1

@@ -15,10 +15,7 @@ use sha2::{Digest, Sha256};
 // 把外部 `time` crate 遮掉（OffsetDateTime 会变成私有类型，报一堆莫名的错）。
 use x509_parser::extensions::GeneralName;
 use x509_parser::parse_x509_certificate;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_rustls::rustls::pki_types::CertificateDer;
@@ -800,43 +797,47 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
                 .tls_handshakes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-            // ALPN 已经握完手了，直接按协商结果挑 http1 / http2：
-            // 不再走 auto builder（它读 24 字节探测再 Rewind，会让 http1 读缓冲翻倍）。
+            // ALPN 已经握完手了，直接按协商结果挑 h1 / h2（自研服务端，不经过 hyper）。
             let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-            let io = TokioIo::new(tls);
-            let alt_svc = alt_svc.clone();
-            let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                let state = state.clone();
-                let clients = clients.clone();
-                let alt_svc = alt_svc.clone();
-                // 装箱：http1 Dispatcher 按 S::Future 大小为每条连接预留 in_flight 盒子
-                let fut: Pin<Box<dyn std::future::Future<Output = Result<http::Response<proxy::ProxyBody>, Infallible>> + Send>> =
-                    Box::pin(async move {
-                        let mut resp = proxy::handle(req, state, clients, peer, "https").await;
-                        // Alt-Svc：告诉客户端"同一个域名还有个 UDP 版本"。
-                        // 没有这条，浏览器永远不会主动试 h3——QUIC 端口开着也没人用。
-                        if let Some(v) = alt_svc {
+            let alt_svc_i = alt_svc.clone();
+            if is_h2 {
+                let st = state.clone();
+                let cl = clients.clone();
+                crate::h2srv::serve(tls, peer, move |req, _p| {
+                    let st = st.clone();
+                    let cl = cl.clone();
+                    let alt = alt_svc_i.clone();
+                    async move {
+                        let mut resp = proxy::handle(req, st, cl, peer, "https").await;
+                        if let Some(v) = alt {
                             resp.headers_mut().insert(
                                 http::header::HeaderName::from_static("alt-svc"),
                                 v,
                             );
                         }
-                        Ok::<_, Infallible>(resp)
-                    });
-                fut
-            });
-            let res = if is_h2 {
-                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await
+                        resp
+                    }
+                })
+                .await;
             } else {
-                hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .with_upgrades()
-                    .await
-            };
-            if let Err(err) = res {
-                tracing::debug!(%peer, error = %err, "TLS 连接结束");
+                let st = state.clone();
+                let cl = clients.clone();
+                crate::h1::serve(tls, peer, move |req, _p| {
+                    let st = st.clone();
+                    let cl = cl.clone();
+                    let alt = alt_svc_i.clone();
+                    async move {
+                        let mut resp = proxy::handle(req, st, cl, peer, "https").await;
+                        if let Some(v) = alt {
+                            resp.headers_mut().insert(
+                                http::header::HeaderName::from_static("alt-svc"),
+                                v,
+                            );
+                        }
+                        resp
+                    }
+                })
+                .await;
             }
             drop(guard);
         });

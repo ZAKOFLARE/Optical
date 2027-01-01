@@ -8,14 +8,15 @@
 
 use crate::config::{AdminConfig, Config};
 use crate::state::AppState;
-use axum::body::Bytes;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use crate::weblite::body::Bytes;
+use crate::weblite::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use crate::weblite::extract::{Path as AxumPath, Query, Request, State};
+use crate::weblite::http::{header, HeaderMap, HeaderValue, StatusCode};
+use crate::weblite::middleware;
+use crate::weblite::Next;
+use crate::weblite::response::{Html, IntoResponse, Response};
+use crate::weblite::routing::{delete, get, post, put};
+use crate::weblite::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -101,7 +102,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/appearance", put(api_set_appearance))
         .route(
             "/api/appearance/upload",
-            post(api_appearance_upload).layer(axum::extract::DefaultBodyLimit::max(
+            post(api_appearance_upload).layer(crate::weblite::extract::DefaultBodyLimit::max(
                 // 图片按 base64 传，体积会是原始文件的 4/3，留足余量
                 8 * 1024 * 1024,
             )),
@@ -118,30 +119,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .fallback(not_found)
         // CORS 必须在最外层：预检请求不带 Cookie，若先进 require_auth 会被 401，
         // 浏览器拿不到 Allow-* 头就直接判定跨域失败。
-        .layer(axum::middleware::from_fn_with_state(state.clone(), cors_mw))
+        .layer(crate::weblite::middleware::from_fn_with_state(state.clone(), cors_mw))
         .with_state(state)
 }
 
 pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Result<()> {
     let app = build_router(state.clone());
-
-    // 带连接信息启动，否则 ConnectInfo 取不到对端地址，
-    // 登录记录里所有直连都会变成"未知来源"。
-    // 排空信号交给 axum 自带的 graceful shutdown：停止接入 + 在途请求跑完再返回。
-    let drain_state = state;
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        while !drain_state.is_draining() {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    loop {
+        if state.is_draining() {
+            return Ok(());
         }
-    })
-    .await?;
-    Ok(())
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "管理面 accept 失败");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let app = app.clone();
+        tokio::spawn(async move {
+            crate::h1::serve(stream, peer, move |req, peer| {
+                let app = app.clone();
+                async move { app.call(req, peer).await }
+            })
+            .await;
+        });
+    }
 }
-
 
 /// 管理面是否该走 TLS（banner 与启动逻辑共用一份判断，避免两处各猜一套）。
 /// 从监听地址推出 Alt-Svc 的 h3 端口。地址非法就给 None（不发比发错好）。
@@ -171,8 +176,8 @@ pub fn admin_wants_tls(cfg: &crate::config::Config) -> bool {
 
 /// 管理面的 HTTPS 版本。
 ///
-/// 没有走 `axum::serve`：它要一个 `Listener`，而 TLS 包装层不是。
-/// 这里自己 accept + rustls 握手 + hyper 的 auto 连接（h1/h2 都支持），
+/// 没有走 `crate::weblite::serve`：它要一个 `Listener`，而 TLS 包装层不是。
+/// 这里自己 accept + rustls 握手 + 自研 h1/h2 连接服务（按 ALPN 选择），
 /// 唯一要手工补的是 `ConnectInfo`——登录限速与审计都靠它拿真实来源 IP，
 /// 漏了就会把所有人记成"未知来源"。
 pub async fn serve_tls(
@@ -208,7 +213,7 @@ pub async fn serve_tls(
         };
         let _ = stream.set_nodelay(true);
         let acceptor = acceptor.clone();
-        let mut app = app.clone();
+        let app = app.clone();
         let alt_svc_inner = alt_svc.clone();
         tokio::spawn(async move {
             let tls = match tokio::time::timeout(
@@ -224,30 +229,43 @@ pub async fn serve_tls(
                 }
                 Err(_) => return,
             };
-            let io = hyper_util::rt::TokioIo::new(tls);
-            let alt_svc = alt_svc_inner.clone();
-            let svc = hyper::service::service_fn(move |mut req| {
-                // 每个连接一个 ConnectInfo；axum 的 extractor 从扩展里读它。
-                // Router 的 call 要 &mut（内部有状态），而 service_fn 是 Fn，
-                // 所以每请求 clone 一份 Router——Router 内部是 Arc，clone 很便宜。
-                use tower::ServiceExt;
-                req.extensions_mut().insert(axum::extract::ConnectInfo(peer));
+            let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+            let alt = alt_svc_inner.clone();
+            if is_h2 {
                 let app = app.clone();
-                let alt_svc = alt_svc.clone();
-                async move {
-                    let mut resp = app.oneshot(req).await?;
-                    if let Some(v) = alt_svc {
-                        resp.headers_mut().insert(
-                            http::header::HeaderName::from_static("alt-svc"),
-                            v,
-                        );
+                crate::h2srv::serve(tls, peer, move |req, _p| {
+                    let app = app.clone();
+                    let alt = alt.clone();
+                    async move {
+                        let mut resp = app.call(req, peer).await;
+                        if let Some(v) = alt {
+                            resp.headers_mut().insert(
+                                http::header::HeaderName::from_static("alt-svc"),
+                                v,
+                            );
+                        }
+                        resp
                     }
-                    Ok::<_, std::convert::Infallible>(resp)
-                }
-            });
-            let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                .serve_connection_with_upgrades(io, svc)
+                })
                 .await;
+            } else {
+                let app = app.clone();
+                crate::h1::serve(tls, peer, move |req, _p| {
+                    let app = app.clone();
+                    let alt = alt.clone();
+                    async move {
+                        let mut resp = app.call(req, peer).await;
+                        if let Some(v) = alt {
+                            resp.headers_mut().insert(
+                                http::header::HeaderName::from_static("alt-svc"),
+                                v,
+                            );
+                        }
+                        resp
+                    }
+                })
+                .await;
+            }
         });
     }
 }
@@ -507,7 +525,7 @@ async fn api_me(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Json<Val
 
 async fn api_login(
     State(st): State<Arc<AppState>>,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    crate::weblite::extract::ConnectInfo(peer): crate::weblite::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Response {
@@ -670,7 +688,7 @@ struct PreviewQuery {
 /// 错误页预览：直接吐渲染结果，方便在面板里改完立刻看效果，不用去伪造一次 502。
 async fn api_error_preview(
     State(st): State<Arc<AppState>>,
-    axum::extract::Query(q): axum::extract::Query<PreviewQuery>,
+    crate::weblite::extract::Query(q): crate::weblite::extract::Query<PreviewQuery>,
 ) -> Response {
     let cfg = st.snapshot().await;
     let status = StatusCode::from_u16(q.status.unwrap_or(502)).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -679,12 +697,10 @@ async fn api_error_preview(
         .unwrap_or_else(|| format!("{}（预览）", crate::errors::reason_phrase(status)));
     let paths = cfg.resolve_paths(&st.config_path);
     let (body, ct) = crate::errors::render(&cfg, &paths, status, &msg);
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store".into())],
-        body,
-    )
-        .into_response()
+    let mut resp = crate::weblite::response::text_response(StatusCode::OK, &ct, body.into_bytes());
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -890,7 +906,7 @@ async fn pwa_sw() -> Response {
     // SW 脚本本身绝不长缓存，否则新版界面永远等不到更新
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.insert(
-        axum::http::header::HeaderName::from_static("service-worker-allowed"),
+        crate::weblite::http::header::HeaderName::from_static("service-worker-allowed"),
         HeaderValue::from_static("/"),
     );
     resp
@@ -939,7 +955,7 @@ async fn not_found() -> impl IntoResponse {
 /// 之前无条件 ok:true，等于把探针养成了摆设——TLS/QUIC 监听挂了照样绿。
 /// 这是公开路由（不给探针配凭据），所以只回存活信号，不回版本号/构建信息，
 /// 避免把"跑的是哪个版本"白送给扫描器。
-async fn api_health(State(st): State<Arc<AppState>>) -> impl axum::response::IntoResponse {
+async fn api_health(State(st): State<Arc<AppState>>) -> impl crate::weblite::response::IntoResponse {
     let listeners = st.listeners_snapshot();
     let healthy = st.healthy();
     let map: std::collections::BTreeMap<&str, bool> = listeners.into_iter().collect();
@@ -950,9 +966,9 @@ async fn api_health(State(st): State<Arc<AppState>>) -> impl axum::response::Int
         "listeners": map,
     });
     let code = if healthy {
-        axum::http::StatusCode::OK
+        crate::weblite::http::StatusCode::OK
     } else {
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
+        crate::weblite::http::StatusCode::SERVICE_UNAVAILABLE
     };
     (code, Json(body))
 }
@@ -1558,15 +1574,14 @@ async fn api_totp_qr(
                 .dark_color(qrcode::render::svg::Color("#1b222e"))
                 .light_color(qrcode::render::svg::Color("#ffffff"))
                 .build();
-            (
+            let mut resp = crate::weblite::response::text_response(
                 StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "image/svg+xml"),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                svg,
-            )
-                .into_response()
+                "image/svg+xml",
+                svg.into_bytes(),
+            );
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -11,11 +11,8 @@ use crate::config::{Config, Overrides};
 use crate::state::{spawn_sampler, spawn_watcher, AppState};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::Request;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use crate::body::BodyExt;
+use http::Request;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -3090,7 +3087,7 @@ async fn notify_reload(config_path: &Path, admin: &str) {
     if let Some(token) = load_token(config_path) {
         builder = builder.header("cookie", format!("optical_sid={token}"));
     }
-    if let Ok(req) = builder.body(Full::new(Bytes::new())) {
+    if let Ok(req) = builder.body(crate::body::empty_body()) {
         let _ = tokio::time::timeout(Duration::from_millis(800), http_request(req)).await;
     }
 }
@@ -3102,7 +3099,7 @@ async fn http_get(config_path: &Path, addr: &str, path: &str) -> Result<String> 
     if let Some(token) = load_token(config_path) {
         builder = builder.header("cookie", format!("optical_sid={token}"));
     }
-    let req = builder.body(Full::new(Bytes::new()))?;
+    let req = builder.body(crate::body::empty_body())?;
     let body = tokio::time::timeout(Duration::from_millis(1500), http_request(req))
         .await
         .context("请求超时")??;
@@ -3112,8 +3109,8 @@ async fn http_get(config_path: &Path, addr: &str, path: &str) -> Result<String> 
 /// 带 scheme 兜底的取数：管理面可能是明文，也可能因为 `admin.tls = auto` 变成
 /// HTTPS 自签。CLI 不该逼用户记住这件事——两种都试，谁通用谁。
 ///
-/// 为什么走 curl 而不是内置客户端：内置的 `HttpConnector` 只做明文，
-/// 为自签再搭一套 rustls 客户端不划算（而且 `-k` 的语义要自己实现）。
+/// 为什么走 curl 而不是内置客户端：管理面 `tls = auto` 时是自签证书，
+/// 内置客户端只校验系统根证书，`-k` 的「自签也接受」语义还得单独实现。
 async fn api_fetch(config_path: &Path, addr: &str, path: &str) -> Result<(String, &'static str)> {
     let host = connect_addr(addr);
     let token = load_token(config_path);
@@ -3141,12 +3138,14 @@ async fn api_fetch(config_path: &Path, addr: &str, path: &str) -> Result<(String
     Ok((body, "http"))
 }
 
-async fn http_request(req: Request<Full<Bytes>>) -> Result<Bytes> {
-    let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(Duration::from_millis(600)));
-    let client: Client<HttpConnector, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(connector);
-    let resp = client.request(req).await?;
-    let body = resp.into_body().collect().await?.to_bytes();
+async fn http_request(req: Request<crate::body::Body>) -> Result<Bytes> {
+    let resp = crate::client::fetch(req).await?;
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .to_bytes();
     Ok(body)
 }
 

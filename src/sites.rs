@@ -12,7 +12,7 @@ use crate::proxy::ProxyBody;
 use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, LAST_MODIFIED};
 use http::{Method, Response, StatusCode};
 use futures_util::TryStreamExt;
-use http_body_util::{BodyExt, Full};
+use crate::body::{BodyExt, Full};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -641,13 +641,12 @@ fn build(
     b.header(http::header::CONTENT_LENGTH, len.to_string())
         .body(
             Full::new(body)
-                .map_err(|never| match never {})
                 .boxed(),
         )
         .unwrap_or_else(|_| {
             Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Full::new(bytes::Bytes::new()).map_err(|n| match n {}).boxed())
+                .body(Full::new(bytes::Bytes::new()).boxed())
                 .expect("空响应不可能构造失败")
         })
 }
@@ -706,7 +705,7 @@ pub async fn serve_site(
             Response::builder()
                 .status(StatusCode::METHOD_NOT_ALLOWED)
                 .header(http::header::ALLOW, site.allow_header_value())
-                .body(Full::new(bytes::Bytes::new()).map_err(|n| match n {}).boxed())
+                .body(Full::new(bytes::Bytes::new()).boxed())
                 .ok()?,
         );
     }
@@ -777,10 +776,10 @@ pub async fn serve_site(
         }
         let fh = tokio::fs::File::open(&canon).await.ok()?;
         let reader = tokio_util::io::ReaderStream::with_capacity(fh, 64 * 1024);
-        let stream_body = http_body_util::StreamBody::new(reader.map_ok(hyper::body::Frame::data));
+        let stream_body = crate::body::StreamBody::new(reader.map_ok(crate::body::Frame::data));
         let body: ProxyBody = BodyExt::map_err(
             stream_body,
-            |e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) },
+            |e: std::io::Error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) },
         )
         .boxed();
         let (base_etag, lm) = validators(&meta);
@@ -981,7 +980,7 @@ mod tests {
 
     #[tokio::test]
     async fn static_file_is_compressed_and_etag_varies_by_encoding() {
-        use http_body_util::BodyExt;
+        use crate::body::BodyExt;
         let dir = std::env::temp_dir().join(format!("optical-site-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let body = "<div>hello</div>".repeat(400); // ~5.6KB，够过 min_bytes
@@ -1112,7 +1111,7 @@ mod tests {
 
     #[tokio::test]
     async fn head_never_carries_a_body_even_when_cached() {
-        use http_body_util::BodyExt;
+        use crate::body::BodyExt;
         let dir = std::env::temp_dir().join(format!("optical-head-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let body = "x".repeat(2048);
@@ -1305,7 +1304,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_file_streams_instead_of_buffering() {
-        use http_body_util::BodyExt;
+        use crate::body::BodyExt;
         let dir = std::env::temp_dir().join(format!("optical-stream-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // 2 MiB：超过缓存上限（1 MiB），必须走流式分支

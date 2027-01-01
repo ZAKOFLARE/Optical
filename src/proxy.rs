@@ -17,13 +17,8 @@ use crate::waf::{self, RequestView};
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, HOST, SERVER};
 use http::{Method, Request, Response, StatusCode, Uri, Version};
-use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use std::convert::Infallible;
+use crate::body::{BodyExt, Frame, Full, HttpBody, SizeHint};
+
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -33,9 +28,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// 响应体错误统一成 `Box<dyn Error>`：静态大文件要流式吐（io::Error），
-/// 转发要透传上游错误（hyper::Error），两种错误必须能共存于同一个 body 类型。
-pub type ProxyBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
-pub type HttpClient = Client<HttpConnector, ProxyBody>;
+/// 转发要透传上游错误，两种错误必须能共存于同一个 body 类型。
+pub type ProxyBody = crate::body::Body;
 
 /// 已读前缀 + 剩余流。用于无 Content-Length 的请求：为了执行体积闸门/WAF 检查
 /// 先读了一段 body，超出检查窗口后把"已读部分 + 未读的 body 流"原样接起来转发。
@@ -105,92 +99,7 @@ const HOP_BY_HOP: [&str; 9] = [
     "upgrade",
 ];
 
-#[derive(Clone)]
-pub struct Clients {
-    // hyper Client 自身带着连接参数；每请求复制两份会放大整个请求 future。
-    // 共享整组客户端，连接池与建连超时分组仍由所有请求共用。
-    inner: Arc<ClientPools>,
-}
-
-struct ClientPools {
-    h1: HttpClient,
-    h2: HttpClient,
-    /// 连接池参数（所有客户端共享同一套，超时分池不影响池参数）
-    keepalive_secs: u64,
-    pool_idle_secs: u64,
-    pool_max_idle: usize,
-    /// 按建连超时定制的客户端。
-    ///
-    /// 为什么不能只用一个全局 5 秒：`HttpConnector` 的建连超时是构造期固定的，
-    /// 没有 per-request 入口。要么改全局（影响所有请求），要么按超时值分池——
-    /// 而且分池本身是对的：不同超时的连接不该混在一个池里复用。
-    variants: std::sync::Mutex<std::collections::HashMap<u64, (HttpClient, HttpClient)>>,
-}
-
-impl Clients {
-    pub fn new(keepalive_secs: u64, pool_idle_secs: u64, pool_max_idle: usize) -> Self {
-        Self {
-            inner: Arc::new(ClientPools {
-                h1: build_client(false, 5_000, keepalive_secs, pool_idle_secs, pool_max_idle),
-                h2: build_client(true, 5_000, keepalive_secs, pool_idle_secs, pool_max_idle),
-                keepalive_secs,
-                pool_idle_secs,
-                pool_max_idle,
-                variants: std::sync::Mutex::new(std::collections::HashMap::new()),
-            }),
-        }
-    }
-
-    /// 取一个建连超时为 `connect_ms` 的客户端。None / 0 用默认那一对。
-    fn pick(&self, http2_only: bool, connect_ms: Option<u64>) -> HttpClient {
-        let pools = &self.inner;
-        let ms = match connect_ms {
-            Some(v) => v.clamp(50, 60_000),
-            None => return if http2_only { pools.h2.clone() } else { pools.h1.clone() },
-        };
-        if ms == 5_000 {
-            return if http2_only { pools.h2.clone() } else { pools.h1.clone() };
-        }
-        let mut g = pools.variants.lock().unwrap_or_else(|e| e.into_inner());
-        // 上限 16 组：规则里乱填一堆不同的毫秒数也不能让这里长成内存泄漏
-        if g.len() > 16 && !g.contains_key(&ms) {
-            g.clear();
-        }
-        let e = g.entry(ms).or_insert_with(|| {
-            (
-                build_client(false, ms, pools.keepalive_secs, pools.pool_idle_secs, pools.pool_max_idle),
-                build_client(true, ms, pools.keepalive_secs, pools.pool_idle_secs, pools.pool_max_idle),
-            )
-        });
-        if http2_only { e.1.clone() } else { e.0.clone() }
-    }
-}
-
-impl Default for Clients {
-    fn default() -> Self {
-        Self::new(30, 30, 32)
-    }
-}
-
-fn build_client(
-    http2_only: bool,
-    connect_ms: u64,
-    keepalive_secs: u64,
-    pool_idle_secs: u64,
-    pool_max_idle: usize,
-) -> HttpClient {
-    let mut connector = HttpConnector::new();
-    connector.set_nodelay(true);
-    connector.set_connect_timeout(Some(Duration::from_millis(connect_ms)));
-    connector.set_keepalive(Some(Duration::from_secs(keepalive_secs)));
-    let mut b = Client::builder(TokioExecutor::new());
-    b.pool_idle_timeout(Duration::from_secs(pool_idle_secs))
-        .pool_max_idle_per_host(pool_max_idle);
-    if http2_only {
-        b.http2_only(true);
-    }
-    b.build(connector)
-}
+pub use crate::client::Clients;
 
 /// 网关面 accept 循环。
 pub async fn serve(state: Arc<AppState>, listener: TcpListener) -> anyhow::Result<()> {
@@ -236,32 +145,26 @@ pub async fn serve_with_scheme(
         let clients = clients.clone();
 
         tokio::spawn(async move {
-            // 协议分发不用 hyper-util 的 auto builder：它会先预读 24 字节再包一层 Rewind
-            // 交给 http1，http1 的读缓冲因此从 8KB 被 reserve 撑到 16KB（每连接白吃 8KB）。
-            // 用 MSG_PEEK 只看不取地嗅探 h2c 前言，流本身原样交给 http1 / http2。
+            // 协议分发：MSG_PEEK 嗅探 h2c 前文；h1 走自研 h1 服务端，h2 走 h2 crate。
             let is_h2 = looks_like_h2c(&stream).await;
-            let io = TokioIo::new(stream);
-            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let state = state.clone();
-                let clients = clients.clone();
-                // 服务 future 装箱：http1 的 Dispatcher 每条连接都会 Box<Option<S::Future>>，
-                // 不装箱时这个盒子按整个 handle 状态机大小（约 3.7KB）预留——即使连接空闲。
-                let fut: Pin<Box<dyn std::future::Future<Output = Result<Response<ProxyBody>, Infallible>> + Send>> =
-                    Box::pin(async move { Ok(handle(req, state, clients, peer, scheme).await) });
-                fut
-            });
-            let res = if is_h2 {
-                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await
+            if is_h2 {
+                let st = state.clone();
+                let cl = clients.clone();
+                crate::h2srv::serve(stream, peer, move |req, _p| {
+                    let st = st.clone();
+                    let cl = cl.clone();
+                    async move { handle(req, st, cl, peer, scheme).await }
+                })
+                .await;
             } else {
-                hyper::server::conn::http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .with_upgrades()
-                    .await
-            };
-            if let Err(err) = res {
-                tracing::debug!(%peer, error = %err, "连接结束");
+                let st = state.clone();
+                let cl = clients.clone();
+                crate::h1::serve(stream, peer, move |req, _p| {
+                    let st = st.clone();
+                    let cl = cl.clone();
+                    async move { handle(req, st, cl, peer, scheme).await }
+                })
+                .await;
             }
             drop(guard);
         });
@@ -270,7 +173,7 @@ pub async fn serve_with_scheme(
 
 /// 只看不取地判断新连接是不是 HTTP/2 明文前导（h2c prior knowledge）。
 /// 用 `peek` 而不是先读一段再回放：读走再 Rewind 会让 http1 的读缓冲翻倍。
-async fn looks_like_h2c(stream: &TcpStream) -> bool {
+pub(crate) async fn looks_like_h2c(stream: &TcpStream) -> bool {
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     let mut buf = [0u8; 24];
     let mut n = 0;
@@ -411,7 +314,7 @@ pub async fn handle<B>(
     scheme: &str,
 ) -> Response<ProxyBody>
 where
-    B: HttpBody<Data = Bytes> + Send + Sync + Unpin + 'static,
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
 {
     let started = Instant::now();
@@ -427,11 +330,10 @@ where
     );
     let ip_str = client_ip.to_string();
 
-    // WS 必须在消费 request 之前把 upgrade future 取出来，hyper 只允许这一次
-    // hyper::upgrade::on 绑死在 Request<Incoming> 上；这里直接摘扩展里的 OnUpgrade，
-    // 等价但 body 泛型也能用（HTTP/3 没有 upgrade 语义，摘到的是 None）
+    // WS 必须在消费 request 之前把 upgrade 句柄取出来（自研 h1 服务端放进扩展的 UpgradeHandle；
+    // HTTP/2 / HTTP/3 没有升级语义，摘到的是 None）
     let ws_upgrade = if is_websocket_upgrade(req.headers()) {
-        req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>()
+        req.extensions_mut().remove::<crate::h1::UpgradeHandle>()
     } else {
         None
     };
@@ -469,7 +371,7 @@ where
                     .header(http::header::CONTENT_TYPE, "text/plain")
                     // 挑战串必须不被任何中间层缓存
                     .header(http::header::CACHE_CONTROL, "no-store")
-                    .body(Full::new(Bytes::from(tok)).map_err(|never| match never {}).boxed())
+                    .body(Full::new(Bytes::from(tok)).boxed())
                     .unwrap_or_else(|_| {
                         error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "ACME 响应构造失败", None)
                     });
@@ -526,7 +428,7 @@ where
     // 放在读 body 之前：真正省资源的是"还没开始缓冲就拒绝"。
     //
     // 关于粒度：这里数的是"正在处理中的请求"，不是"整个响应传完"。
-    // 流式响应的 body 由 hyper 的流控管着，不会因为我们不计数就无限堆积；
+    // 流式响应的 body 由 h1/h2 服务端的发送节奏管着，不会因为我们不计数就无限堆积；
     // 而把 body 也纳入在途统计，就得给每个响应包一层，代价大于收益。
     let bp = &cfg.backpressure;
     let _bp_guard = if bp.enabled
@@ -756,10 +658,10 @@ where
     let (body_bytes, forward_body): (Option<Bytes>, ProxyBody) = if !is_ws
         && has_cl.is_some_and(|cl| cl > 0 && cl <= inspect_limit)
     {
-        match http_body_util::Limited::new(incoming, inspect_limit).collect().await {
+        match crate::body::Limited::new(incoming, inspect_limit).collect().await {
             Ok(c) => {
                 let b = c.to_bytes();
-                let body = Full::new(b.clone()).map_err(|never| match never {}).boxed();
+                let body = Full::new(b.clone()).boxed();
                 (Some(b), body)
             }
             Err(_) => {
@@ -808,7 +710,7 @@ where
             let inspected = (inspect_limit != 0).then(|| bytes.clone());
             (
                 inspected,
-                Full::new(bytes).map_err(|never| match never {}).boxed(),
+                Full::new(bytes).boxed(),
             )
         } else {
             body_over_window = true;
@@ -828,7 +730,7 @@ where
         (
             None,
             incoming
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
+                .map_err(|e: B::Error| -> Box<dyn std::error::Error + Send + Sync> { e.into() })
                 .boxed(),
         )
     };
@@ -898,7 +800,7 @@ where
                         // 否则 cookie 被剥离、验证过的 200 被缓存，用户永远过不去
                         .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
                         .header(http::header::VARY, "Cookie")
-                        .body(Full::new(Bytes::from(payload)).map_err(|never| match never {}).boxed())
+                        .body(Full::new(Bytes::from(payload)).boxed())
                         .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "验证响应构造失败", None));
                     if let Ok(v) = HeaderValue::from_str(&ck) {
                         resp.headers_mut().insert(http::header::SET_COOKIE, v);
@@ -909,7 +811,7 @@ where
                     .status(StatusCode::FORBIDDEN)
                     .header(CONTENT_TYPE, "application/json")
                     .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
-                    .body(Full::new(Bytes::from("{\"ok\":false}")).map_err(|never| match never {}).boxed())
+                    .body(Full::new(Bytes::from("{\"ok\":false}")).boxed())
                     .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::FORBIDDEN, "验证未通过", None));
             }
             // 只有"浏览器发起的一次 HTML 导航"才该看到挑战页。CSS/JS/图片/字体
@@ -924,7 +826,6 @@ where
                     .header("x-optical-turnstile", "required")
                     .body(
                         Full::new(Bytes::from("{\"error\":\"turnstile_required\"}"))
-                            .map_err(|never| match never {})
                             .boxed(),
                     )
                     .unwrap_or_else(|_| {
@@ -938,7 +839,7 @@ where
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/html; charset=utf-8")
                 .header(http::header::CACHE_CONTROL, "no-store, no-cache, must-revalidate, private")
-                .body(Full::new(Bytes::from(html)).map_err(|never| match never {}).boxed())
+                .body(Full::new(Bytes::from(html)).boxed())
                 .unwrap_or_else(|_| error_response(&state, &cfg, StatusCode::INTERNAL_SERVER_ERROR, "挑战页构造失败", None));
         }
         }
@@ -1063,7 +964,6 @@ where
             .header(http::header::CACHE_CONTROL, "no-store")
             .body(
                 Full::new(Bytes::from(c.body.clone()))
-                    .map_err(|never| match never {})
                     .boxed(),
             )
             .unwrap_or_else(|_| {
@@ -1186,13 +1086,11 @@ where
                             .status(StatusCode::NOT_MODIFIED)
                             .body(
                                 Full::new(Bytes::new())
-                                    .map_err(|never| match never {})
                                     .boxed(),
                             )
                             .unwrap_or_else(|_| {
                                 Response::new(
                                     Full::new(Bytes::new())
-                                        .map_err(|never| match never {})
                                         .boxed(),
                                 )
                             });
@@ -1441,7 +1339,7 @@ where
             );
             let mut hit_resp = Response::builder()
                 .status(status)
-                .body(Full::new(out_body).map_err(|never| match never {}).boxed())
+                .body(Full::new(out_body).boxed())
                 .map(|mut r| {
                     *r.headers_mut() = hm;
                     r
@@ -1853,7 +1751,7 @@ where
                             );
                             return Response::from_parts(
                                 rparts,
-                                Full::new(Bytes::from(z)).map_err(|never| match never {}).boxed(),
+                                Full::new(Bytes::from(z)).boxed(),
                             );
                         }
                         // 压完反而更大（几百字节的响应就是这样），老老实实直传
@@ -1861,7 +1759,7 @@ where
                         Err(err) => tracing::debug!(error = %err, enc = e.as_str(), "压缩失败，直传"),
                     }
                 }
-                Full::new(bytes).map_err(|never| match never {}).boxed()
+                Full::new(bytes).boxed()
             }
             Err(e) => {
                 state.metrics.errors.fetch_add(1, Ordering::Relaxed);
@@ -1932,7 +1830,7 @@ fn append_vary(headers: &mut http::HeaderMap, field: &str) {
 
 /// 流式转发时边转发边计字节，不缓冲。
 pub struct CountingBody {
-    inner: Incoming,
+    inner: ProxyBody,
     state: Arc<AppState>,
 }
 
@@ -1955,7 +1853,7 @@ impl HttpBody for CountingBody {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Box::new(e) as Self::Error))),
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         };
@@ -1982,7 +1880,7 @@ struct TunnelMeta<'a> {
 /// WebSocket：手工 http1 握手保留升级头，拿到 101 后双向拷贝。
 async fn websocket_tunnel(
     parts: http::request::Parts,
-    client_upgrade: hyper::upgrade::OnUpgrade,
+    client_upgrade: crate::h1::UpgradeHandle,
     state: Arc<AppState>,
     cfg: &Config,
     meta: TunnelMeta<'_>,
@@ -2060,7 +1958,7 @@ async fn websocket_tunnel(
                     );
                     return Response::builder()
                         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY))
-                        .body(Full::new(Bytes::copy_from_slice(&buf)).map_err(|never| match never {}).boxed())
+                        .body(Full::new(Bytes::copy_from_slice(&buf)).boxed())
                         .unwrap_or_else(|_| error_response(&state, cfg, StatusCode::BAD_GATEWAY, "WS 上游拒绝升级", None));
                 }
 
@@ -2094,13 +1992,16 @@ async fn websocket_tunnel(
 
                 let ws_idle = cfg.server.ws_idle_secs;
                 tokio::spawn(async move {
-                    let Ok(upgraded) = client_upgrade.await else { return; };
-                    let mut c = TokioIo::new(upgraded);
-                    // 101 之后上游可能立刻发了首个帧，先补给客户端，再双向透传
+                    let Ok(upgraded) = client_upgrade.wait().await else { return; };
+                    let mut c = upgraded.io;
+                    // 101 之后上游可能立刻发了首个帧，先补给客户端；客户端提前送来的字节先补给上游
                     if !rest.is_empty() && c.write_all(&rest).await.is_err() {
                         return;
                     }
                     let mut t = tcp;
+                    if !upgraded.leftover.is_empty() && t.write_all(&upgraded.leftover).await.is_err() {
+                        return;
+                    }
                     // 不用 copy_bidirectional：它没有空闲概念，客户端拔网后
                     // 这条连接会一直挂着，直到 TCP keepalive 几小时后才断。
                     // 自己转两个方向，任何一个方向有字节就重置空闲计时。
@@ -2113,7 +2014,7 @@ async fn websocket_tunnel(
 
                 return Response::builder()
                     .status(StatusCode::SWITCHING_PROTOCOLS)
-                    .body(Full::new(Bytes::new()).map_err(|never| match never {}).boxed())
+                    .body(Full::new(Bytes::new()).boxed())
                     .map(|mut r| {
                         *r.headers_mut() = resp_headers;
                         r
@@ -2628,8 +2529,8 @@ fn cors_preflight(cors: &crate::apps::CorsConfig, origin: &str, req: &http::Head
         b = b.header("access-control-max-age", cors.max_age.to_string());
         b = b.header("vary", "origin");
     }
-    b.body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).map_err(|n| match n {}).boxed()))
+    b.body(Full::new(Bytes::new()).boxed())
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
 }
 
 /// 给真实响应套 CORS 头
@@ -2686,7 +2587,6 @@ fn redirect_response(
     let _ = state;
     b.body(
         Full::new(Bytes::from(format!("重定向到 {to}")))
-            .map_err(|never| match never {})
             .boxed(),
     )
     .unwrap_or_else(|_| {
@@ -2776,7 +2676,6 @@ fn error_response(
     let paths = cfg.resolve_paths(&state.config_path);
     let (text, ct) = crate::errors::render(cfg, &paths, status, msg);
     let body = Full::new(Bytes::from(text))
-        .map_err(|never| match never {})
         .boxed();
     let mut b = Response::builder()
         .status(status)

@@ -598,9 +598,7 @@ fn join_redirect(base: &http::Uri, loc: &str) -> String {
 
 /// 下载 zip 到 `dest`（http/https，最多 5 次跳转，边下边写盘，超限立即中断）。
 pub async fn download_zip(url: &str, dest: &Path) -> anyhow::Result<u64> {
-    use http_body_util::{BodyExt, Empty};
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
+    use crate::body::BodyExt;
     use tokio::io::AsyncWriteExt;
 
     let mut target = url.trim().to_string();
@@ -610,15 +608,6 @@ pub async fn download_zip(url: &str, dest: &Path) -> anyhow::Result<u64> {
     if !matches!(first.scheme_str(), Some("http") | Some("https")) {
         bail!("只支持 http:// 或 https:// 链接");
     }
-    // rustls 同时开了 aws-lc-rs 与 ring 两个 provider，进程级默认值必须显式装：
-    // 没装的话 HttpsConnectorBuilder::new() 会直接 panic（只下 http 也会炸在构造里）。
-    crate::tls::install_crypto_provider();
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .build();
-    let client: Client<_, Empty<bytes::Bytes>> = Client::builder(TokioExecutor::new()).build(https);
     let ua = format!("Optical/{}", env!("CARGO_PKG_VERSION"));
 
     for _ in 0..6 {
@@ -633,10 +622,9 @@ pub async fn download_zip(url: &str, dest: &Path) -> anyhow::Result<u64> {
             .uri(uri.clone())
             .header("user-agent", ua.as_str())
             .header("accept", "application/zip, application/octet-stream, */*")
-            .body(Empty::new())
+            .body(crate::body::empty_body())
             .map_err(|e| anyhow!("构造下载请求失败：{e}"))?;
-        let resp = client
-            .request(req)
+        let resp = crate::client::fetch(req)
             .await
             .map_err(|e| anyhow!("下载失败：{e}"))?;
         let status = resp.status();
