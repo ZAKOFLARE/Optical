@@ -696,7 +696,7 @@ pub async fn serve_site(
 
     // 方法白名单只对"这个站点里真实存在的文件"生效。以前顺序反了：先判方法再找文件，
     // 同域名下 `/api/xxx` 的 POST/PUT/DELETE 还没轮到路由就被站点回了 405。
-    // 路径不对应站点文件时返回 None，交给后面的 routes / 上游处理。
+    // 路径不对应站点文件时返回 None，由代理层决定：有显式路由则转发，否则本地 404。
     if !site.allows_method(method) {
         if found.is_none() {
             return None;

@@ -13,6 +13,8 @@ worker_threads = 0
 # 端口自动跟随对应的 IPv4 监听（listen / admin_listen / tls.listen）
 listen_v6 = ""
 admin_listen_v6 = ""
+# 兜底上游：只接「未命中任何 [[routes]] / [[apps]] / [[sites]]」的请求。
+# 命中站点的域名归本地文件独占——缺文件直接本地 404，不会再回落到这里。
 default_upstream = "http://127.0.0.1:8081"
 request_timeout_ms = 30000
 log_level = "info"
@@ -185,7 +187,8 @@ audit_keep = 2000                    # 审计日志最多留多少条
 audit_max_bytes = 4194304            # 审计日志总字节上限（约 4 MiB）
 
 # ---------- 静态站点：网关自己托管，不必再挂 nginx ----------
-# 命中顺序：Host 精确匹配优先，`*` 兜底；命中站点就直接吐文件，不再走 routes。
+# 命中顺序：Host 精确匹配优先，`*` 兜底；命中站点就由本地文件接管，
+# 找不到文件返回本地 404 错误页（除非该路径有显式路由/应用接管），不再走默认后端。
 # [[sites]]
 # name = "官网"
 # enabled = true

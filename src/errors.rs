@@ -9,7 +9,8 @@
 //! 可以通过 `[paths] error_pages_dir` 或 `[error_pages] dir` 改到任何位置，
 //! 容器里挂卷不需要改代码。
 //!
-//! 模板占位：`{{status}}` `{{reason}}` `{{message}}` `{{footer}}`。
+//! 模板占位：`{{status}}` `{{reason}}` `{{message}}` `{{footer}}`
+//!（内置模板额外提供 `{{mascot}}`，自定义模板也能用）。
 //! `message` 会被 HTML 转义——错误信息里可能带用户输入的路径，不能直接拼进 HTML。
 
 use crate::config::{Config, ResolvedPaths};
@@ -19,37 +20,175 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-const BUILTIN: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{status}} {{reason}}</title>
-<style>
-  :root{color-scheme:light}
-  *{box-sizing:border-box}
-  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
-    background:#f4f6f9;color:#1b222e;
-    font-family:"Segoe UI","Microsoft YaHei",system-ui,-apple-system,sans-serif}
-  .box{width:min(560px,92vw);background:#fff;border:1px solid #e6e9ef;padding:28px 30px}
-  .code{font:700 34px/1 ui-monospace,Consolas,monospace;color:#0052d9;letter-spacing:-.02em}
-  .reason{margin:8px 0 0;font-size:15px;font-weight:600}
-  .msg{margin:14px 0 0;padding:10px 12px;background:#fbfcfe;border-left:3px solid #d5dae3;
-    font-size:12.5px;line-height:1.65;color:#5a6478;word-break:break-word}
-  .foot{margin-top:18px;padding-top:12px;border-top:1px solid #e6e9ef;
-    font-size:11.5px;color:#8b93a4;display:flex;justify-content:space-between}
-</style>
-</head>
-<body>
-  <div class="box">
-    <div class="code">{{status}}</div>
-    <p class="reason">{{reason}}</p>
-    <div class="msg">{{message}}</div>
-    <div class="foot"><span>{{footer}}</span><span>optical</span></div>
-  </div>
-</body>
-</html>
-"#;
+const BUILTIN_SHELL: &str = include_str!("webui/error-page.html");
+const BUILTIN_MASCOT: &[u8] = include_bytes!("webui/error-mascot.webp");
+
+/// 内置默认错误页的逐状态文案（模板外观来自 `webui/error-page.html`，
+/// 状态码没列出来的走兜底文案：标题直接用标准 reason phrase）。
+struct BuiltinPage {
+    title: &'static str,
+    desc: &'static str,
+    tips: &'static [&'static str],
+    cdn: Option<&'static str>,
+}
+
+fn builtin_page(status: StatusCode) -> BuiltinPage {
+    match status.as_u16() {
+        400 => BuiltinPage {
+            title: "请求错误",
+            desc: "服务器无法理解这次请求的格式，请求未能被处理。",
+            tips: &[
+                "检查 URL 是否包含非法字符或多余参数",
+                "清除浏览器缓存后重新访问",
+                "确认请求方式符合接口要求",
+            ],
+            cdn: None,
+        },
+        403 => BuiltinPage {
+            title: "禁止访问",
+            desc: "当前访问被安全策略拒绝，你没有权限查看此资源。",
+            tips: &[
+                "确认是否访问了需要授权的地址",
+                "检查 IP 是否被访问限制拦截",
+                "稍后重试，或联系管理员申请访问权限",
+            ],
+            cdn: None,
+        },
+        404 => BuiltinPage {
+            title: "页面不存在",
+            desc: "这个页面不存在，或者已经被挪走了。",
+            tips: &[
+                "检查链接是否拼写正确",
+                "返回首页重新查找",
+                "查看运行状态页确认服务是否正常",
+            ],
+            cdn: None,
+        },
+        405 => BuiltinPage {
+            title: "方法不允许",
+            desc: "该路径不支持当前使用的请求方法。",
+            tips: &[
+                "确认请求方式是否为 GET / POST",
+                "检查客户端或代理是否改写了请求方法",
+                "查阅对应接口的调用说明",
+            ],
+            cdn: None,
+        },
+        414 => BuiltinPage {
+            title: "请求 URI 过长",
+            desc: "请求地址超出网关允许的长度上限。",
+            tips: &[
+                "缩短 URL 中的查询参数",
+                "把过长的参数改为 POST 请求体提交",
+                "检查是否有循环重定向导致参数不断累加",
+            ],
+            cdn: None,
+        },
+        416 => BuiltinPage {
+            title: "请求范围无效",
+            desc: "请求的文件范围超出资源实际大小，通常出现在断点续传或分段下载时。",
+            tips: &[
+                "重新发起下载，让客户端获取新的文件范围",
+                "关闭当前下载并重新开始",
+                "清除该文件的下载缓存与临时分片",
+            ],
+            cdn: None,
+        },
+        500 => BuiltinPage {
+            title: "服务器内部错误",
+            desc: "上游服务出现异常，暂时无法完成这次请求。",
+            tips: &[
+                "稍后刷新重试",
+                "查看运行状态页了解是否有已知故障",
+                "若持续出现，请通过反馈邮箱联系我们",
+            ],
+            cdn: None,
+        },
+        501 => BuiltinPage {
+            title: "功能未实现",
+            desc: "服务器暂不支持完成该请求所需的功能。",
+            tips: &[
+                "确认客户端使用的协议与接口是否受支持",
+                "检查是否误用了未开放的路径或方法",
+                "查阅文档获取受支持的调用方式",
+            ],
+            cdn: None,
+        },
+        502 => BuiltinPage {
+            title: "网关错误",
+            desc: "网关从上游收到了无效响应，常见于临时链路波动或源站暂时离线。",
+            tips: &[
+                "稍后重试，这类故障多数是短暂的",
+                "查看运行状态页确认服务状态",
+                "若下载缓慢，可关闭并重新下载以命中 CDN 缓存",
+            ],
+            cdn: Some("如果下载速度过慢，可以关闭当前下载并重新开始，以命中 CDN 缓存、获得更稳定的速度。"),
+        },
+        503 => BuiltinPage {
+            title: "服务暂不可用",
+            desc: "服务正在维护或负载过高，暂时无法响应。",
+            tips: &[
+                "稍后刷新重试",
+                "查看运行状态页了解维护公告",
+                "避免短时间内高频重试",
+            ],
+            cdn: None,
+        },
+        504 => BuiltinPage {
+            title: "网关超时",
+            desc: "上游响应超时，请求未能在时限内完成。",
+            tips: &[
+                "稍后重试",
+                "若下载缓慢，可关闭并重新下载以命中 CDN 缓存",
+                "查看运行状态页确认上游服务是否正常",
+            ],
+            cdn: Some("如果下载速度过慢，可以关闭当前下载并重新开始，以命中 CDN 缓存、获得更稳定的速度。"),
+        },
+        _ => BuiltinPage {
+            title: reason_phrase(status),
+            desc: "请求未能完成，请稍后重试。",
+            tips: &[
+                "稍后重试",
+                "返回首页重新查找",
+                "查看运行状态页确认服务是否正常",
+            ],
+            cdn: None,
+        },
+    }
+}
+
+/// 吉祥物图内联成 data URI：默认错误页要能在任意路径/任意域名下独立渲染，
+/// 不能依赖站点目录里恰好有 `assets/`。只构造一次。
+fn mascot_data_uri() -> &'static str {
+    static URI: OnceLock<String> = OnceLock::new();
+    URI.get_or_init(|| {
+        use base64::Engine as _;
+        let mut s = String::with_capacity(32 + BUILTIN_MASCOT.len() * 4 / 3);
+        s.push_str("data:image/webp;base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(BUILTIN_MASCOT, &mut s);
+        s
+    })
+}
+
+fn builtin_template(status: StatusCode) -> String {
+    let page = builtin_page(status);
+    let mut tips = String::with_capacity(page.tips.len() * 48);
+    for t in page.tips {
+        tips.push_str("<li>");
+        tips.push_str(t);
+        tips.push_str("</li>");
+    }
+    let cdn = match page.cdn {
+        Some(c) => format!("<p class=\"e-cdn\">{c}</p>"),
+        None => String::new(),
+    };
+    BUILTIN_SHELL
+        .replace("{{heading}}", page.title)
+        .replace("{{desc}}", page.desc)
+        .replace("{{tips}}", &tips)
+        .replace("{{cdn_block}}", &cdn)
+        .replace("{{mascot}}", mascot_data_uri())
+}
 
 /// 文件缓存：路径 → (mtime, 内容)。错误页是低频路径，但被刷的时候不能每次都打盘。
 type Cache = Mutex<HashMap<PathBuf, (Option<SystemTime>, String)>>;
@@ -111,15 +250,16 @@ pub fn render(
     }
 
     let code = status.as_u16().to_string();
-    let file = read_cached(&paths.error_pages_dir.join(format!("{code}.html")))
-        .or_else(|| cfg.error_pages.bodies.get(&code).cloned());
-    let template = file.unwrap_or_else(|| BUILTIN.to_string());
+    let template = read_cached(&paths.error_pages_dir.join(format!("{code}.html")))
+        .or_else(|| cfg.error_pages.bodies.get(&code).cloned())
+        .unwrap_or_else(|| builtin_template(status));
 
     let body = template
         .replace("{{status}}", &code)
         .replace("{{reason}}", reason_phrase(status))
         .replace("{{message}}", &escape_html(message))
-        .replace("{{footer}}", &escape_html(&cfg.error_pages.footer));
+        .replace("{{footer}}", &escape_html(&cfg.error_pages.footer))
+        .replace("{{mascot}}", mascot_data_uri());
 
     let ct = if cfg.error_pages.content_type.trim().is_empty() {
         "text/html; charset=utf-8".to_string()
@@ -166,7 +306,27 @@ mod tests {
         let (body, ct) = render(&cfg, &tmp_paths(dir), StatusCode::BAD_GATEWAY, "上游挂了");
         assert!(ct.starts_with("text/html"));
         assert!(body.contains("502"));
+        assert!(body.contains("网关错误"));
         assert!(body.contains("上游挂了"));
+        assert!(body.contains("本站使用 Optical 作为网关服务器"));
+        assert!(body.contains("data:image/webp;base64,"));
+        assert!(!body.contains("{{"), "内置模板不应残留占位符");
+    }
+
+    #[test]
+    fn builtin_has_distinct_text_per_status_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("optical-err-status-{}", std::process::id()));
+        let paths = tmp_paths(dir);
+        let cfg = Config::default();
+        let (b404, _) = render(&cfg, &paths, StatusCode::NOT_FOUND, "");
+        assert!(b404.contains("页面不存在"));
+        assert!(b404.contains(">404<"));
+        assert!(!b404.contains("网关错误"));
+        // 命中模板里没有的状态码也不能空着
+        let (b429, _) = render(&cfg, &paths, StatusCode::TOO_MANY_REQUESTS, "");
+        assert!(b429.contains("429"));
+        assert!(b429.contains("Too Many Requests"));
+        assert!(b429.contains("<!doctype html>"));
     }
 
     #[test]

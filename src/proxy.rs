@@ -1046,15 +1046,18 @@ where
     }
 
     // ---- 静态站点 ----
-    // host 命中站点就由网关自己吐文件，不再往下转发；
-    // 没命中（或没这个文件）才继续走 routes，两条路互不干扰。
-    if !cfg.sites.is_empty() && !is_ws {
-        if let Some(site) = crate::sites::pick(&cfg.sites, &host_str) {
+    // 域名命中 site 就由站点接管：找到文件直接吐；找不到文件不再回落到默认后端，
+    // 除非有显式路由（含 [[apps]] 展开出来的合成路由）或规则显式指定了回源目标。
+    // 否则站点下的 404 会被默认后端吞掉——默认后端没起就是 502，挂在 CF 后面就是 522，
+    // 连网关自己的错误页都轮到不上。
+    if let Some(site) = crate::sites::pick(&cfg.sites, &host_str) {
+        let site_label = format!("site:{}", site.display_name());
+        if !is_ws {
             let accept_enc = parts
                 .headers
                 .get(http::header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok());
-            match Box::pin(crate::sites::serve_site(
+            if let Some(mut resp) = Box::pin(crate::sites::serve_site(
                 site,
                 &path,
                 &parts.method,
@@ -1064,69 +1067,88 @@ where
             ))
             .await
             {
-                Some(mut resp) => {
-                    // 条件请求：ETag 命中直接 304，别再读一遍盘
-                    let inm = parts
-                        .headers
-                        .get(http::header::IF_NONE_MATCH)
-                        .and_then(|v| v.to_str().ok());
-                    if crate::sites::is_not_modified(inm, &resp) {
-                        let keep: Vec<(http::HeaderName, http::HeaderValue)> = resp
-                            .headers()
-                            .iter()
-                            .filter(|(k, _)| {
-                                *k == http::header::ETAG
-                                    || *k == http::header::CACHE_CONTROL
-                                    || *k == http::header::LAST_MODIFIED
-                                    || *k == http::header::VARY
-                            })
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        let mut not_modified = Response::builder()
-                            .status(StatusCode::NOT_MODIFIED)
-                            .body(
-                                Full::new(Bytes::new())
-                                    .boxed(),
-                            )
-                            .unwrap_or_else(|_| {
-                                Response::new(
-                                    Full::new(Bytes::new())
-                                        .boxed(),
-                                )
-                            });
-                        for (k, v) in keep {
-                            not_modified.headers_mut().insert(k, v);
-                        }
-                        resp = not_modified;
+                // 条件请求：ETag 命中直接 304，别再读一遍盘
+                let inm = parts
+                    .headers
+                    .get(http::header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok());
+                if crate::sites::is_not_modified(inm, &resp) {
+                    let keep: Vec<(http::HeaderName, http::HeaderValue)> = resp
+                        .headers()
+                        .iter()
+                        .filter(|(k, _)| {
+                            *k == http::header::ETAG
+                                || *k == http::header::CACHE_CONTROL
+                                || *k == http::header::LAST_MODIFIED
+                                || *k == http::header::VARY
+                        })
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let mut not_modified = Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .body(Full::new(Bytes::new()).boxed())
+                        .unwrap_or_else(|_| {
+                            Response::new(Full::new(Bytes::new()).boxed())
+                        });
+                    for (k, v) in keep {
+                        not_modified.headers_mut().insert(k, v);
                     }
-                    state.record_hit(
-                        &ua,
-                        &ip_str,
-                        resp.status().as_u16(),
-                        crate::stats::ReqDims {
-                            route: &format!("site:{}", site.display_name()),
-                            backend: "",
-                            host: &host_str,
-                        },
-                        0,
-                    );
-                    // 静态页此前绕过了统一的 Server 头注入，同一个网关吐出来的页面
-                    // 有的带 server、有的没有；在返回前补上，和转发/错误页保持一致。
-                    // 站点级 `server_header` 优先于全局，便于给个别站点打独立标识。
-                    match site.server_header_value().and_then(|v| HeaderValue::from_str(v).ok()) {
-                        Some(v) => {
-                            resp.headers_mut().insert(SERVER, v);
-                        }
-                        None => apply_server_header(&cfg, resp.headers_mut()),
+                    resp = not_modified;
+                }
+                state.record_hit(
+                    &ua,
+                    &ip_str,
+                    resp.status().as_u16(),
+                    crate::stats::ReqDims {
+                        route: &site_label,
+                        backend: "",
+                        host: &host_str,
+                    },
+                    0,
+                );
+                // 静态页此前绕过了统一的 Server 头注入，同一个网关吐出来的页面
+                // 有的带 server、有的没有；在返回前补上，和转发/错误页保持一致。
+                // 站点级 `server_header` 优先于全局，便于给个别站点打独立标识。
+                match site.server_header_value().and_then(|v| HeaderValue::from_str(v).ok()) {
+                    Some(v) => {
+                        resp.headers_mut().insert(SERVER, v);
                     }
-                    return resp;
+                    None => apply_server_header(&cfg, resp.headers_mut()),
                 }
-                None => {
-                    // 没这个文件就继续往下走（等价 nginx 的 try_files $uri @backend）。
-                    // 同一域名常常既要发静态文件、又要挂 /api 或动态项目：
-                    // 这里若直接 404，应用就永远轮不到，只能把站点和应用拆去不同域名。
-                }
+                return resp;
             }
+        }
+        // 站点里没有这个文件：显式路由/规则接管才继续往下走，否则本地 404
+        let site_info = RequestInfo {
+            method: &parts.method,
+            host: original_host.as_deref(),
+            path: &path,
+        };
+        let has_explicit_route = resolve(&cfg, &site_info, &SingleUpstream).route_name.is_some();
+        let rule_forces_upstream = act
+            .upstream
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || act
+                .origin_group
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !has_explicit_route && !rule_forces_upstream {
+            note!(404, &site_label);
+            let mut resp = error_response(
+                &state,
+                &cfg,
+                StatusCode::NOT_FOUND,
+                "",
+                Some("site-not-found"),
+            );
+            if let Some(v) = site
+                .server_header_value()
+                .and_then(|v| HeaderValue::from_str(v).ok())
+            {
+                resp.headers_mut().insert(SERVER, v);
+            }
+            return resp;
         }
     }
 
