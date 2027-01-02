@@ -653,7 +653,7 @@ fn build(
 
 /// 某个站点命中的文件；目录会往下找 index。
 /// 返回 None 表示"没有这个文件"，交给上层决定 404 还是 SPA 回退。
-async fn resolve_file(
+fn resolve_file(
     root: &Path,
     rel: &Path,
     site: &SiteConfig,
@@ -692,7 +692,7 @@ pub async fn serve_site(
 ) -> Option<Response<ProxyBody>> {
     let root = crate::config::resolve_one(&site.root, base_dir);
     let rel = safe_rel(path)?;
-    let found = resolve_file(&root, &rel, site).await;
+    let found = resolve_file(&root, &rel, site);
 
     // 方法白名单只对"这个站点里真实存在的文件"生效。以前顺序反了：先判方法再找文件，
     // 同域名下 `/api/xxx` 的 POST/PUT/DELETE 还没轮到路由就被站点回了 405。
@@ -819,8 +819,12 @@ pub async fn serve_site(
                 if let Some(hit) = cache_get(&identity_key, mtime, len) {
                     (hit.body.clone(), hit.base_etag.clone(), hit.lm.clone())
                 } else {
-                    let canon_root = tokio::fs::canonicalize(&root).await.ok();
-                    let canon = match tokio::fs::canonicalize(&file).await {
+                    // 小文件（≤1MiB，进内存缓存）同步校验+读盘：整段路径单次 poll 完成，
+                    // 冷启动时第一个请求立刻把缓存填好。以前走 tokio::fs 会在 await 处
+                    // 挂起，几万个请求同时 miss 挤爆 blocking 池，每个都读盘+压缩，
+                    // 峰值内存和尾延迟直接翻几倍。
+                    let canon_root = std::fs::canonicalize(&root).ok();
+                    let canon = match std::fs::canonicalize(&file) {
                         Ok(c) => c,
                         Err(_) => return None,
                     };
@@ -834,7 +838,7 @@ pub async fn serve_site(
                     let raw = if method == Method::HEAD {
                         bytes::Bytes::new()
                     } else {
-                        let raw = bytes::Bytes::from(tokio::fs::read(&canon).await.ok()?);
+                        let raw = bytes::Bytes::from(std::fs::read(&canon).ok()?);
                         cache_put(
                             identity_key,
                             mtime,

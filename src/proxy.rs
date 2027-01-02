@@ -147,23 +147,25 @@ pub async fn serve_with_scheme(
         tokio::spawn(async move {
             // 协议分发：MSG_PEEK 嗅探 h2c 前文；h1 走自研 h1 服务端，h2 走 h2 crate。
             let is_h2 = looks_like_h2c(&stream).await;
+            // 两条分支的 serve future 装箱：否则外层连接 task 要按 max(h1,h2) 的
+            // 状态机大小预留内存，plain HTTP 连接也替 h2 连接状态机买单。
             if is_h2 {
                 let st = state.clone();
                 let cl = clients.clone();
-                crate::h2srv::serve(stream, peer, move |req, _p| {
+                Box::pin(crate::h2srv::serve(stream, peer, move |req, _p| {
                     let st = st.clone();
                     let cl = cl.clone();
                     async move { handle(req, st, cl, peer, scheme).await }
-                })
+                }))
                 .await;
             } else {
                 let st = state.clone();
                 let cl = clients.clone();
-                crate::h1::serve(stream, peer, move |req, _p| {
+                Box::pin(crate::h1::serve(stream, peer, move |req, _p| {
                     let st = st.clone();
                     let cl = cl.clone();
                     async move { handle(req, st, cl, peer, scheme).await }
-                })
+                }))
                 .await;
             }
             drop(guard);
@@ -1057,14 +1059,14 @@ where
                 .headers
                 .get(http::header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok());
-            if let Some(mut resp) = Box::pin(crate::sites::serve_site(
+            if let Some(mut resp) = crate::sites::serve_site(
                 site,
                 &path,
                 &parts.method,
                 state.base_dir(),
                 accept_enc,
                 &cfg.compression,
-            ))
+            )
             .await
             {
                 // 条件请求：ETag 命中直接 304，别再读一遍盘

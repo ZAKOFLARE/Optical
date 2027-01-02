@@ -10,8 +10,9 @@ use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::request::Parts;
 use http::{Method, Request, Response, StatusCode, Uri, Version};
 use std::future::Future;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,13 +69,23 @@ struct H1Reader {
 
 impl H1Reader {
     fn new(rd: ReadEnd) -> Self {
-        // 起始缓冲压到 4KB（hyper 每连接读+写各 8KB）；真正大的请求头按需增长
-        Self { rd, buf: BytesMut::with_capacity(4096), eof: false }
+        // 空闲 keep-alive 连接只留 1KB 读缓冲；大请求头/请求体按需再长
+        Self { rd, buf: BytesMut::with_capacity(1024), eof: false }
+    }
+
+    /// 请求处理完、缓冲已空时，把大请求撑起来的缓冲收回 1KB——
+    /// 否则一条上传过的连接会永久保留 16KB 读缓冲。
+    fn reset_if_large(&mut self) {
+        if self.buf.is_empty() && self.buf.capacity() > 4096 {
+            self.buf = BytesMut::with_capacity(1024);
+        }
     }
 
     async fn read_more(&mut self) -> io::Result<usize> {
-        if self.buf.capacity() - self.buf.len() < 1024 {
-            self.buf.reserve(4096);
+        if self.buf.capacity() - self.buf.len() < 512 {
+            // 只补 1KB：BytesMut 能原地回收已消费前缀时零分配；
+            // 以前 reserve(4096) 会把每条 keep-alive 连接的缓冲撑到 4~8KB 不回落。
+            self.buf.reserve(1024);
         }
         let n = self.rd.read_buf(&mut self.buf).await?;
         if n == 0 {
@@ -83,16 +94,17 @@ impl H1Reader {
         Ok(n)
     }
 
-    /// 读完整请求头（不含结尾 \r\n\r\n）。None = 干净 EOF。
-    async fn read_head(&mut self, max: usize) -> Result<Option<BytesMut>, ParseErr> {
+    /// 读并解析完整请求头（用切片解析后原地 advance，不做 split_to）。
+    /// split_to 会把 BytesMut 提升成共享缓冲，reserve 时只能重新分配，缓冲越用越大。
+    async fn read_head(
+        &mut self,
+        max: usize,
+    ) -> Result<Option<(Parts, ReqMeta, BodyMode, bool)>, ParseErr> {
         loop {
             if let Some(pos) = find_crlf2(&self.buf) {
-                let mut head = self.buf.split_to(pos);
-                self.buf.advance(4);
-                if head.capacity() > 64 * 1024 {
-                    head = BytesMut::from(&head[..]);
-                }
-                return Ok(Some(head));
+                let parsed = parse_head(&self.buf[..pos]);
+                self.buf.advance(pos + 4);
+                return parsed.map(Some);
             }
             if self.buf.len() > max {
                 return Err(ParseErr::TooLarge);
@@ -127,6 +139,11 @@ impl H1Reader {
             }
             if self.eof {
                 return Ok(None);
+            }
+            // 读请求体时才把缓冲扩到本次想读的块大小（GET 空闲连接不承担这 16KB）
+            let want = max.min(16 * 1024);
+            if self.buf.is_empty() && self.buf.capacity() < want {
+                self.buf = BytesMut::with_capacity(want);
             }
             if self.read_more().await? == 0 {
                 return Ok(None);
@@ -606,6 +623,26 @@ async fn simple_error(wr: &mut WriteEnd, status: u16, reason: &str) {
     let _ = wr.flush().await;
 }
 
+/// 一次 syscall 写「响应头 + 响应体」两段，不把 body 拷进每连接的 scratch；
+/// TLS/部分实现只写第一段，循环推进偏移即可。
+async fn write_all_two(wr: &mut WriteEnd, a: &[u8], b: &[u8]) -> io::Result<()> {
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    while ai < a.len() || bi < b.len() {
+        let n = {
+            let bufs = [IoSlice::new(&a[ai..]), IoSlice::new(&b[bi..])];
+            std::future::poll_fn(|cx| Pin::new(&mut *wr).poll_write_vectored(cx, &bufs)).await?
+        };
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short write"));
+        }
+        let from_a = n.min(a.len() - ai);
+        ai += from_a;
+        bi += n - from_a;
+    }
+    Ok(())
+}
+
 /// 写响应；返回是否保持连接。
 async fn write_response(
     wr: &mut WriteEnd,
@@ -654,23 +691,11 @@ async fn write_response(
         return Ok(keep);
     }
 
-    // 小而定长的 body：收齐后与响应头一次 write 合并发出
     if let Some(n) = exact {
         if headers.get(header::CONTENT_LENGTH).is_none() {
             if let Ok(v) = HeaderValue::from_str(&n.to_string()) {
                 headers.insert(header::CONTENT_LENGTH, v);
             }
-        }
-        if n <= 64 * 1024 {
-            let c = match body.collect().await {
-                Ok(c) => c.to_bytes(),
-                Err(_) => return Ok(false),
-            };
-            write_head_bytes(scratch, version, status, &headers, keep, false, false);
-            scratch.extend_from_slice(&c);
-            wr.write_all(scratch).await?;
-            wr.flush().await?;
-            return Ok(keep);
         }
     }
 
@@ -682,58 +707,82 @@ async fn write_response(
         }
     }
     write_head_bytes(scratch, version, status, &headers, keep, chunked, false);
-    wr.write_all(scratch).await?;
 
+    // 不再把 body 收集进 scratch：响应头 + 第一帧用一次 vectored write 发出，
+    // 后续帧直接写 socket。gzip 场景每连接 4KB 的临时拷贝在大并发下就是上百 MB。
+    let mut head_sent = false;
     let mut ended = false;
+    let mut sent: u64 = 0;
     loop {
         match body.frame().await {
             None => break,
-            Some(Ok(f)) => {
-                match f.into_data() {
-                    Ok(d) => {
-                        if d.is_empty() {
-                            continue;
-                        }
-                        if chunked {
-                            scratch.clear();
-                            scratch.extend_from_slice(format!("{:x}\r\n", d.len()).as_bytes());
-                            if d.len() <= 32 * 1024 {
-                                scratch.extend_from_slice(&d);
-                                scratch.extend_from_slice(b"\r\n");
-                                wr.write_all(scratch).await?;
-                            } else {
-                                wr.write_all(scratch).await?;
-                                wr.write_all(&d).await?;
-                                wr.write_all(b"\r\n").await?;
-                            }
-                        } else {
-                            wr.write_all(&d).await?;
-                        }
+            Some(Ok(f)) => match f.into_data() {
+                Ok(d) => {
+                    if d.is_empty() {
+                        continue;
                     }
-                    Err(f) => {
-                        if let Ok(t) = f.into_trailers() {
-                            if chunked {
-                                scratch.clear();
-                                scratch.extend_from_slice(b"0\r\n");
-                                for (k, v) in t.iter() {
-                                    scratch.extend_from_slice(k.as_str().as_bytes());
-                                    scratch.extend_from_slice(b": ");
-                                    scratch.extend_from_slice(v.as_bytes());
-                                    scratch.extend_from_slice(b"\r\n");
-                                }
-                                scratch.extend_from_slice(b"\r\n");
+                    sent += d.len() as u64;
+                    if !chunked && exact.is_some_and(|n| sent > n) {
+                        return Ok(false);
+                    }
+                    if chunked {
+                        if !head_sent {
+                            wr.write_all(scratch).await?;
+                            head_sent = true;
+                        }
+                        scratch.clear();
+                        scratch.extend_from_slice(format!("{:x}\r\n", d.len()).as_bytes());
+                        if d.len() <= 16 * 1024 {
+                            scratch.extend_from_slice(&d);
+                            scratch.extend_from_slice(b"\r\n");
+                            wr.write_all(scratch).await?;
+                        } else {
+                            wr.write_all(scratch).await?;
+                            wr.write_all(&d).await?;
+                            wr.write_all(b"\r\n").await?;
+                        }
+                    } else if !head_sent {
+                        write_all_two(&mut *wr, scratch, &d).await?;
+                        head_sent = true;
+                    } else {
+                        wr.write_all(&d).await?;
+                    }
+                }
+                Err(f) => {
+                    if let Ok(t) = f.into_trailers() {
+                        if chunked {
+                            if !head_sent {
                                 wr.write_all(scratch).await?;
-                                ended = true;
-                                break;
+                                head_sent = true;
                             }
+                            scratch.clear();
+                            scratch.extend_from_slice(b"0\r\n");
+                            for (k, v) in t.iter() {
+                                scratch.extend_from_slice(k.as_str().as_bytes());
+                                scratch.extend_from_slice(b": ");
+                                scratch.extend_from_slice(v.as_bytes());
+                                scratch.extend_from_slice(b"\r\n");
+                            }
+                            scratch.extend_from_slice(b"\r\n");
+                            wr.write_all(scratch).await?;
+                            ended = true;
+                            break;
                         }
                     }
                 }
-            }
+            },
             Some(Err(_)) => {
                 // body 中途失败：长度/分块都可能不完整，关闭连接最诚实
                 return Ok(false);
             }
+        }
+    }
+    if !head_sent {
+        wr.write_all(scratch).await?;
+    }
+    if let Some(n) = exact {
+        if !chunked && sent != n {
+            return Ok(false);
         }
     }
     if chunked && !ended {
@@ -756,7 +805,7 @@ where
     let io: IoBox = Box::new(io);
     let (rd, mut wr) = tokio::io::split(io);
     let mut reader_opt: Option<H1Reader> = Some(H1Reader::new(rd));
-    let mut scratch: Vec<u8> = Vec::with_capacity(4096);
+    let mut scratch: Vec<u8> = Vec::with_capacity(1024);
 
     loop {
         let head_res = {
@@ -769,8 +818,8 @@ where
                 Err(_) => break,
             }
         };
-        let head = match head_res {
-            Ok(Some(h)) => h,
+        let (mut parts, meta, body_mode, expect_continue) = match head_res {
+            Ok(Some(v)) => v,
             Ok(None) => break,
             Err(ParseErr::TooLarge) => {
                 simple_error(&mut wr, 431, "Request Header Fields Too Large").await;
@@ -778,13 +827,6 @@ where
             }
             Err(ParseErr::Incomplete) | Err(ParseErr::Io) => break,
             Err(ParseErr::Bad) => {
-                simple_error(&mut wr, 400, "Bad Request").await;
-                break;
-            }
-        };
-        let (mut parts, meta, body_mode, expect_continue) = match parse_head(&head) {
-            Ok(v) => v,
-            Err(_) => {
                 simple_error(&mut wr, 400, "Bad Request").await;
                 break;
             }
@@ -823,7 +865,9 @@ where
             }
         };
         let req = Request::from_parts(parts, body);
-        let resp = handler(req, peer).await;
+        // 把 handler future 装箱：handle() 的状态机是几 KB 级别的，不装箱的话
+        // 每条空闲连接 tokio task 都要按它的尺寸预留内存（老问题原样复现）。
+        let resp = Box::pin(handler(req, peer)).await;
 
         // 收回读端；body 没读完/没读的请求不能复用连接
         let mut body_consumed = true;
@@ -869,9 +913,91 @@ where
 
         let keep = meta.keep_alive && body_consumed;
         match write_response(&mut wr, meta.version, keep, meta.method_is_head, resp, &mut scratch).await {
-            Ok(true) => continue,
+            Ok(true) => {
+                if scratch.capacity() > 8192 {
+                    scratch = Vec::with_capacity(1024);
+                }
+                if let Some(r) = reader_opt.as_mut() {
+                    r.reset_if_large();
+                }
+                continue;
+            }
             Ok(false) => break,
             Err(_) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read_one(c: &mut tokio::io::DuplexStream) -> (String, Vec<u8>) {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let mut tmp = [0u8; 4096];
+            let n = c.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "server closed early");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        let l = l.to_ascii_lowercase();
+                        l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + cl {
+                    return (head, buf[pos + 4..pos + 4 + cl].to_vec());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keepalive_small_large_and_head_responses() {
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let task = tokio::spawn(async move {
+            serve(server, "127.0.0.1:1".parse().unwrap(), |req, _p| async move {
+                let path = req.uri().path().to_string();
+                let body = if path == "/big" {
+                    Bytes::from(vec![b'x'; 5000])
+                } else {
+                    Bytes::from_static(b"ok")
+                };
+                Response::new(crate::body::full_body(body))
+            })
+            .await;
+        });
+        client
+            .write_all(b"GET /small HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let (h1, b1) = read_one(&mut client).await;
+        assert!(h1.contains("200 OK"));
+        assert_eq!(b1, b"ok");
+
+        client
+            .write_all(b"GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+            .await
+            .unwrap();
+        let (h2, b2) = read_one(&mut client).await;
+        assert!(h2.contains("200 OK"));
+        assert_eq!(b2.len(), 5000);
+        assert!(b2.iter().all(|&x| x == b'x'));
+
+        // HEAD 不应发实体，但必须带上与 GET 一致的 Content-Length
+        client
+            .write_all(b"HEAD /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 200 OK"));
+        assert!(text.contains("content-length: 5000"));
+        assert!(raw.ends_with(b"\r\n\r\n"), "HEAD 响应只应有头");
+        let _ = task.await;
     }
 }

@@ -803,7 +803,7 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
             if is_h2 {
                 let st = state.clone();
                 let cl = clients.clone();
-                crate::h2srv::serve(tls, peer, move |req, _p| {
+                Box::pin(crate::h2srv::serve(tls, peer, move |req, _p| {
                     let st = st.clone();
                     let cl = cl.clone();
                     let alt = alt_svc_i.clone();
@@ -817,12 +817,12 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
                         }
                         resp
                     }
-                })
+                }))
                 .await;
             } else {
                 let st = state.clone();
                 let cl = clients.clone();
-                crate::h1::serve(tls, peer, move |req, _p| {
+                Box::pin(crate::h1::serve(tls, peer, move |req, _p| {
                     let st = st.clone();
                     let cl = cl.clone();
                     let alt = alt_svc_i.clone();
@@ -836,7 +836,7 @@ pub async fn serve(state: Arc<AppState>, listener: TcpListener, hot: Arc<HotAcce
                         }
                         resp
                     }
-                })
+                }))
                 .await;
             }
             drop(guard);
