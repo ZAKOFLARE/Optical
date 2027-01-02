@@ -990,6 +990,7 @@ async fn status_payload(st: &Arc<AppState>) -> Value {
         "listen": cfg.server.listen,
         "admin_listen": cfg.server.admin_listen,
         "default_upstream": cfg.server.default_upstream,
+        "default_upstream_enabled": cfg.server.default_upstream_enabled,
         "request_timeout_ms": cfg.server.request_timeout_ms,
         "log_level": cfg.server.log_level,
         // 只数用户自己写的路由：`[[apps]]` 展开出来的合成路由属于"应用"那一栏，

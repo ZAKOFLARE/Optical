@@ -16,6 +16,9 @@ admin_listen_v6 = ""
 # 兜底上游：只接「未命中任何 [[routes]] / [[apps]] / [[sites]]」的请求。
 # 命中站点的域名归本地文件独占——缺文件直接本地 404，不会再回落到这里。
 default_upstream = "http://127.0.0.1:8081"
+# 是否启用默认上游兜底。false = 未命中任何站点/路由/应用时直接返回本地 404，
+# 不启用时 default_upstream 可以留空。只用静态站点或显式路由的部署建议关闭。
+default_upstream_enabled = true
 request_timeout_ms = 30000
 log_level = "info"
 # 每 5 秒扫一次堆，把空闲页还给系统（0 = 关闭）。高频轻扫比低频大扫更平稳。

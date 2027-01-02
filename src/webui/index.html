@@ -1498,6 +1498,8 @@
                 <div class="field"><label data-i18n="cfg.server.listen_v6">网关 IPv6</label><input type="text" id="f-listen-v6" data-i18n-ph="ph.v6" placeholder="留空 = 不监听 IPv6"></div>
                 <div class="field"><label data-i18n="cfg.server.admin_listen_v6">管理面 IPv6</label><input type="text" id="f-admin-v6" data-i18n-ph="ph.v6" placeholder="留空 = 不监听 IPv6"></div>
                 <div class="field wide"><label data-i18n="cfg.default_upstream">默认上游</label><input type="text" id="f-upstream" placeholder="http://127.0.0.1:8081"></div>
+                <div class="field"><label data-i18n="cfg.default_upstream_enabled">启用默认上游<i class="q" data-i18n-tip="tip.defaultupstream">?</i></label>
+                  <select id="f-upstream-enabled"><option value="true">true</option><option value="false">false</option></select></div>
                 <div class="field wide"><label data-i18n="cfg.server.server_header">Server 头</label><input type="text" id="f-server-header" data-i18n-ph="ph.serverheader" placeholder="留空 = 不发送 Server 头"></div>
                 <div class="field wide"><label>server.mask_debug_headers<i class="q" data-i18n-tip="tip.maskdebug">?</i></label>
                   <select id="f-mask-debug"><option value="false">false</option><option value="true">true</option></select></div>
@@ -1889,6 +1891,9 @@
       "cfg.config_history_keep_days":"配置快照保留天数",
       "cfg.config_history_max_bytes":"配置快照字节上限",
       "cfg.default_upstream":"默认上游",
+      "cfg.default_upstream_enabled":"启用默认上游",
+      "g.upstream_off":"已禁用",
+      "tip.defaultupstream":"关闭后，未命中任何站点/路由/应用且没有规则显式回源的请求直接返回本地 404 错误页，不再转发到默认上游；只用静态站点或路由的部署建议关闭（default_upstream 可留空）。",
       "cfg.error_pages.content_type":"错误页 Content-Type",
       "cfg.error_pages.dir":"错误页目录",
       "cfg.error_pages.enabled":"自定义错误页",
@@ -2345,6 +2350,9 @@
       "cfg.config_history_keep_days":"Config snapshots kept days",
       "cfg.config_history_max_bytes":"Config snapshots max bytes",
       "cfg.default_upstream":"Default upstream",
+      "cfg.default_upstream_enabled":"Enable default upstream",
+      "g.upstream_off":"Disabled",
+      "tip.defaultupstream":"When off, requests matching no site/route/app and no explicit rule upstream return a local 404 error page instead of being forwarded to the default upstream. Recommended for site/route-only deployments (default_upstream may be left empty).",
       "cfg.error_pages.content_type":"Error page content-type",
       "cfg.error_pages.dir":"Error page dir",
       "cfg.error_pages.enabled":"Custom error pages",
@@ -3056,7 +3064,7 @@
       [t("g.tls"), s.tls && s.tls.enabled ? ("1." + (s.tls.min_version === "1.3" ? "3" : "2") + "+") : "off", "",
         t("k.sub.handshakes") + " " + m.tls_handshakes, ""],
       [t("g.routes"), s.routes + " / " + s.backends, "", t("k.sub.header") + " " + s.header_rules, ""],
-      [t("g.upstream"), (s.default_upstream||"").replace(/^https?:\/\//,""), "sm", t("k.sub.admin") + " " + s.admin_listen, ""]
+      [t("g.upstream"), (s.default_upstream_enabled===false ? t("g.upstream_off") : (s.default_upstream||"").replace(/^https?:\/\//,"")), "sm", t("k.sub.admin") + " " + s.admin_listen, ""]
     ];
     $("kpis").innerHTML = cells.map(function(c){
       return '<div class="kpi"><div class="k">'+esc(c[0])+'</div>'+
@@ -7185,6 +7193,7 @@
     $("f-listen").value=c.server.listen; $("f-admin").value=c.server.admin_listen;
     $("f-listen-v6").value=c.server.listen_v6||""; $("f-admin-v6").value=c.server.admin_listen_v6||"";
     $("f-upstream").value=c.server.default_upstream; $("f-timeout").value=c.server.request_timeout_ms;
+    $("f-upstream-enabled").value=String(c.server.default_upstream_enabled!==false);
     $("f-keepalive").value=c.server.upstream_keepalive_secs||30;
     $("f-poolidle").value=c.server.upstream_pool_idle_secs||30;
     $("f-poolmax").value=c.server.upstream_pool_max_idle||32;
@@ -7273,6 +7282,7 @@
     cfg.server.listen_v6=$("f-listen-v6").value.trim();
     cfg.server.admin_listen_v6=$("f-admin-v6").value.trim();
     cfg.server.default_upstream=$("f-upstream").value.trim();
+    cfg.server.default_upstream_enabled=$("f-upstream-enabled").value==="true";
     cfg.server.server_header=$("f-server-header").value.trim();
     cfg.server.mask_debug_headers=$("f-mask-debug").value==="true";
     cfg.server.trusted_proxies=$("f-trusted").value

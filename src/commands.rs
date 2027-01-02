@@ -707,7 +707,14 @@ fn banner(cfg: &Config, path: &Path, generated_pw: Option<&str>, tls: Option<&cr
         };
         println!("  quic      udp/{addr}  [HTTP/3, TLS1.3]");
     }
-    println!("  upstream  {}", cfg.server.default_upstream);
+    println!(
+        "  upstream  {}",
+        if cfg.server.default_upstream_enabled {
+            cfg.server.default_upstream.as_str()
+        } else {
+            "（默认上游已禁用）"
+        }
+    );
     println!(
         "  routes    {}    backends {}    groups {}",
         cfg.routes.len(),
@@ -1077,7 +1084,11 @@ pub async fn config_cmd(config_opt: Option<PathBuf>, cmd: ConfigCmd) -> Result<(
                     cfg.backends.len(),
                     cfg.header_rules.len(),
                     cfg.server.listen,
-                    cfg.server.default_upstream
+                    if cfg.server.default_upstream_enabled {
+                        cfg.server.default_upstream.as_str()
+                    } else {
+                        "已禁用"
+                    }
                 );
             } else {
                 for e in &errs {
@@ -1092,6 +1103,13 @@ pub async fn config_cmd(config_opt: Option<PathBuf>, cmd: ConfigCmd) -> Result<(
                 "listen" => cfg.server.listen = value,
                 "admin-listen" => cfg.server.admin_listen = value,
                 "default-upstream" => cfg.server.default_upstream = value,
+                "default-upstream-enabled" => {
+                    cfg.server.default_upstream_enabled = match value.as_str() {
+                        "true" | "1" | "on" | "yes" => true,
+                        "false" | "0" | "off" | "no" => false,
+                        other => bail!("default-upstream-enabled 只支持 true / false，收到 {other}"),
+                    }
+                }
                 "timeout-ms" => {
                     cfg.server.request_timeout_ms = value
                         .parse()
@@ -1106,7 +1124,7 @@ pub async fn config_cmd(config_opt: Option<PathBuf>, cmd: ConfigCmd) -> Result<(
                     }
                 }
                 other => bail!(
-                    "未知配置键: {other}（可用: listen / admin-listen / default-upstream / timeout-ms / log-level / waf-mode）"
+                    "未知配置键: {other}（可用: listen / admin-listen / default-upstream / default-upstream-enabled / timeout-ms / log-level / waf-mode）"
                 ),
             }
             cfg.validate_ok_in(base_dir_of(&path))?;
@@ -2994,7 +3012,12 @@ pub async fn status_cmd(config_opt: Option<PathBuf>, args: StatusArgs) -> Result
             );
         }
     }
-    println!("  {:<9} {}", crate::i18n::tr("默认上游", "upstream"), g("default_upstream").as_str().unwrap_or("-"));
+    let up_shown = if g("default_upstream_enabled").as_bool() == Some(false) {
+        crate::i18n::tr("已禁用", "disabled").to_string()
+    } else {
+        g("default_upstream").as_str().unwrap_or("-").to_string()
+    };
+    println!("  {:<9} {}", crate::i18n::tr("默认上游", "upstream"), up_shown);
     println!("  {:<9} {}/{}", crate::i18n::tr("路由/后端", "routes/backends"), g("routes"), g("backends"));
     if let Some(w) = v.get("waf") {
         println!(

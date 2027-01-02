@@ -94,6 +94,10 @@ pub struct ServerConfig {
     pub admin_listen_v6: String,
     /// 没有命中任何路由时的兜底上游
     pub default_upstream: String,
+    /// 是否启用默认上游兜底。false = 未命中任何站点/路由/应用时直接返回本地 404，
+    /// 不再把请求转给 `default_upstream`（只用静态站点或显式路由的部署可以关掉）。
+    #[serde(default = "default_true")]
+    pub default_upstream_enabled: bool,
     /// 单次上游请求超时（毫秒）
     pub request_timeout_ms: u64,
     /// 日志级别：trace/debug/info/warn/error
@@ -973,6 +977,7 @@ impl Default for ServerConfig {
             listen_v6: String::new(),
             admin_listen_v6: String::new(),
             default_upstream: DEFAULT_UPSTREAM.to_string(),
+            default_upstream_enabled: true,
             request_timeout_ms: DEFAULT_TIMEOUT_MS,
             log_level: "info".to_string(),
             heap_trim_secs: 5,
@@ -1500,8 +1505,10 @@ impl Config {
                 self.server.admin_listen
             ));
         }
-        if let Err(e) = check_upstream(&self.server.default_upstream) {
-            errs.push(format!("server.default_upstream 非法: {e}"));
+        if self.server.default_upstream_enabled || !self.server.default_upstream.trim().is_empty() {
+            if let Err(e) = check_upstream(&self.server.default_upstream) {
+                errs.push(format!("server.default_upstream 非法: {e}"));
+            }
         }
         if self.server.request_timeout_ms == 0 {
             errs.push("server.request_timeout_ms 必须大于 0".to_string());
@@ -2483,6 +2490,19 @@ mod tests {
         cfg.server.default_upstream = "127.0.0.1:8081".into();
         let errs = cfg.validate();
         assert_eq!(errs.len(), 2, "{errs:?}");
+    }
+
+    #[test]
+    fn default_upstream_toggle_defaults_true_and_allows_empty_when_disabled() {
+        let parsed: Config = toml::from_str("[server]\ndefault_upstream_enabled = false\n").unwrap();
+        assert!(!parsed.server.default_upstream_enabled);
+        let legacy: Config = toml::from_str("[server]\nlisten = \"127.0.0.1:8080\"\n").unwrap();
+        assert!(legacy.server.default_upstream_enabled, "旧配置缺省必须视为启用");
+        let mut cfg = Config::default();
+        cfg.server.default_upstream_enabled = false;
+        cfg.server.default_upstream.clear();
+        let errs = cfg.validate();
+        assert!(!errs.iter().any(|e| e.contains("default_upstream")), "{errs:?}");
     }
 
     #[test]

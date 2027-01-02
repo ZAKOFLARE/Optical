@@ -148,7 +148,7 @@ pub enum ConfigCmd {
     Validate,
     /// 修改 server 下的单项配置，例如 `config set listen 0.0.0.0:9090`
     Set {
-        /// listen | admin-listen | default-upstream | timeout-ms | log-level
+        /// listen | admin-listen | default-upstream | default-upstream-enabled | timeout-ms | log-level
         key: String,
         value: String,
     },

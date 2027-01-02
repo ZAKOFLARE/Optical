@@ -1240,6 +1240,29 @@ where
         }
     }
 
+    // ---- 默认上游开关 ----
+    // 关闭后，既没命中站点/路由/应用，也没有规则显式指定回源目标的请求，
+    // 不再转发到 default_upstream，直接本地 404（错误页照常渲染）。
+    let rule_sets_upstream = act
+        .upstream
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || (act
+            .origin_group
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && backend_name.is_some());
+    if decision.route_name.is_none() && !rule_sets_upstream && !cfg.server.default_upstream_enabled {
+        note!(404, &route_label);
+        return error_response(
+            &state,
+            &cfg,
+            StatusCode::NOT_FOUND,
+            "",
+            Some("default-upstream-disabled"),
+        );
+    }
+
     // ---- 缓存查找 ----
     // 规则可以自定义 cache key（比如按客户端分组、忽略某个查询参数）。
     // 共享缓存里统一存"未压缩原文"：Accept-Encoding 不进缓存键，压缩在命中时按
